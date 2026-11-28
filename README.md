@@ -459,6 +459,116 @@ invoice_manager/
 
 ---
 
+## 🧪 本地测试与端到端试跑 | Testing & Local E2E
+
+仓库测试分为 **L1 / L2 / L3** 三层，全部使用 **100% 合成占位发票数据**，不依赖任何真实发票或第三方 LLM API Key。
+
+### 当前已可测范围
+
+- **已覆盖**：`packages/invoice-core` 纯 Python 内核单测（L1）、`backend` 配置/路由/兼容层单测（L2）、以及单张合成电子发票的本地脚本与 Docker 全链路 HTTP 闭环（健康检查 → 上传 → 解析 → 查询 → CSV/Excel 导出，L3）。
+- **后续补齐**：`invoice-cli` 整文件夹批量查重、报销单生成与 A4 拼版测试将在后续里程碑补齐。
+
+---
+
+### L1：纯 Python 内核单测（零 Docker / 零 DB / 零 PaddleOCR）
+
+仅需 Python 3.10+，在仓库外创建干净虚拟环境即可验证 `packages/invoice-core`：
+
+```bash
+python3 -m venv /tmp/im-l1-venv
+/tmp/im-l1-venv/bin/pip install -e ./packages/invoice-core pytest
+/tmp/im-l1-venv/bin/pytest packages/invoice-core/tests -v
+```
+
+预期输出摘要：`28 passed`（包含字段提取快照、LLM JSON 归一化、OCR/LLM 对账、PDF 文字层提取、PDFium 8 线程并发渲染，以及 AST/运行时重依赖守卫）。
+
+---
+
+### L2：后端单测与兼容层验证
+
+#### 方式一：Docker 容器运行（推荐，与 GitHub Actions CI 一致）
+
+无需在宿主机安装 `paddlepaddle`，跨 macOS / Linux / Windows 均可一键复现：
+
+```bash
+docker build --target backend -t invoice-manager:local-test .
+docker run --rm invoice-manager:local-test python -m pytest -v
+```
+
+预期输出摘要：`29 passed`（覆盖配置持久化与安全边界、SPA 路由、`/api/health` 503 降级、LLM 响应解析及 `backend` 对 `invoice_core` 的兼容重导出）。如需在同一镜像内复验内核单测，可追加：
+
+```bash
+docker run --rm invoice-manager:local-test python -m pytest /packages/invoice-core/tests -v
+```
+
+#### 方式二：本机 venv 直跑（备选）
+
+若本机已使用 Python 3.11 并安装完 `backend/requirements.txt` 与 `-e ./packages/invoice-core`，可直接执行：
+
+```bash
+cd backend && pytest tests -v
+```
+
+---
+
+### L3：全合成假发票端到端试跑
+
+#### L3(a) 纯 Python 一行命令试跑（零 Docker）
+
+复用 L1 干净虚拟环境，运行内置合成发票脚本 [`scripts/smoke_local_e2e.py`](scripts/smoke_local_e2e.py)：
+
+```bash
+/tmp/im-l1-venv/bin/python scripts/smoke_local_e2e.py
+```
+
+脚本会在内存中生成一份带 ToUnicode 文字层与矢量边框的合成中文数电发票 PDF（全部采用一眼可辨识的占位值，不含真实税号、发票号或抬头），自动校验文字层提取、`FieldExtractor` 全字段解析与 `render_pdf_pages` 首页 PNG 渲染。预期输出摘要：
+
+```text
+[L3-core] PASS | pdf=3260B | text=266 chars | render=1190x1684 PNG (68215B)
+[L3-core] fields | invoice_number=00000000000000000001 | issue_date=2025-11-05 | buyer=示例买方科技有限公司 | seller=示例卖方服务有限公司 | amount=1000.00 | tax=60.00 | total=1060.00
+```
+
+如需将合成 PDF 或渲染 PNG 落盘检查，可附加 `--output-pdf /tmp/sample-invoice.pdf --output-png /tmp/sample-page1.png`。
+
+#### L3(b) 本地 Docker 全链路 HTTP 闭环
+
+使用独立 Compose 项目名启动 `db` 与 `backend`，向真实服务跑通「健康检查 → 上传合成 PDF → 轮询解析结果 → 列表/详情查询 → CSV & Excel 导出 → 自动清理记录」：
+
+```bash
+# 1. 启动后端与 PostgreSQL（独立项目名与独立数据卷）
+docker compose -p invoice-e2e-smoke up -d --build backend
+
+# 2. 等待健康检查返回 200
+curl -fsS http://127.0.0.1:18080/api/health
+
+# 3. 跑通 HTTP 端到端闭环（验证后自动删除测试记录；如需保留可加 --keep-record）
+/tmp/im-l1-venv/bin/python scripts/smoke_local_e2e.py --api-url http://127.0.0.1:18080
+
+# 4. 清理测试容器、临时卷与临时 venv
+docker compose -p invoice-e2e-smoke down -v
+rm -rf /tmp/im-l1-venv
+```
+
+预期输出摘要：
+
+```text
+{"status":"ok","database":"healthy","service":"发票管理系统"}
+[L3-core] PASS | pdf=3260B | text=266 chars | render=1190x1684 PNG (68215B)
+[L3-core] fields | invoice_number=00000000000000000001 | issue_date=2025-11-05 | buyer=示例买方科技有限公司 | seller=示例卖方服务有限公司 | amount=1000.00 | tax=60.00 | total=1060.00
+[L3-api ] PASS | url=http://127.0.0.1:18080 | id=1 | status=已确认 | list_total=1 | csv=460B | excel=5538B | cleaned_up=True
+```
+
+---
+
+### 排障提示
+
+- **Python 版本与 venv 隔离**：L1 支持 Python 3.10+，建议始终在仓库外临时目录（如 `/tmp/im-l1-venv`）建虚拟环境；L2 因 `backend/requirements.txt` 锁定了 `paddlepaddle==2.6.2`（macOS ARM64 / Python 3.12+ 宿主机通常无对应 wheel），建议优先使用 Docker 容器方式运行。
+- **首次启动等待健康检查**：PostgreSQL 初始化与 `uvicorn` 建表需要数秒；若启动后立刻 `curl /api/health` 出现空响应或连接拒绝，等待 3–10 秒重试或运行 `docker compose -p invoice-e2e-smoke ps` 确认状态为 `healthy`。
+- **端口或容器名冲突**：`docker-compose.yml` 默认占用 `5435`（DB）、`18080`（Backend）、`15173`（Frontend）并带有固定 `container_name`。如宿主机端口已被占用，可创建临时 override 文件重置 `container_name` 并映射空闲端口（例如 `127.0.0.1:18180:18080`），再通过 `docker compose -p invoice-e2e-smoke -f docker-compose.yml -f /tmp/override.yml up -d --build backend` 启动，并对应调整 `--api-url`。
+- **纯文字层 PDF 与 OCR 模式差异**：`smoke_local_e2e.py` 生成的合成数电 PDF 带完整文字层，后端会直接通过 `pdfplumber` 快速解析，**不会触发 PaddleOCR 模型下载，也无需配置 LLM Key**；若测试扫描件 PDF 或 JPG/PNG 图片，首次会下载 PaddleOCR 中文模型并走图像识别路径（详见 [`deploy/README.md`](deploy/README.md)）。
+
+---
+
 ## 🤝 参与贡献 | Contributing
 
 我们欢迎所有形式的贡献！无论是：
