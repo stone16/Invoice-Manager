@@ -22,6 +22,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import OpenerDirector, ProxyHandler, Request, build_opener
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 
 try:
     from invoice_core.extract import FieldExtractor
@@ -266,6 +268,70 @@ def _field_matches(field_name: str, actual: Any, expected: str) -> bool:
     return str(actual) == expected
 
 
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _extract_xlsx_cell_texts(xlsx_bytes: bytes) -> list[str]:
+    """Extract cell text values from an .xlsx workbook using Python stdlib only."""
+    try:
+        zf = zipfile.ZipFile(BytesIO(xlsx_bytes))
+    except zipfile.BadZipFile as exc:
+        raise AssertionError("Exported Excel payload is not a valid ZIP/XLSX archive") from exc
+
+    with zf:
+        names = set(zf.namelist())
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root:
+                if _local_tag(si.tag) != "si":
+                    continue
+                parts = [
+                    elem.text or ""
+                    for elem in si.iter()
+                    if _local_tag(elem.tag) == "t"
+                ]
+                shared_strings.append("".join(parts))
+
+        sheet_names = sorted(
+            name for name in names if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+        )
+        if not sheet_names:
+            raise AssertionError("Exported Excel workbook contains no worksheet XML files")
+
+        cell_texts: list[str] = []
+        for sheet_name in sheet_names:
+            root = ET.fromstring(zf.read(sheet_name))
+            for elem in root.iter():
+                if _local_tag(elem.tag) != "c":
+                    continue
+                cell_type = elem.attrib.get("t")
+                if cell_type == "s":
+                    value_elem = next((child for child in elem if _local_tag(child.tag) == "v"), None)
+                    if value_elem is not None and value_elem.text is not None:
+                        try:
+                            idx = int(value_elem.text.strip())
+                            if 0 <= idx < len(shared_strings):
+                                cell_texts.append(shared_strings[idx])
+                        except ValueError:
+                            pass
+                elif cell_type == "inlineStr":
+                    parts = [
+                        t_elem.text or ""
+                        for t_elem in elem.iter()
+                        if _local_tag(t_elem.tag) == "t"
+                    ]
+                    if parts:
+                        cell_texts.append("".join(parts))
+                else:
+                    value_elem = next((child for child in elem if _local_tag(child.tag) == "v"), None)
+                    if value_elem is not None and value_elem.text is not None:
+                        cell_texts.append(value_elem.text)
+
+        return cell_texts
+
+
 def run_api_smoke(
     api_url: str,
     pdf_bytes: bytes,
@@ -305,7 +371,6 @@ def run_api_smoke(
         raise AssertionError(f"Unexpected upload response: {upload_items}")
     invoice_id = int(upload_items[0]["id"])
 
-    cleaned_up = False
     try:
         # 3. Poll detail endpoint until background processing settles
         deadline = time.monotonic() + poll_timeout
@@ -361,7 +426,7 @@ def run_api_smoke(
         if SYNTH_INVOICE_NUMBER not in csv_text or SYNTH_BUYER_NAME not in csv_text:
             raise AssertionError(f"CSV export missing expected synthetic values:\n{csv_text}")
 
-        # 6. Verify Excel export
+        # 6. Verify Excel export (archive structure + worksheet cell contents)
         status, _, xlsx_bytes = _http_request(
             opener, "GET", f"{base}/api/invoices/export/excel?invoice_ids={invoice_id}"
         )
@@ -369,27 +434,46 @@ def run_api_smoke(
             raise AssertionError(
                 f"GET /api/invoices/export/excel returned invalid workbook: HTTP {status}, len={len(xlsx_bytes)}"
             )
-
-        return {
-            "api_url": base,
-            "health": health,
-            "invoice_id": invoice_id,
-            "status": detail.get("status"),
-            "list_total": listing.get("total"),
-            "csv_bytes": len(csv_bytes),
-            "excel_bytes": len(xlsx_bytes),
-            "cleaned_up": not keep_record,
-        }
-    finally:
+        xlsx_cells = _extract_xlsx_cell_texts(xlsx_bytes)
+        if SYNTH_INVOICE_NUMBER not in xlsx_cells or SYNTH_BUYER_NAME not in xlsx_cells:
+            raise AssertionError(
+                f"Excel export worksheet missing expected synthetic invoice cells: {xlsx_cells!r}"
+            )
+    except BaseException:
         if not keep_record:
-            del_status, _, _ = _http_request(opener, "DELETE", f"{base}/api/invoices/{invoice_id}")
-            cleaned_up = del_status == 200
-            if cleaned_up:
-                verify_status, _, _ = _http_request(opener, "GET", f"{base}/api/invoices/{invoice_id}")
-                if verify_status != 404:
-                    raise AssertionError(
-                        f"Expected HTTP 404 after deleting invoice {invoice_id}, got HTTP {verify_status}"
-                    )
+            try:
+                _http_request(opener, "DELETE", f"{base}/api/invoices/{invoice_id}")
+            except Exception:
+                pass
+        raise
+
+    # 7. Cleanup uploaded synthetic record and verify 404 unless --keep-record was passed
+    cleaned_up = False
+    if not keep_record:
+        del_status, _, del_body = _http_request(opener, "DELETE", f"{base}/api/invoices/{invoice_id}")
+        if del_status != 200:
+            raise AssertionError(
+                f"DELETE /api/invoices/{invoice_id} failed with HTTP {del_status}: "
+                f"{del_body.decode('utf-8', 'replace')}"
+            )
+        verify_status, _, verify_body = _http_request(opener, "GET", f"{base}/api/invoices/{invoice_id}")
+        if verify_status != 404:
+            raise AssertionError(
+                f"Expected HTTP 404 after deleting invoice {invoice_id}, got HTTP {verify_status}: "
+                f"{verify_body.decode('utf-8', 'replace')}"
+            )
+        cleaned_up = True
+
+    return {
+        "api_url": base,
+        "health": health,
+        "invoice_id": invoice_id,
+        "status": detail.get("status"),
+        "list_total": listing.get("total"),
+        "csv_bytes": len(csv_bytes),
+        "excel_bytes": len(xlsx_bytes),
+        "cleaned_up": cleaned_up,
+    }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

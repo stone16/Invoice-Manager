@@ -461,7 +461,7 @@ invoice_manager/
 
 ## 🧪 本地测试与端到端试跑 | Testing & Local E2E
 
-仓库测试分为 **L1 / L2 / L3** 三层，全部使用 **100% 合成占位发票数据**，不依赖任何真实发票或第三方 LLM API Key。
+仓库测试分为 **L1 / L2 / L3** 三层，以下命令均在**仓库根目录**执行；全部使用 **100% 合成占位发票数据**，不依赖任何真实发票或第三方 LLM API Key。
 
 ### 当前已可测范围
 
@@ -521,41 +521,43 @@ cd backend && pytest tests -v
 /tmp/im-l1-venv/bin/python scripts/smoke_local_e2e.py
 ```
 
-脚本会在内存中生成一份带 ToUnicode 文字层与矢量边框的合成中文数电发票 PDF（全部采用一眼可辨识的占位值，不含真实税号、发票号或抬头），自动校验文字层提取、`FieldExtractor` 全字段解析与 `render_pdf_pages` 首页 PNG 渲染。预期输出摘要：
+脚本会在内存中生成一份标准电子普通发票文字层样例（带 ToUnicode 文字层与矢量边框，全部采用一眼可辨识的占位值，不含真实税号、发票号或抬头），自动校验文字层提取、`FieldExtractor` 全字段解析与 `render_pdf_pages` 首页 PNG 渲染。预期输出摘要：
 
 ```text
 [L3-core] PASS | pdf=3260B | text=266 chars | render=1190x1684 PNG (68215B)
 [L3-core] fields | invoice_number=00000000000000000001 | issue_date=2025-11-05 | buyer=示例买方科技有限公司 | seller=示例卖方服务有限公司 | amount=1000.00 | tax=60.00 | total=1060.00
 ```
 
-如需将合成 PDF 或渲染 PNG 落盘检查，可附加 `--output-pdf /tmp/sample-invoice.pdf --output-png /tmp/sample-page1.png`。
+如需将合成 PDF 或渲染 PNG 落盘检查，可附加 `--output-pdf /tmp/sample-invoice.pdf --output-png /tmp/sample-page1.png`。注意：渲染出的 PNG 仅用于验证 PDFium 渲染管线——因合成 PDF 未内嵌中文字体，可视字形为 ASCII 占位符，而 PDF 文本层已通过 ToUnicode CMap 保存为正确的 UTF-16BE 中文（可被 `pdfplumber` 完整提取）。
 
 #### L3(b) 本地 Docker 全链路 HTTP 闭环
 
-使用独立 Compose 项目名启动 `db` 与 `backend`，向真实服务跑通「健康检查 → 上传合成 PDF → 轮询解析结果 → 列表/详情查询 → CSV & Excel 导出 → 自动清理记录」：
+使用独立 Compose 项目名隔离数据卷与网络，向真实 `db` + `backend` 服务跑通「健康检查 → 上传合成 PDF → 轮询解析结果 → 列表/详情查询 → CSV & Excel 内容校验 → 自动清理记录」（注意：`docker-compose.yml` 固定了 `container_name` `invoice_db` / `invoice_backend`，若本机已有同名容器运行，请先停止或按下方排障提示用 override 文件避免冲突）：
 
 ```bash
-# 1. 启动后端与 PostgreSQL（独立项目名与独立数据卷）
+# 1. 启动后端与 PostgreSQL（独立数据卷与网络）
 docker compose -p invoice-e2e-smoke up -d --build backend
 
-# 2. 等待健康检查返回 200
-curl -fsS http://127.0.0.1:18080/api/health
+# 2. 等待健康检查返回 200（自动重试，规避容器刚启动时的瞬时连接重置）
+curl --retry 15 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:18080/api/health
 
-# 3. 跑通 HTTP 端到端闭环（验证后自动删除测试记录；如需保留可加 --keep-record）
+# 3. 跑通 HTTP 端到端闭环（验证后自动删除测试记录并校验 404；如需保留可加 --keep-record）
 /tmp/im-l1-venv/bin/python scripts/smoke_local_e2e.py --api-url http://127.0.0.1:18080
 
-# 4. 清理测试容器、临时卷与临时 venv
-docker compose -p invoice-e2e-smoke down -v
+# 4. 清理测试容器、临时卷、本次构建镜像与临时 venv
+docker compose -p invoice-e2e-smoke down -v --rmi local
 rm -rf /tmp/im-l1-venv
+# 可选：如已执行 L2，也可一并清理本地测试镜像
+docker image rm invoice-manager:local-test
 ```
 
-预期输出摘要：
+预期输出摘要（其中 `excel` 体积含时间戳元数据，约 5.5 KB，存在数个字节浮动属正常现象）：
 
 ```text
 {"status":"ok","database":"healthy","service":"发票管理系统"}
 [L3-core] PASS | pdf=3260B | text=266 chars | render=1190x1684 PNG (68215B)
 [L3-core] fields | invoice_number=00000000000000000001 | issue_date=2025-11-05 | buyer=示例买方科技有限公司 | seller=示例卖方服务有限公司 | amount=1000.00 | tax=60.00 | total=1060.00
-[L3-api ] PASS | url=http://127.0.0.1:18080 | id=1 | status=已确认 | list_total=1 | csv=460B | excel=5538B | cleaned_up=True
+[L3-api ] PASS | url=http://127.0.0.1:18080 | id=1 | status=已确认 | list_total=1 | csv=460B | excel=5540B | cleaned_up=True
 ```
 
 ---
