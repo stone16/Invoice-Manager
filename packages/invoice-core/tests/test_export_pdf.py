@@ -1,0 +1,103 @@
+"""Unit tests for pypdfium2 + Pillow streaming merged PDF export."""
+
+from io import BytesIO
+
+import pypdfium2 as pdfium
+import pytest
+from PIL import Image
+
+from invoice_core.export.pdf import CorruptSourceFileError, MergeSource, merge_sources_to_pdf
+from invoice_core.parsers.pdf_text import render_pdf_pages
+
+
+def _make_solid_image_bytes(color: tuple[int, int, int], fmt: str, size: tuple[int, int] = (400, 300)) -> bytes:
+    buf = BytesIO()
+    img = Image.new("RGB", size, color)
+    img.save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _make_colored_pdf_bytes(colors: list[tuple[int, int, int]]) -> bytes:
+    """Create a multi-page PDF with distinct solid-color pages using pypdfium2."""
+    doc = pdfium.PdfDocument.new()
+    try:
+        for color in colors:
+            jbuf = BytesIO()
+            Image.new("RGB", (300, 400), color).save(jbuf, format="JPEG", quality=90)
+            jbuf.seek(0)
+            page = doc.new_page(300, 400)
+            try:
+                pimg = pdfium.PdfImage.new(doc)
+                pimg.load_jpeg(jbuf, inline=True, autoclose=False)
+                pimg.set_matrix(pdfium.PdfMatrix(300, 0, 0, 400, 0, 0))
+                page.insert_obj(pimg)
+                page.gen_content()
+            finally:
+                page.close()
+        out = BytesIO()
+        doc.save(out)
+        return out.getvalue()
+    finally:
+        doc.close()
+
+
+def test_merge_pdf_and_images_preserves_order_and_page_count():
+    pdf_2pages = _make_colored_pdf_bytes([(220, 40, 40), (40, 200, 60)])  # red, green
+    png_blue = _make_solid_image_bytes((40, 80, 220), "PNG", size=(500, 350))
+    jpg_yellow = _make_solid_image_bytes((230, 210, 40), "JPEG", size=(350, 500))
+
+    merged = merge_sources_to_pdf(
+        [
+            MergeSource(data=pdf_2pages, file_type="pdf", file_name="01_two_pages.pdf"),
+            MergeSource(data=png_blue, file_type="png", file_name="02_blue.png"),
+            MergeSource(data=jpg_yellow, file_type="jpg", file_name="03_yellow.jpg"),
+        ],
+        dpi=150,
+        jpeg_quality=85,
+    )
+
+    assert merged.startswith(b"%PDF")
+    rendered = render_pdf_pages(merged, dpi=72)
+    assert len(rendered) == 4
+
+    # Check center pixel dominant channel on each page to verify exact order
+    p1 = rendered[0].getpixel((rendered[0].width // 2, rendered[0].height // 2))
+    p2 = rendered[1].getpixel((rendered[1].width // 2, rendered[1].height // 2))
+    p3 = rendered[2].getpixel((rendered[2].width // 2, rendered[2].height // 2))
+    p4 = rendered[3].getpixel((rendered[3].width // 2, rendered[3].height // 2))
+
+    assert p1[0] > 180 and p1[1] < 90  # red
+    assert p2[1] > 160 and p2[0] < 90  # green
+    assert p3[2] > 180 and p3[0] < 90  # blue
+    assert p4[0] > 180 and p4[1] > 170 and p4[2] < 90  # yellow
+
+
+def test_merge_rgba_png_handles_alpha_cleanly():
+    buf = BytesIO()
+    img = Image.new("RGBA", (300, 200), (20, 120, 220, 128))
+    img.save(buf, format="PNG")
+    merged = merge_sources_to_pdf([MergeSource(data=buf.getvalue(), file_type="png", file_name="alpha.png")])
+    rendered = render_pdf_pages(merged, dpi=72)
+    assert len(rendered) == 1
+    assert rendered[0].mode == "RGB"
+
+
+def test_merge_corrupt_or_missing_sources_raise_corrupt_source_file_error():
+    with pytest.raises(CorruptSourceFileError):
+        merge_sources_to_pdf([])
+
+    with pytest.raises(CorruptSourceFileError) as exc_empty:
+        merge_sources_to_pdf([MergeSource(data=b"", file_type="pdf", file_name="empty.pdf")])
+    assert exc_empty.value.index == 0
+    assert exc_empty.value.file_name == "empty.pdf"
+
+    with pytest.raises(CorruptSourceFileError) as exc_pdf:
+        merge_sources_to_pdf([MergeSource(data=b"not a valid pdf", file_type="pdf", file_name="bad.pdf")])
+    assert exc_pdf.value.index == 0
+
+    with pytest.raises(CorruptSourceFileError) as exc_img:
+        merge_sources_to_pdf([MergeSource(data=b"not an image", file_type="jpg", file_name="bad.jpg")])
+    assert exc_img.value.index == 0
+
+    with pytest.raises(CorruptSourceFileError):
+        merge_sources_to_pdf([MergeSource(data=b"hello", file_type="exe", file_name="bad.exe")])
