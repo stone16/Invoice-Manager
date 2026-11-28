@@ -11,6 +11,14 @@ from app.models.invoice import Invoice, OcrResult, LlmResult, ParsingDiff, Invoi
 from app.services.ocr_service import get_ocr_service, get_field_extractor
 from app.services.llm_service import get_llm_service
 from app.config import get_settings
+from invoice_core.parsers.pdf_text import render_pdf_pages
+from invoice_core.reconcile import (
+    COMPARABLE_FIELDS,
+    NUMERIC_FIELDS,
+    _compare_and_resolve,
+    _normalize_value,
+    _values_are_equal,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -21,21 +29,6 @@ settings = get_settings()
 _ocr_executor = ThreadPoolExecutor(max_workers=settings.ocr_max_workers)
 _llm_executor = ThreadPoolExecutor(max_workers=settings.llm_max_workers)
 logger.info(f"Initialized thread pools: OCR={settings.ocr_max_workers}, LLM={settings.llm_max_workers}")
-
-# Fields to compare between OCR and LLM
-COMPARABLE_FIELDS = [
-    'invoice_number',
-    'issue_date',
-    'buyer_name',
-    'buyer_tax_id',
-    'seller_name',
-    'seller_tax_id',
-    'item_name',
-    'total_with_tax',
-    'amount',
-    'tax_amount',
-    'tax_rate',
-]
 
 
 def _reset_extracted_fields(invoice: Invoice) -> None:
@@ -93,12 +86,11 @@ def _run_llm_vision(file_data: bytes, file_type: str) -> Dict[str, Any]:
     # For PDF, we need to convert first page to image
     if file_type == 'pdf':
         try:
-            from pdf2image import convert_from_bytes
             from io import BytesIO
 
             # Use higher DPI (300) for better text recognition in PDFs
             # Some PDFs have text rendered as graphics which need higher resolution
-            images = convert_from_bytes(file_data, dpi=300, first_page=1, last_page=1)
+            images = render_pdf_pages(file_data, dpi=300, first_page=1, last_page=1)
             if images:
                 # Convert PIL Image to bytes with high quality
                 buffer = BytesIO()
@@ -276,122 +268,6 @@ async def process_invoice(invoice_id: int, db: AsyncSession) -> bool:
         logger.error(f"Failed to process invoice {invoice_id}: {e}")
         await db.rollback()
         return False
-
-
-def _compare_and_resolve(
-    ocr_fields: Dict[str, Any],
-    llm_fields: Dict[str, Any],
-    has_llm: bool
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    """Compare OCR and LLM results, resolve differences.
-
-    Args:
-        ocr_fields: Fields extracted by OCR
-        llm_fields: Fields extracted by LLM
-        has_llm: Whether LLM results are available
-
-    Returns:
-        Tuple of (final_fields, diffs_list)
-    """
-    final_fields = {}
-    diffs = []
-
-    for field_name in COMPARABLE_FIELDS:
-        ocr_value = _normalize_value(ocr_fields.get(field_name))
-        llm_value = _normalize_value(llm_fields.get(field_name)) if has_llm else None
-
-        # Determine final value and whether review is needed
-        if not has_llm:
-            # No LLM available, use OCR value directly
-            final_value = ocr_value
-            source = 'ocr'
-            needs_review = False
-        elif _values_are_equal(field_name, ocr_value, llm_value):
-            # Values match (including numeric equivalence like 330.00 == 330)
-            final_value = ocr_value or llm_value
-            source = 'matched'
-            needs_review = False
-        elif ocr_value and llm_value:
-            # Both have values but they differ - needs manual review
-            final_value = None  # Leave blank for manual review
-            source = 'conflict'
-            needs_review = True
-        elif llm_value and not ocr_value:
-            # LLM found something OCR missed - prefer LLM
-            final_value = llm_value
-            source = 'llm'
-            needs_review = False
-        else:
-            # OCR found something LLM missed - prefer OCR
-            final_value = ocr_value
-            source = 'ocr'
-            needs_review = False
-
-        final_fields[field_name] = final_value
-
-        # Record diff if there's a discrepancy or both have values
-        if has_llm and (ocr_value or llm_value):
-            diffs.append({
-                'field_name': field_name,
-                'ocr_value': ocr_value,
-                'llm_value': llm_value,
-                'final_value': final_value,
-                'source': source,
-                'needs_review': needs_review,
-            })
-
-    return final_fields, diffs
-
-
-def _normalize_value(value: Any) -> Optional[str]:
-    """Normalize a value to string for comparison."""
-    if value is None:
-        return None
-    value_str = str(value).strip()
-    if not value_str:
-        return None
-    return value_str
-
-
-# Fields that should be compared as numbers
-NUMERIC_FIELDS = ['total_with_tax', 'amount', 'tax_amount']
-
-
-def _values_are_equal(field_name: str, value1: Optional[str], value2: Optional[str]) -> bool:
-    """Compare two values, using numeric comparison for numeric fields.
-
-    Args:
-        field_name: Name of the field being compared
-        value1: First value (normalized string)
-        value2: Second value (normalized string)
-
-    Returns:
-        True if values are considered equal
-    """
-    # If both are None or empty, they're equal
-    if not value1 and not value2:
-        return True
-
-    # If only one is None/empty, they're not equal
-    if not value1 or not value2:
-        return False
-
-    # For numeric fields, compare as numbers
-    if field_name in NUMERIC_FIELDS:
-        try:
-            from decimal import Decimal, InvalidOperation
-            # Remove any currency symbols and whitespace
-            clean1 = value1.replace('¥', '').replace('￥', '').replace(',', '').strip()
-            clean2 = value2.replace('¥', '').replace('￥', '').replace(',', '').strip()
-            num1 = Decimal(clean1)
-            num2 = Decimal(clean2)
-            return num1 == num2
-        except (InvalidOperation, ValueError):
-            # Fall back to string comparison if not valid numbers
-            pass
-
-    # Default to string comparison
-    return value1 == value2
 
 
 def _update_invoice_from_fields(invoice: Invoice, fields: dict) -> None:

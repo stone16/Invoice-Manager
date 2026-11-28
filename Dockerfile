@@ -10,7 +10,7 @@ RUN npm run build
 FROM python:3.11-slim-bookworm AS backend
 WORKDIR /app
 
-# Install system dependencies for PaddleOCR and PDF rendering with retry
+# Install system dependencies for PaddleOCR with retry
 RUN for i in 1 2 3 4 5; do \
     apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \
@@ -19,16 +19,16 @@ RUN for i in 1 2 3 4 5; do \
         libsm6 \
         libxext6 \
         libxrender1 \
-        poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
     && break; \
     if [ "$i" -eq 5 ]; then exit 1; fi; \
     sleep 15; \
     done
 
-# Install Python dependencies
+# Install Python dependencies in a single pass so pip resolves all constraints together
 COPY backend/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY packages/invoice-core /packages/invoice-core
+RUN pip install --no-cache-dir -r requirements.txt /packages/invoice-core
 
 # Copy backend application
 COPY backend/ .

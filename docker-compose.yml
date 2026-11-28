@@ -28,8 +28,10 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/invoice_db
       DEBUG: "true"
+      PYTHONPATH: /packages/invoice-core/src
     volumes:
       - ./backend:/app
+      - ./packages/invoice-core:/packages/invoice-core
       - paddleocr_models:/root/.paddleocr
     ports:
       - "18080:18080"
@@ -42,7 +44,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-    command: uvicorn app.main:app --host 0.0.0.0 --port 18080 --reload
+    command: uvicorn app.main:app --host 0.0.0.0 --port 18080 --reload --reload-dir /app --reload-dir /packages/invoice-core/src
 
   frontend:
     build:

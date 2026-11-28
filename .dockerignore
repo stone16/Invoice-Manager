@@ -14,3 +14,6 @@ docs
 backend/venv
 venv
 .venv
+**/*.egg-info
+packages/*/build
+packages/*/dist
