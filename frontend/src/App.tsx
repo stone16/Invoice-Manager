@@ -1,122 +1,91 @@
 import { useState, useEffect, useCallback } from 'react';
-import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
-import { message } from 'antd';
+import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import UploadPage from './pages/UploadPage';
 import InvoiceListPage from './pages/InvoiceListPage';
 import InvoiceDetailPage from './pages/InvoiceDetailPage';
 import ReimbursementSetsPage from './pages/ReimbursementSetsPage';
 import LLMConfigModal from './components/LLMConfigModal';
-import OnboardingGuide from './components/OnboardingGuide';
+import CommandPalette from './components/CommandPalette';
+import OgPreviewModal from './components/OgPreviewModal';
 import { MainLayout } from './components/layout';
-import { getLLMStatus, listInvoices } from './services/api';
+import {
+  getLLMStatus,
+  getFilteredStatistics,
+  listReimbursementSets,
+} from './services/api';
 import type { LLMStatusResponse } from './types/invoice';
 
-const ONBOARDING_DISMISSED_KEY = 'invoice_onboarding_dismissed';
-
-function readOnboardingDismissed(): boolean {
-  try {
-    return window.localStorage.getItem(ONBOARDING_DISMISSED_KEY) === 'true';
-  } catch {
-    return false;
-  }
-}
-
 function AppContent() {
-  const location = useLocation();
   const [llmConfigOpen, setLlmConfigOpen] = useState(false);
-  const [llmConfigured, setLlmConfigured] = useState<boolean | null>(null);
+  const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
+  const [ogPreviewOpen, setOgPreviewOpen] = useState(false);
   const [llmStatus, setLlmStatus] = useState<LLMStatusResponse | null>(null);
-  const [backendConnected, setBackendConnected] = useState(false);
-  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() =>
-    readOnboardingDismissed()
-  );
-  const [onboardingActive, setOnboardingActive] = useState(false);
-  const [showLlmPromo, setShowLlmPromo] = useState(false);
+  const [pendingAlertCount, setPendingAlertCount] = useState(0);
+  const [reimbursementSetCount, setReimbursementSetCount] = useState(0);
 
-  const refreshBootstrapState = useCallback(async () => {
+  const refreshShellState = useCallback(async () => {
     try {
-      const [status, invoicesResp] = await Promise.all([
+      const [status, stats, sets] = await Promise.all([
         getLLMStatus(),
-        listInvoices({ page: 1, page_size: 1 }),
+        getFilteredStatistics(),
+        listReimbursementSets(),
       ]);
-      setBackendConnected(true);
       setLlmStatus(status);
-      setLlmConfigured(status.is_configured);
-
-      const dismissed = readOnboardingDismissed();
-      setOnboardingDismissed(dismissed);
-      // Show lightweight promo banner only when user already has invoices (not in first-time onboarding)
-      // and hasn't dismissed onboarding/OCR-only preference
-      const willShowOnboarding =
-        !status.is_configured && invoicesResp.total === 0 && !dismissed;
-      setOnboardingActive(willShowOnboarding);
-      setShowLlmPromo(!status.is_configured && !willShowOnboarding && !dismissed);
+      const pending = stats.global_counts?.pending ?? stats.pending_count ?? 0;
+      const dup = stats.global_counts?.duplicate ?? stats.duplicate_count ?? 0;
+      setPendingAlertCount(pending + dup);
+      setReimbursementSetCount(sets.length);
     } catch (error) {
-      console.error('Failed to check initial backend status:', error);
-      setBackendConnected(false);
-      setLlmConfigured(false);
+      console.error('Failed to refresh shell state:', error);
     }
   }, []);
 
   useEffect(() => {
-    void refreshBootstrapState();
-  }, [refreshBootstrapState]);
+    void refreshShellState();
+  }, [refreshShellState]);
 
-  const handleLLMConfigured = async (closeOnboarding: boolean) => {
-    try {
-      const status = await getLLMStatus();
-      setLlmStatus(status);
-      setLlmConfigured(status.is_configured);
-      if (status.is_configured) {
-        setShowLlmPromo(false);
-        if (closeOnboarding) {
-          setOnboardingActive(false);
-        }
+  // Global Cmd+K / Ctrl+K listener + custom events from pages
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdPaletteOpen((prev) => !prev);
       }
-    } catch {
-      setLlmConfigured(true);
-      setShowLlmPromo(false);
-      if (closeOnboarding) {
-        setOnboardingActive(false);
-      }
-    }
-  };
+    };
+    const handleOpenCmd = () => setCmdPaletteOpen(true);
+    const handleOpenSettings = () => setLlmConfigOpen(true);
+    const handleOpenOG = () => setOgPreviewOpen(true);
+    const handleRefreshCounts = () => {
+      void refreshShellState();
+    };
 
-  const handleSkipOcrOnly = () => {
-    try {
-      window.localStorage.setItem(ONBOARDING_DISMISSED_KEY, 'true');
-    } catch {
-      // Ignore storage failures in restricted browsers
-    }
-    setOnboardingDismissed(true);
-    setOnboardingActive(false);
-    setShowLlmPromo(false);
-    message.info('已切换为纯本地 OCR 模式，可随时在左侧「设置」中配置模型服务');
-  };
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('invoice:open-cmd', handleOpenCmd);
+    window.addEventListener('invoice:open-settings', handleOpenSettings);
+    window.addEventListener('invoice:open-og', handleOpenOG);
+    window.addEventListener('invoice:refresh-shell', handleRefreshCounts);
 
-  const shouldShowOnboarding =
-    location.pathname === '/' &&
-    backendConnected &&
-    llmStatus !== null &&
-    onboardingActive &&
-    !onboardingDismissed;
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('invoice:open-cmd', handleOpenCmd);
+      window.removeEventListener('invoice:open-settings', handleOpenSettings);
+      window.removeEventListener('invoice:open-og', handleOpenOG);
+      window.removeEventListener('invoice:refresh-shell', handleRefreshCounts);
+    };
+  }, [refreshShellState]);
+
+  const handleLLMConfigured = async () => {
+    await refreshShellState();
+  };
 
   return (
     <MainLayout
-      llmConfigured={llmConfigured}
-      showLlmPromo={showLlmPromo && !shouldShowOnboarding}
+      llmStatus={llmStatus}
+      pendingAlertCount={pendingAlertCount}
+      reimbursementSetCount={reimbursementSetCount}
       onOpenLLMConfig={() => setLlmConfigOpen(true)}
-      onCloseLLMPromo={() => setShowLlmPromo(false)}
+      onOpenOGPreview={() => setOgPreviewOpen(true)}
     >
-      {shouldShowOnboarding && (
-        <OnboardingGuide
-          presets={llmStatus.presets || []}
-          onConfigured={() => handleLLMConfigured(false)}
-          onSkipOcrOnly={handleSkipOcrOnly}
-          onFinish={() => setOnboardingActive(false)}
-        />
-      )}
-
       <Routes>
         <Route path="/" element={<InvoiceListPage />} />
         <Route path="/upload" element={<UploadPage />} />
@@ -127,7 +96,20 @@ function AppContent() {
       <LLMConfigModal
         open={llmConfigOpen}
         onClose={() => setLlmConfigOpen(false)}
-        onConfigured={() => handleLLMConfigured(true)}
+        onConfigured={handleLLMConfigured}
+      />
+
+      <CommandPalette
+        open={cmdPaletteOpen}
+        onClose={() => setCmdPaletteOpen(false)}
+        onOpenSettings={() => setLlmConfigOpen(true)}
+        onOpenOGPreview={() => setOgPreviewOpen(true)}
+        reimbursementSetCount={reimbursementSetCount}
+      />
+
+      <OgPreviewModal
+        open={ogPreviewOpen}
+        onClose={() => setOgPreviewOpen(false)}
       />
     </MainLayout>
   );

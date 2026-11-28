@@ -1,0 +1,371 @@
+.backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--backdrop);
+  backdrop-filter: blur(4px);
+  z-index: 1050;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.modal {
+  width: 980px;
+  max-width: calc(100vw - 32px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.header {
+  padding: 15px 20px;
+  border-bottom: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.headerTitle {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.headerSub {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.actionBtn,
+.closeBtn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.actionBtn:hover,
+.closeBtn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+}
+
+.closeBtn {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.stage {
+  padding: 22px;
+  background: var(--bg-preview);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+/* Aspect-locked 2:1 (1280x640 proportional) GitHub Social Card */
+.canvas {
+  width: 920px;
+  max-width: 100%;
+  aspect-ratio: 2 / 1;
+  border-radius: 12px;
+  border: 1px solid #DFDCD2;
+  background-color: #F5F4F0;
+  background-image: radial-gradient(rgba(23, 23, 21, 0.06) 1px, transparent 1px);
+  background-size: 18px 18px;
+  padding: 38px 42px;
+  display: grid;
+  grid-template-columns: 1.05fr 1fr;
+  gap: 30px;
+  align-items: center;
+  color: #171715;
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.24);
+}
+
+.canvasDark {
+  background-color: #101114;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1px);
+  border-color: #2A2D36;
+  color: #F3F2ED;
+}
+
+.left {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  padding: 4px 10px;
+  border-radius: 99px;
+  background: #FDF2F1;
+  border: 1px solid #F2C5C0;
+  color: #A81E15;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.canvasDark .badge {
+  background: #2B1818;
+  border-color: #5C2826;
+  color: #F78177;
+}
+
+.badgeDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #C2271D;
+}
+
+.canvasDark .badgeDot {
+  background: #F26457;
+}
+
+.brandRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brandSeal {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  background: linear-gradient(145deg, #D12F24 0%, #AC1E15 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 4px 14px rgba(194, 39, 29, 0.28);
+}
+
+.h1 {
+  font-size: 32px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+
+.sub {
+  font-size: 14px;
+  line-height: 1.55;
+  color: #4F4D46;
+}
+
+.canvasDark .sub {
+  color: #BDBAB1;
+}
+
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pill {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #DFDCD2;
+  background: #FFFFFF;
+  font-size: 12px;
+  font-weight: 500;
+  color: #171715;
+}
+
+.canvasDark .pill {
+  border-color: #2D303A;
+  background: #181A20;
+  color: #F3F2ED;
+}
+
+.repoLine {
+  font-size: 12px;
+  color: #6D6A61;
+  margin-top: 2px;
+}
+
+.canvasDark .repoLine {
+  color: #959288;
+}
+
+.mockWindow {
+  background: #FFFFFF;
+  border: 1px solid #DFDCD2;
+  border-radius: 10px;
+  box-shadow: 0 16px 36px rgba(23, 23, 21, 0.12);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.canvasDark .mockWindow {
+  background: #17181C;
+  border-color: #2B2E38;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+}
+
+.mockTopbar {
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.mockDots {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.mockDots > span:not(.mockTitle) {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.mockTitle {
+  margin-left: 6px;
+  opacity: 0.78;
+}
+
+.mockVerified {
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(22, 163, 74, 0.14);
+  color: #16A34A;
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.canvasDark .mockVerified {
+  background: #10281C;
+  color: #6EE7A8;
+}
+
+.mockBody {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mockKpiGrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.mockKpiBox {
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+}
+
+.mockKpiLabel {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.mockKpiVal {
+  font-size: 20px;
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.mockKpiDec {
+  font-size: 13px;
+  opacity: 0.65;
+}
+
+.mockRiskBox {
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(194, 39, 29, 0.45);
+  background: rgba(194, 39, 29, 0.08);
+}
+
+.mockRiskLabel {
+  font-size: 11px;
+  color: #C2271D;
+  font-weight: 600;
+}
+
+.canvasDark .mockRiskLabel {
+  color: #F78177;
+}
+
+.mockRiskVal {
+  font-size: 13px;
+  font-weight: 650;
+  margin-top: 4px;
+}
+
+.mockPaper {
+  border: 1.5px solid #B4382A;
+  border-radius: 7px;
+  padding: 10px 12px;
+  background: #FFFEFA;
+  color: #3D2B24;
+}
+
+.mockPaperHead {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #A8281D;
+  font-weight: 700;
+  border-bottom: 1px solid rgba(168, 40, 29, 0.3);
+  padding-bottom: 5px;
+}
+
+.mockPaperMid {
+  margin-top: 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+}
+
+.mockPaperHighlight {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(194, 39, 29, 0.14);
+  border: 1.5px solid #C2271D;
+  color: #A81E15;
+  font-weight: 700;
+}
+
+.mockPaperFoot {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #6B574F;
+}

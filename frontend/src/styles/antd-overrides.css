@@ -1,286 +1,214 @@
-/* Ant Design Theme Overrides for Invoice Manager */
+/* Swiss Ledger v2 + Obsidian Darkroom Ant Design Refinements */
 
-/* ================ BUTTONS ================ */
-/* Primary Button - Red brand color */
+/* ================ PRIMARY BUTTON CONTRAST ================ */
+.ant-btn {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  box-shadow: none;
+}
+
 .ant-btn-primary {
-  background-color: var(--red-primary) !important;
-  border-color: var(--red-primary) !important;
-  font-family: var(--font-secondary);
-  font-weight: var(--font-weight-medium);
-  border-radius: var(--radius-base);
+  background-color: var(--action-primary);
+  border-color: var(--action-primary);
+  color: var(--action-primary-text);
 }
 
-.ant-btn-primary:hover,
-.ant-btn-primary:focus {
-  background-color: #C41E10 !important;
-  border-color: #C41E10 !important;
+.ant-btn-primary:hover:not(:disabled),
+.ant-btn-primary:focus:not(:disabled) {
+  background-color: var(--action-primary-hover);
+  border-color: var(--action-primary-hover);
+  color: var(--action-primary-text);
 }
 
-/* Default Button */
 .ant-btn-default {
-  border-color: var(--border);
-  color: var(--foreground);
-  font-family: var(--font-secondary);
-  font-weight: var(--font-weight-medium);
-  border-radius: var(--radius-base);
+  background-color: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
 }
 
-.ant-btn-default:hover,
-.ant-btn-default:focus {
-  border-color: var(--red-primary);
-  color: var(--red-primary);
+.ant-btn-default:hover:not(:disabled) {
+  background-color: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+/* ================ CHECKBOXES (IRON RULE FOR DARKROOM) ================ */
+.ant-checkbox-inner {
+  border-radius: 4px;
+  border-color: var(--border-strong);
+  background-color: var(--bg-surface);
+  transition: all 140ms ease;
+}
+
+.ant-checkbox-wrapper:hover .ant-checkbox-inner,
+.ant-checkbox:hover .ant-checkbox-inner {
+  border-color: var(--brand-seal);
+}
+
+.ant-checkbox-checked .ant-checkbox-inner {
+  background-color: var(--brand-seal);
+  border-color: var(--brand-seal);
+}
+
+.ant-checkbox-checked .ant-checkbox-inner::after {
+  border-color: #FFFFFF;
+}
+
+/* Strict Obsidian Darkroom checkbox dimming: ZERO bright white boxes */
+[data-theme="dark"] .ant-checkbox-inner,
+[data-theme="dark"] .ant-table-selection-column .ant-checkbox-inner {
+  background-color: #1E2026 !important;
+  border-color: #3E414C !important;
+}
+
+[data-theme="dark"] .ant-checkbox:hover .ant-checkbox-inner,
+[data-theme="dark"] .ant-checkbox-wrapper:hover .ant-checkbox-inner,
+[data-theme="dark"] .ant-table-selection-column .ant-checkbox:hover .ant-checkbox-inner {
+  background-color: #252831 !important;
+  border-color: #6B6F7D !important;
+}
+
+[data-theme="dark"] .ant-checkbox-checked .ant-checkbox-inner,
+[data-theme="dark"] .ant-table-selection-column .ant-checkbox-checked .ant-checkbox-inner {
+  background-color: var(--brand-seal) !important;
+  border-color: var(--brand-seal) !important;
+}
+
+[data-theme="dark"] .ant-checkbox-checked .ant-checkbox-inner::after {
+  border-color: #FFFFFF !important;
+}
+
+[data-theme="dark"] .ant-checkbox-indeterminate .ant-checkbox-inner,
+[data-theme="dark"] .ant-table-selection-column .ant-checkbox-indeterminate .ant-checkbox-inner {
+  background-color: #1E2026 !important;
+  border-color: var(--brand-seal) !important;
+}
+
+[data-theme="dark"] .ant-checkbox-indeterminate .ant-checkbox-inner::after {
+  background-color: var(--brand-seal) !important;
+}
+
+[data-theme="dark"] .ant-checkbox-disabled .ant-checkbox-inner {
+  background-color: #16171C !important;
+  border-color: #2A2C34 !important;
 }
 
 /* ================ TABLE ================ */
-.ant-table {
-  font-family: var(--font-secondary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-base);
+.ant-table-wrapper .ant-table {
+  font-family: var(--font-sans);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.ant-table-wrapper .ant-table-thead > tr > th {
+  background-color: var(--bg-table-head);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  border-bottom: 1px solid var(--border-default);
+}
+
+.ant-table-wrapper .ant-table-thead > tr > th::before {
+  display: none;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr > td {
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr:hover > td {
+  background-color: var(--bg-hover);
+}
+
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-row-selected > td {
+  background-color: var(--brand-seal-soft);
+}
+
+[data-theme="dark"] .ant-table-wrapper .ant-table-container,
+[data-theme="dark"] .ant-table-wrapper .ant-table-cell-fix-right,
+[data-theme="dark"] .ant-table-wrapper .ant-table-cell-fix-left {
+  background-color: var(--bg-surface);
+}
+
+[data-theme="dark"] .ant-table-wrapper .ant-table-thead > tr > th.ant-table-cell-fix-right,
+[data-theme="dark"] .ant-table-wrapper .ant-table-thead > tr > th.ant-table-cell-fix-left {
+  background-color: var(--bg-table-head);
+}
+
+/* ================ INPUTS & SELECTS ================ */
+[data-theme="dark"] .ant-input,
+[data-theme="dark"] .ant-input-affix-wrapper,
+[data-theme="dark"] .ant-select-selector,
+[data-theme="dark"] .ant-picker {
+  background-color: var(--bg-elevated) !important;
+  border-color: var(--border-default) !important;
+  color: var(--text-primary) !important;
+}
+
+[data-theme="dark"] .ant-select-dropdown,
+[data-theme="dark"] .ant-picker-panel-container,
+[data-theme="dark"] .ant-dropdown-menu,
+[data-theme="dark"] .ant-popover-inner {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+}
+
+/* ================ MODALS ================ */
+.ant-modal .ant-modal-content {
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  box-shadow: var(--shadow-modal);
   overflow: hidden;
 }
 
-.ant-table-thead > tr > th {
-  background-color: var(--surface) !important;
-  color: var(--muted-foreground);
-  font-weight: var(--font-weight-medium);
-  font-size: var(--font-size-sm);
-  padding: 14px 20px !important;
-  border-bottom: 1px solid var(--border);
+.ant-modal .ant-modal-header {
+  background-color: var(--bg-surface);
+  border-bottom: 1px solid var(--border-default);
 }
 
-.ant-table-tbody > tr > td {
-  padding: 16px 20px !important;
-  border-bottom: 1px solid var(--border);
-  font-size: var(--font-size-base);
-  color: var(--foreground);
+.ant-modal .ant-modal-footer {
+  border-top: 1px solid var(--border-default);
 }
 
-.ant-table-tbody > tr:hover > td {
-  background-color: var(--surface) !important;
-}
-
-.ant-table-tbody > tr:last-child > td {
-  border-bottom: none;
-}
-
-/* Table Row Selection & Opaque Fixed Columns */
-.ant-table-tbody > tr > td.ant-table-cell-fix-right,
-.ant-table-tbody > tr > td.ant-table-cell-fix-left {
-  background-color: var(--background) !important;
-}
-
-.ant-table-tbody > tr:hover > td.ant-table-cell-fix-right,
-.ant-table-tbody > tr:hover > td.ant-table-cell-fix-left {
-  background-color: var(--surface) !important;
-}
-
-.ant-table-tbody > tr.ant-table-row-selected > td,
-.ant-table-tbody > tr.ant-table-row-selected > td.ant-table-cell-fix-right,
-.ant-table-tbody > tr.ant-table-row-selected > td.ant-table-cell-fix-left {
-  background-color: #FEF4F3 !important;
-}
-
-.ant-table-tbody > tr.ant-table-row-selected:hover > td,
-.ant-table-tbody > tr.ant-table-row-selected:hover > td.ant-table-cell-fix-right,
-.ant-table-tbody > tr.ant-table-row-selected:hover > td.ant-table-cell-fix-left {
-  background-color: #FDECEB !important;
-}
-
-.ant-table-cell-fix-right-first {
-  box-shadow: -6px 0 10px -6px rgba(0, 0, 0, 0.12);
-  border-left: 1px solid var(--border);
-}
-
-/* ================ INPUT ================ */
-.ant-input,
-.ant-input-affix-wrapper {
-  font-family: var(--font-secondary);
-  border-radius: var(--radius-base);
-  border-color: var(--border);
-  padding: 8px 12px;
-}
-
-.ant-input:hover,
-.ant-input-affix-wrapper:hover {
-  border-color: var(--gray-400);
-}
-
-.ant-input:focus,
-.ant-input-affix-wrapper:focus,
-.ant-input-affix-wrapper-focused {
-  border-color: var(--red-primary);
-  box-shadow: 0 0 0 2px rgba(228, 35, 19, 0.1);
-}
-
-/* ================ SELECT ================ */
-.ant-select-selector {
-  font-family: var(--font-secondary);
-  border-radius: var(--radius-base) !important;
-  border-color: var(--border) !important;
-}
-
-.ant-select:hover .ant-select-selector {
-  border-color: var(--gray-400) !important;
-}
-
-.ant-select-focused .ant-select-selector {
-  border-color: var(--red-primary) !important;
-  box-shadow: 0 0 0 2px rgba(228, 35, 19, 0.1) !important;
-}
-
-/* ================ TAG / BADGE ================ */
+/* ================ TAGS & ALERTS ================ */
 .ant-tag {
-  font-family: var(--font-secondary);
-  font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-medium);
-  border-radius: var(--radius-full);
-  padding: 2px 10px;
-  border: none;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
 }
 
-/* Status Tags */
-.ant-tag-success,
-.ant-tag-green {
-  background-color: rgba(34, 197, 94, 0.1);
-  color: var(--success-dark);
+[data-theme="dark"] .ant-alert-success {
+  background-color: var(--status-success-bg);
+  border-color: var(--status-success-border);
 }
 
-.ant-tag-warning,
-.ant-tag-orange {
-  background-color: rgba(245, 158, 11, 0.1);
-  color: var(--warning-dark);
+[data-theme="dark"] .ant-alert-warning {
+  background-color: var(--status-warn-bg);
+  border-color: var(--status-warn-border);
 }
 
-.ant-tag-error,
-.ant-tag-red {
-  background-color: rgba(239, 68, 68, 0.1);
-  color: var(--error-dark);
+[data-theme="dark"] .ant-alert-error {
+  background-color: var(--status-danger-bg);
+  border-color: var(--status-danger-border);
 }
 
-.ant-tag-processing,
-.ant-tag-blue {
-  background-color: rgba(59, 130, 246, 0.1);
-  color: var(--info-dark);
+[data-theme="dark"] .ant-alert-info {
+  background-color: var(--status-info-bg);
+  border-color: var(--status-info-border);
 }
 
 /* ================ PAGINATION ================ */
-.ant-pagination {
-  font-family: var(--font-secondary);
+.ant-pagination .ant-pagination-item-active {
+  background-color: var(--action-primary);
+  border-color: var(--action-primary);
 }
 
-.ant-pagination-item {
-  border-radius: var(--radius-base);
-  border-color: var(--border);
+.ant-pagination .ant-pagination-item-active a {
+  color: var(--action-primary-text);
 }
 
-.ant-pagination-item:hover {
-  border-color: var(--red-primary);
-}
-
-.ant-pagination-item:hover a {
-  color: var(--red-primary);
-}
-
-.ant-pagination-item-active {
-  border-color: var(--red-primary);
-  background-color: var(--red-primary);
-}
-
-.ant-pagination-item-active a {
-  color: var(--background);
-}
-
-.ant-pagination-item-active:hover a {
-  color: var(--background);
-}
-
-/* ================ MODAL ================ */
-.ant-modal-content {
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-}
-
-.ant-modal-header {
-  border-bottom: 1px solid var(--border);
-}
-
-.ant-modal-title {
-  font-family: var(--font-primary);
-  font-weight: var(--font-weight-semibold);
-  font-size: var(--font-size-lg);
-}
-
-.ant-modal-footer {
-  border-top: 1px solid var(--border);
-}
-
-/* ================ CARD ================ */
-.ant-card {
-  border-radius: var(--radius-base);
-  border-color: var(--border);
-}
-
-.ant-card-head {
-  border-bottom-color: var(--border);
-}
-
-.ant-card-head-title {
-  font-family: var(--font-primary);
-  font-weight: var(--font-weight-semibold);
-}
-
-/* ================ MENU ================ */
-.ant-menu {
-  font-family: var(--font-secondary);
-}
-
-/* ================ BREADCRUMB ================ */
-.ant-breadcrumb {
-  font-family: var(--font-secondary);
-}
-
-.ant-breadcrumb a {
-  color: var(--muted-foreground);
-}
-
-.ant-breadcrumb a:hover {
-  color: var(--red-primary);
-}
-
-/* ================ UPLOAD ================ */
-.ant-upload-drag {
-  border-radius: var(--radius-lg) !important;
-  border-color: var(--border) !important;
-  border-style: dashed !important;
-  background-color: var(--surface) !important;
-}
-
-.ant-upload-drag:hover {
-  border-color: var(--red-primary) !important;
-}
-
-.ant-upload-drag-icon .anticon {
-  color: var(--red-primary) !important;
-}
-
-/* ================ MESSAGE / NOTIFICATION ================ */
-.ant-message {
-  font-family: var(--font-secondary);
-}
-
-.ant-notification {
-  font-family: var(--font-secondary);
-}
-
-/* ================ FORM ================ */
-.ant-form-item-label > label {
-  font-family: var(--font-secondary);
-  font-weight: var(--font-weight-medium);
-  color: var(--foreground);
-}
-
-/* ================ ALERT ================ */
-.ant-alert {
-  border-radius: var(--radius-base);
-  font-family: var(--font-secondary);
+.ant-pagination .ant-pagination-item-active:hover a {
+  color: var(--action-primary-text);
 }

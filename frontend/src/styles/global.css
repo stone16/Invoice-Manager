@@ -1,4 +1,4 @@
-/* Global Reset & Base Styles */
+/* Swiss Ledger v2 Global Base Styles (Zero External Fonts) */
 *,
 *::before,
 *::after {
@@ -7,135 +7,118 @@
   box-sizing: border-box;
 }
 
-html {
-  font-size: 16px;
+html,
+body {
+  min-height: 100%;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  background-color: var(--bg-canvas);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-}
-
-body {
-  font-family: var(--font-secondary);
-  font-size: var(--font-size-base);
-  font-weight: var(--font-weight-normal);
-  line-height: var(--line-height-normal);
-  color: var(--foreground);
-  background-color: var(--background);
+  overflow-x: hidden;
+  transition: background-color 180ms ease, color 180ms ease;
 }
 
 #root {
   min-height: 100vh;
+  background-color: var(--bg-canvas);
 }
 
-/* Typography - Headings */
 h1, h2, h3, h4, h5, h6 {
-  font-family: var(--font-primary);
-  font-weight: var(--font-weight-semibold);
-  line-height: var(--line-height-tight);
-  color: var(--black-primary);
+  font-family: var(--font-sans);
+  font-weight: 650;
+  line-height: 1.25;
+  color: var(--text-primary);
 }
 
-h1 {
-  font-size: var(--font-size-3xl);
-}
-
-h2 {
-  font-size: var(--font-size-2xl);
-}
-
-h3 {
-  font-size: var(--font-size-xl);
-}
-
-h4 {
-  font-size: var(--font-size-lg);
-}
-
-h5 {
-  font-size: var(--font-size-md);
-}
-
-h6 {
-  font-size: var(--font-size-base);
-}
-
-/* Typography - Body */
-p {
-  margin-bottom: var(--spacing-base);
-}
-
-/* Links */
 a {
-  color: var(--red-primary);
+  color: var(--brand-seal-text);
   text-decoration: none;
   transition: color var(--transition-fast);
 }
 
 a:hover {
-  color: var(--foreground);
+  color: var(--brand-seal-hover);
 }
 
-/* Focus States */
 :focus-visible {
-  outline: 2px solid var(--red-primary);
+  outline: 2px solid var(--brand-seal);
   outline-offset: 2px;
 }
 
-/* Scrollbar Styling (Webkit) */
+/* Tabular financial figures & monospace identifiers */
+.tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Custom subtle scrollbars */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: var(--surface);
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--gray-400);
+  background: var(--border-strong);
   border-radius: var(--radius-full);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--muted-foreground);
+  background: var(--text-muted);
 }
 
-/* Selection */
 ::selection {
-  background: var(--red-primary);
-  color: var(--background);
+  background: var(--brand-seal);
+  color: #FFFFFF;
 }
 
-/* Utility Classes */
-.text-muted {
-  color: var(--muted-foreground);
+/* Native checkbox darkroom styling (prevents glaring white boxes) */
+[data-theme="dark"] input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid #3E414C;
+  background-color: #1E2026;
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
-.text-success {
-  color: var(--success);
+[data-theme="dark"] input[type="checkbox"]:hover {
+  border-color: #6B6F7D;
 }
 
-.text-warning {
-  color: var(--warning);
+[data-theme="dark"] input[type="checkbox"]:checked {
+  background-color: var(--brand-seal);
+  border-color: var(--brand-seal);
 }
 
-.text-error {
-  color: var(--error);
+[data-theme="dark"] input[type="checkbox"]:checked::after {
+  content: "";
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid #FFFFFF;
+  border-bottom: 2px solid #FFFFFF;
+  transform: rotate(45deg) translate(-0.5px, -1px);
 }
 
-.text-info {
-  color: var(--info);
-}
-
-/* Font Family Utilities */
-.font-primary {
-  font-family: var(--font-primary);
-}
-
-.font-secondary {
-  font-family: var(--font-secondary);
-}
-
-/* Resizable table column styles (preserved from original) */
+/* Resizable table columns */
 .react-resizable {
   position: relative;
   background-clip: padding-box;
@@ -152,9 +135,5 @@ a:hover {
 }
 
 .react-resizable-handle:hover {
-  background-color: rgba(0, 0, 0, 0.06);
-}
-
-.ant-table-thead > tr > th.react-resizable {
-  background-clip: padding-box;
+  background-color: var(--brand-seal-glow);
 }

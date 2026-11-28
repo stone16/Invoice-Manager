@@ -48,10 +48,17 @@ export const uploadInvoices = async (files: File[]): Promise<UploadResponse[]> =
 export interface ListParams {
   page?: number;
   page_size?: number;
+  q?: string;
   status?: string;
+  status_group?: string;
   owner?: string;
+  buyer_name?: string;
+  category?: string;
+  duplicate_only?: boolean;
   start_date?: string;
   end_date?: string;
+  date_from?: string;
+  date_to?: string;
 }
 
 export const listInvoices = async (params: ListParams = {}): Promise<InvoiceListResponse> => {
@@ -65,17 +72,51 @@ export const getInvoice = async (id: number): Promise<InvoiceDetail> => {
   return response.data;
 };
 
-// Get invoice file URL
-export const getInvoiceFileUrl = (id: number): string => {
-  return `/api/invoices/${id}/file`;
+// Get invoice file URL (inline preview by default; pass { download: true } for attachment)
+export const getInvoiceFileUrl = (
+  id: number,
+  options?: { inline?: boolean; download?: boolean }
+): string => {
+  if (options?.download) {
+    return `/api/invoices/${id}/file?download=1`;
+  }
+  return `/api/invoices/${id}/file?inline=1`;
 };
 
-// Update invoice
+// Update invoice (PUT)
 export const updateInvoice = async (
   id: number,
   data: Partial<Invoice>
 ): Promise<Invoice> => {
   const response = await api.put(`/invoices/${id}`, data);
+  return response.data;
+};
+
+// Patch invoice (PATCH)
+export const patchInvoice = async (
+  id: number,
+  data: Partial<Invoice>
+): Promise<Invoice> => {
+  const response = await api.patch(`/invoices/${id}`, data);
+  return response.data;
+};
+
+// Demo seed helpers
+export const seedDemoInvoices = async (): Promise<{
+  seeded: boolean;
+  count: number;
+  invoice_ids: number[];
+  message: string;
+}> => {
+  const response = await api.post('/invoices/demo-seed');
+  return response.data;
+};
+
+export const clearDemoInvoices = async (): Promise<{
+  deleted_count: number;
+  message: string;
+}> => {
+  const response = await api.delete('/invoices/demo-seed');
   return response.data;
 };
 
@@ -108,7 +149,7 @@ export const batchDeleteInvoices = async (
   return response.data;
 };
 
-// Get statistics
+// Get statistics (backward-compatible signature)
 export const getStatistics = async (
   invoiceIds?: number[],
   status?: string,
@@ -126,6 +167,28 @@ export const getStatistics = async (
   }
 
   const response = await api.get('/invoices/statistics', { params });
+  return response.data;
+};
+
+// Get full filtered statistics
+export const getFilteredStatistics = async (
+  params: Omit<ListParams, 'page' | 'page_size'> & { invoice_ids?: number[] } = {}
+): Promise<Statistics> => {
+  const query: Record<string, string | boolean> = {};
+  if (params.invoice_ids && params.invoice_ids.length > 0) {
+    query.invoice_ids = params.invoice_ids.join(',');
+  }
+  if (params.q) query.q = params.q;
+  if (params.status) query.status = params.status;
+  if (params.status_group) query.status_group = params.status_group;
+  if (params.owner) query.owner = params.owner;
+  if (params.buyer_name) query.buyer_name = params.buyer_name;
+  if (params.category) query.category = params.category;
+  if (params.duplicate_only) query.duplicate_only = true;
+  if (params.start_date) query.start_date = params.start_date;
+  if (params.end_date) query.end_date = params.end_date;
+
+  const response = await api.get('/invoices/statistics', { params: query });
   return response.data;
 };
 
@@ -171,13 +234,11 @@ export const batchReprocessInvoices = async (
 
 // LLM Configuration APIs
 
-// Get LLM status
 export const getLLMStatus = async (): Promise<LLMStatusResponse> => {
   const response = await api.get('/settings/llm/status');
   return response.data;
 };
 
-// Configure LLM provider
 export const configureLLM = async (
   config: LLMConfigRequest,
   configToken?: string
@@ -188,13 +249,22 @@ export const configureLLM = async (
   return response.data;
 };
 
-// Test LLM connection
+export const disableLLM = async (configToken?: string): Promise<LLMConfigResponse> => {
+  const response = await api.post(
+    '/settings/llm/disable',
+    {},
+    {
+      headers: configToken ? { 'X-LLM-Config-Token': configToken } : undefined,
+    }
+  );
+  return response.data;
+};
+
 export const testLLMConnection = async (): Promise<LLMTestResponse> => {
   const response = await api.post('/settings/llm/test');
   return response.data;
 };
 
-// Test LLM config before saving
 export const testLLMConfig = async (
   config: LLMConfigTestRequest,
   configToken?: string
@@ -205,7 +275,6 @@ export const testLLMConfig = async (
   return response.data;
 };
 
-// Get available models for a provider
 export const getAvailableModels = async (
   provider?: string,
   visionOnly: boolean = false
@@ -274,7 +343,7 @@ export const getReimbursementSet = async (id: number): Promise<ReimbursementSetD
 
 export const updateReimbursementSet = async (
   id: number,
-  payload: { name?: string; description?: string }
+  payload: { name?: string; description?: string | null }
 ): Promise<ReimbursementSetSummary> => {
   const response = await api.patch(`/reimbursement-sets/${id}`, payload);
   return response.data;

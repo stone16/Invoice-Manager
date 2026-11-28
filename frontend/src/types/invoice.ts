@@ -8,6 +8,8 @@ export enum InvoiceStatus {
   NOT_REIMBURSED = '未报销', // Not yet reimbursed
 }
 
+export type FieldBBoxes = Record<string, [number, number, number, number]>;
+
 export interface Invoice {
   id: number;
   file_name: string;
@@ -27,6 +29,13 @@ export interface Invoice {
   amount: number | null;
   tax_rate: string | null;
   tax_amount: number | null;
+  reimbursable_amount?: number | null;
+  reimbursement_note?: string | null;
+  field_bboxes?: FieldBBoxes | null;
+  category?: string | null;
+  reimbursement_set_id?: number | null;
+  reimbursement_set_name?: string | null;
+  unresolved_diff_count?: number;
   status: InvoiceStatus;
   owner: string | null;
   duplicate_warning?: string | null;
@@ -101,11 +110,42 @@ export interface InvoiceListResponse {
   page_size: number;
 }
 
+export interface CategoryBreakdownItem {
+  category: string;
+  count: number;
+  amount: number | string;
+  total_with_tax: number | string;
+}
+
+export interface TaxRateBreakdownItem {
+  tax_rate: string;
+  count: number;
+  tax_amount: number | string;
+}
+
 export interface Statistics {
   count: number;
-  total_amount: number;
-  total_tax: number;
-  total_with_tax: number;
+  total_count: number;
+  pending_count: number;
+  confirmed_count: number;
+  reimbursed_count: number;
+  duplicate_count: number;
+  total_amount: number | string;
+  total_tax: number | string;
+  total_with_tax: number | string;
+  total_reimbursable: number | string;
+  status_breakdown: Record<string, number>;
+  category_breakdown: CategoryBreakdownItem[];
+  tax_rate_breakdown: TaxRateBreakdownItem[];
+  buyers: string[];
+  owners: string[];
+  global_counts: {
+    all?: number;
+    pending?: number;
+    duplicate?: number;
+    confirmed?: number;
+    reimbursed?: number;
+  };
 }
 
 export interface UploadResponse {
@@ -132,6 +172,7 @@ export interface ReimbursementSetSummary {
   total_amount: number | string;
   total_tax: number | string;
   total_with_tax: number | string;
+  total_reimbursable?: number | string;
   created_at: string;
   updated_at: string;
 }
@@ -151,6 +192,8 @@ export interface ReimbursementSetItem {
   amount: number | string | null;
   tax_amount: number | string | null;
   total_with_tax: number | string | null;
+  reimbursable_amount?: number | string | null;
+  reimbursement_note?: string | null;
   status: InvoiceStatus;
 }
 

@@ -1,11 +1,12 @@
-/* Main Layout Container */
 .layoutContainer {
   display: flex;
   min-height: 100vh;
-  background-color: var(--background);
+  width: 100%;
+  max-width: 100vw;
+  overflow-x: hidden;
+  background-color: var(--bg-canvas);
 }
 
-/* Main Content Area */
 .mainContent {
   flex: 1;
   min-width: 0;
@@ -13,25 +14,22 @@
   min-height: 100vh;
   display: flex;
   flex-direction: column;
+  overflow-x: hidden;
+  transition: margin-left 180ms var(--ease-spring);
 }
 
-/* Content Wrapper */
+.mainContent.mainCollapsed {
+  margin-left: var(--sidebar-collapsed-width);
+}
+
 .contentWrapper {
   flex: 1;
   min-width: 0;
-  padding: var(--content-padding-y) var(--content-padding-x);
+  padding: 18px 24px 24px;
 }
 
-/* LLM Promo Alert */
-.llmPromoAlert {
-  margin-bottom: var(--spacing-xl);
-}
-
-/* Footer */
-.footer {
-  text-align: center;
-  padding: var(--spacing-base) var(--content-padding-x);
-  color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
-  border-top: 1px solid var(--border);
+@media (max-width: 1320px) {
+  .contentWrapper {
+    padding: 16px 18px 20px;
+  }
 }
