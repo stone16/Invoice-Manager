@@ -4,6 +4,7 @@ import { message } from 'antd';
 import UploadPage from './pages/UploadPage';
 import InvoiceListPage from './pages/InvoiceListPage';
 import InvoiceDetailPage from './pages/InvoiceDetailPage';
+import ReimbursementSetsPage from './pages/ReimbursementSetsPage';
 import LLMConfigModal from './components/LLMConfigModal';
 import OnboardingGuide from './components/OnboardingGuide';
 import { MainLayout } from './components/layout';
@@ -119,6 +120,7 @@ function AppContent() {
       <Routes>
         <Route path="/" element={<InvoiceListPage />} />
         <Route path="/upload" element={<UploadPage />} />
+        <Route path="/reimbursement-sets" element={<ReimbursementSetsPage />} />
         <Route path="/invoices/:id" element={<InvoiceDetailPage />} />
       </Routes>
 

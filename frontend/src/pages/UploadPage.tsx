@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Upload, message, List, Tag } from 'antd';
-import { UploadOutlined, CheckCircleOutlined, CloseCircleOutlined } from '@ant-design/icons';
+import { Upload, message, List, Tag, Alert, Space } from 'antd';
+import { UploadOutlined, CheckCircleOutlined, CloseCircleOutlined, WarningOutlined } from '@ant-design/icons';
 import type { UploadFile } from 'antd/es/upload/interface';
 import { uploadInvoices } from '../services/api';
 import type { UploadResponse } from '../types/invoice';
@@ -31,6 +31,11 @@ function UploadPage() {
       if (successCount > 0) {
         message.success(`成功上传 ${successCount} 个文件`);
         setFileList([]);
+      }
+
+      const dupCount = response.filter((r) => r.duplicate_warning).length;
+      if (dupCount > 0) {
+        message.warning(`其中 ${dupCount} 个文件检测到疑似重复，请核对下方提示`);
       }
 
       const failCount = response.filter((r) => r.status === 'error').length;
@@ -127,8 +132,29 @@ function UploadPage() {
                         <CloseCircleOutlined style={{ color: '#ff4d4f', fontSize: 24 }} />
                       )
                     }
-                    title={item.file_name}
-                    description={item.message}
+                    title={
+                      <Space size={8}>
+                        <span>{item.file_name}</span>
+                        {item.duplicate_warning && (
+                          <Tag color="warning" icon={<WarningOutlined />}>
+                            疑似重复
+                          </Tag>
+                        )}
+                      </Space>
+                    }
+                    description={
+                      <div>
+                        <div>{item.message}</div>
+                        {item.duplicate_warning && (
+                          <Alert
+                            type="warning"
+                            showIcon
+                            style={{ marginTop: 8 }}
+                            message={item.duplicate_warning}
+                          />
+                        )}
+                      </div>
+                    }
                   />
                   {item.status === 'success' && (
                     <Tag color="success">ID: {item.id}</Tag>

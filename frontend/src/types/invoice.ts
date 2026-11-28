@@ -29,6 +29,7 @@ export interface Invoice {
   tax_amount: number | null;
   status: InvoiceStatus;
   owner: string | null;
+  duplicate_warning?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -112,6 +113,52 @@ export interface UploadResponse {
   file_name: string;
   status: string;
   message: string;
+  duplicate_warning?: string | null;
+}
+
+export interface CheckIssue {
+  level: 'error' | 'warning' | string;
+  code: string;
+  seqs: number[];
+  message: string;
+  suggestion?: string;
+}
+
+export interface ReimbursementSetSummary {
+  id: number;
+  name: string;
+  description: string | null;
+  item_count: number;
+  total_amount: number | string;
+  total_tax: number | string;
+  total_with_tax: number | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReimbursementSetItem {
+  position: number;
+  invoice_id: number;
+  file_name: string;
+  file_type: string;
+  invoice_number: string | null;
+  issue_date: string | null;
+  buyer_name: string | null;
+  buyer_tax_id: string | null;
+  seller_name: string | null;
+  seller_tax_id: string | null;
+  item_name: string | null;
+  amount: number | string | null;
+  tax_amount: number | string | null;
+  total_with_tax: number | string | null;
+  status: InvoiceStatus;
+}
+
+export interface ReimbursementSetDetail extends ReimbursementSetSummary {
+  items: ReimbursementSetItem[];
+  issues: CheckIssue[];
+  error_count: number;
+  warning_count: number;
 }
 
 // LLM Configuration Types

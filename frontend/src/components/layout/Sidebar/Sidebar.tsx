@@ -19,6 +19,7 @@ interface SidebarProps {
 const navItems: NavItem[] = [
   { path: '/', label: '发票列表' },
   { path: '/upload', label: '上传发票' },
+  { path: '/reimbursement-sets', label: '报销集' },
 ];
 
 export default function Sidebar({ llmConfigured, onOpenLLMConfig }: SidebarProps) {

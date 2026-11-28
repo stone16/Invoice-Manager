@@ -11,6 +11,9 @@ import type {
   LLMConfigResponse,
   LLMTestResponse,
   ModelsResponse,
+  CheckIssue,
+  ReimbursementSetSummary,
+  ReimbursementSetDetail,
 } from '../types/invoice';
 
 const api = axios.create({
@@ -216,6 +219,181 @@ export const getAvailableModels = async (
   }
   const response = await api.get('/settings/models', { params });
   return response.data;
+};
+
+// Reimbursement Sets APIs
+
+export class ReimbursementExportError extends Error {
+  status: number;
+  code?: string;
+  issues: CheckIssue[];
+
+  constructor(message: string, status: number, code?: string, issues: CheckIssue[] = []) {
+    super(message);
+    this.name = 'ReimbursementExportError';
+    this.status = status;
+    this.code = code;
+    this.issues = issues;
+  }
+}
+
+export const extractApiErrorMessage = (error: unknown, fallback: string): string => {
+  if (axios.isAxiosError(error)) {
+    const detail = error.response?.data?.detail;
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail;
+    }
+    if (detail && typeof detail === 'object' && typeof detail.message === 'string') {
+      return detail.message;
+    }
+  }
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  return fallback;
+};
+
+export const listReimbursementSets = async (): Promise<ReimbursementSetSummary[]> => {
+  const response = await api.get('/reimbursement-sets');
+  return response.data;
+};
+
+export const createReimbursementSet = async (payload: {
+  name: string;
+  description?: string;
+  invoice_ids?: number[];
+}): Promise<ReimbursementSetDetail> => {
+  const response = await api.post('/reimbursement-sets', payload);
+  return response.data;
+};
+
+export const getReimbursementSet = async (id: number): Promise<ReimbursementSetDetail> => {
+  const response = await api.get(`/reimbursement-sets/${id}`);
+  return response.data;
+};
+
+export const updateReimbursementSet = async (
+  id: number,
+  payload: { name?: string; description?: string }
+): Promise<ReimbursementSetSummary> => {
+  const response = await api.patch(`/reimbursement-sets/${id}`, payload);
+  return response.data;
+};
+
+export const deleteReimbursementSet = async (id: number): Promise<void> => {
+  await api.delete(`/reimbursement-sets/${id}`);
+};
+
+export const addItemsToReimbursementSet = async (
+  id: number,
+  invoiceIds: number[]
+): Promise<ReimbursementSetDetail> => {
+  const response = await api.post(`/reimbursement-sets/${id}/items`, {
+    invoice_ids: invoiceIds,
+  });
+  return response.data;
+};
+
+export const removeItemFromReimbursementSet = async (
+  id: number,
+  invoiceId: number
+): Promise<ReimbursementSetDetail> => {
+  const response = await api.delete(`/reimbursement-sets/${id}/items/${invoiceId}`);
+  return response.data;
+};
+
+export const reorderReimbursementSetItems = async (
+  id: number,
+  invoiceIds: number[]
+): Promise<ReimbursementSetDetail> => {
+  const response = await api.put(`/reimbursement-sets/${id}/items/order`, {
+    invoice_ids: invoiceIds,
+  });
+  return response.data;
+};
+
+const _parseDownloadFilename = (disposition: string | undefined, fallback: string): string => {
+  if (!disposition) return fallback;
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;\n]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      return utf8Match[1].trim();
+    }
+  }
+  const plainMatch = disposition.match(/filename="?([^";\n]+)"?/i);
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim();
+  }
+  return fallback;
+};
+
+export const exportReimbursementSet = async (
+  id: number,
+  format: 'excel' | 'pdf' | 'zip',
+  setName?: string
+): Promise<string> => {
+  const extMap: Record<'excel' | 'pdf' | 'zip', string> = {
+    excel: 'xlsx',
+    pdf: 'pdf',
+    zip: 'zip',
+  };
+  const fallbackName = `${setName || `reimbursement_set_${id}`}.${extMap[format]}`;
+
+  try {
+    const response = await api.get(`/reimbursement-sets/${id}/export/${format}`, {
+      responseType: 'blob',
+    });
+    const filename = _parseDownloadFilename(response.headers['content-disposition'], fallbackName);
+    const blob = response.data instanceof Blob ? response.data : new Blob([response.data]);
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
+    return filename;
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response) {
+      const status = error.response.status;
+      const data = error.response.data;
+      let messageText = `导出失败（HTTP ${status}）`;
+      let code: string | undefined;
+      let issues: CheckIssue[] = [];
+
+      if (data instanceof Blob) {
+        try {
+          const text = await data.text();
+          const parsed = JSON.parse(text);
+          const detail = parsed?.detail;
+          if (typeof detail === 'string') {
+            messageText = detail;
+          } else if (detail && typeof detail === 'object') {
+            if (typeof detail.message === 'string') messageText = detail.message;
+            if (typeof detail.code === 'string') code = detail.code;
+            if (Array.isArray(detail.issues)) issues = detail.issues;
+          }
+        } catch {
+          // Non-JSON error body; keep fallback status message
+        }
+      } else if (data?.detail) {
+        const detail = data.detail;
+        if (typeof detail === 'string') {
+          messageText = detail;
+        } else if (typeof detail === 'object') {
+          if (typeof detail.message === 'string') messageText = detail.message;
+          if (typeof detail.code === 'string') code = detail.code;
+          if (Array.isArray(detail.issues)) issues = detail.issues;
+        }
+      }
+
+      throw new ReimbursementExportError(messageText, status, code, issues);
+    }
+    throw new ReimbursementExportError('导出失败，请检查网络连接后重试', 0);
+  }
 };
 
 export default api;

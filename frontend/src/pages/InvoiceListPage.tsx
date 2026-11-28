@@ -14,6 +14,8 @@ import {
   Statistic,
   Row,
   Col,
+  Tooltip,
+  Form,
 } from 'antd';
 import {
   EyeOutlined,
@@ -22,11 +24,24 @@ import {
   ReloadOutlined,
   DownloadOutlined,
   SyncOutlined,
+  FolderAddOutlined,
+  PlusOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { listInvoices, deleteInvoice, batchUpdateInvoices, batchDeleteInvoices, batchReprocessInvoices, getStatistics } from '../services/api';
-import type { Invoice, Statistics } from '../types/invoice';
+import {
+  listInvoices,
+  deleteInvoice,
+  batchUpdateInvoices,
+  batchDeleteInvoices,
+  batchReprocessInvoices,
+  getStatistics,
+  listReimbursementSets,
+  createReimbursementSet,
+  addItemsToReimbursementSet,
+  extractApiErrorMessage,
+} from '../services/api';
+import type { Invoice, ReimbursementSetSummary, Statistics } from '../types/invoice';
 import { InvoiceStatus } from '../types/invoice';
 import ResizableTitle from '../components/ResizableTitle';
 import ColumnSelector from '../components/ColumnSelector';
@@ -56,6 +71,14 @@ function InvoiceListPage() {
   const [pageSize, setPageSize] = useState(20);
   const [selectedRowKeys, setSelectedRowKeys] = useState<number[]>([]);
   const [statistics, setStatistics] = useState<Statistics | null>(null);
+
+  // Batch reimbursement set modals
+  const [createSetModalOpen, setCreateSetModalOpen] = useState(false);
+  const [addToSetModalOpen, setAddToSetModalOpen] = useState(false);
+  const [existingSets, setExistingSets] = useState<ReimbursementSetSummary[]>([]);
+  const [targetSetId, setTargetSetId] = useState<number | undefined>();
+  const [submittingSet, setSubmittingSet] = useState(false);
+  const [createSetForm] = Form.useForm();
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<string | undefined>();
@@ -233,6 +256,72 @@ function InvoiceListPage() {
     window.open(url, '_blank');
   };
 
+  const handleOpenCreateSetModal = () => {
+    if (selectedRowKeys.length === 0) {
+      message.warning('请先选择发票');
+      return;
+    }
+    createSetForm.resetFields();
+    setCreateSetModalOpen(true);
+  };
+
+  const handleConfirmCreateSet = async () => {
+    try {
+      const values = await createSetForm.validateFields();
+      setSubmittingSet(true);
+      const created = await createReimbursementSet({
+        name: values.name,
+        description: values.description || undefined,
+        invoice_ids: selectedRowKeys,
+      });
+      message.success(`已创建报销集「${created.name}」（共 ${created.item_count} 张发票）`);
+      setCreateSetModalOpen(false);
+      setSelectedRowKeys([]);
+      navigate(`/reimbursement-sets?setId=${created.id}`);
+    } catch (error) {
+      if (error && typeof error === 'object' && 'errorFields' in error) {
+        return;
+      }
+      message.error(extractApiErrorMessage(error, '新建报销集失败'));
+    } finally {
+      setSubmittingSet(false);
+    }
+  };
+
+  const handleOpenAddToSetModal = async () => {
+    if (selectedRowKeys.length === 0) {
+      message.warning('请先选择发票');
+      return;
+    }
+    try {
+      const sets = await listReimbursementSets();
+      setExistingSets(sets);
+      setTargetSetId(sets[0]?.id);
+      setAddToSetModalOpen(true);
+    } catch (error) {
+      message.error(extractApiErrorMessage(error, '获取报销集列表失败'));
+    }
+  };
+
+  const handleConfirmAddToSet = async () => {
+    if (!targetSetId) {
+      message.warning('请选择目标报销集');
+      return;
+    }
+    setSubmittingSet(true);
+    try {
+      const updated = await addItemsToReimbursementSet(targetSetId, selectedRowKeys);
+      message.success(`已加入报销集「${updated.name}」（当前共 ${updated.item_count} 张）`);
+      setAddToSetModalOpen(false);
+      setSelectedRowKeys([]);
+      navigate(`/reimbursement-sets?setId=${updated.id}`);
+    } catch (error) {
+      message.error(extractApiErrorMessage(error, '加入报销集失败'));
+    } finally {
+      setSubmittingSet(false);
+    }
+  };
+
   // All column definitions
   const allColumnDefinitions: Record<string, ColumnsType<Invoice>[number]> = useMemo(
     () => ({
@@ -242,7 +331,18 @@ function InvoiceListPage() {
         key: 'invoice_number',
         width: columnWidths.invoice_number,
         ellipsis: true,
-        render: (val) => val || '-',
+        render: (val, record) => (
+          <Space size={6}>
+            <span>{val || '-'}</span>
+            {record.duplicate_warning && (
+              <Tooltip title={record.duplicate_warning}>
+                <Tag color="warning" style={{ marginRight: 0 }}>
+                  疑似重复
+                </Tag>
+              </Tooltip>
+            )}
+          </Space>
+        ),
         onHeaderCell: () => ({
           width: columnWidths.invoice_number,
           onResize: handleColumnResize('invoice_number'),
@@ -660,6 +760,20 @@ function InvoiceListPage() {
 
         {selectedRowKeys.length > 0 && (
           <>
+            <Button
+              type="primary"
+              className={styles.primaryButton}
+              icon={<PlusOutlined />}
+              onClick={handleOpenCreateSetModal}
+            >
+              新建报销集
+            </Button>
+            <Button
+              icon={<FolderAddOutlined />}
+              onClick={handleOpenAddToSetModal}
+            >
+              加入已有报销集
+            </Button>
             <Select
               placeholder="批量修改状态"
               style={{ width: 140 }}
@@ -743,6 +857,61 @@ function InvoiceListPage() {
           />
         </div>
       </div>
+
+      {/* Create Reimbursement Set Modal */}
+      <Modal
+        title={`新建报销集（已选 ${selectedRowKeys.length} 张发票）`}
+        open={createSetModalOpen}
+        onOk={handleConfirmCreateSet}
+        onCancel={() => setCreateSetModalOpen(false)}
+        confirmLoading={submittingSet}
+        okText="创建并查看"
+        cancelText="取消"
+      >
+        <Form form={createSetForm} layout="vertical" style={{ marginTop: 16 }}>
+          <Form.Item
+            name="name"
+            label="报销集名称"
+            rules={[{ required: true, message: '请输入报销集名称' }]}
+          >
+            <Input placeholder="例如：2026-05 差旅报销" maxLength={200} />
+          </Form.Item>
+          <Form.Item name="description" label="备注说明（可选）">
+            <Input.TextArea rows={3} placeholder="可填写项目或事由说明" maxLength={2000} />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Add to Existing Reimbursement Set Modal */}
+      <Modal
+        title={`加入已有报销集（已选 ${selectedRowKeys.length} 张发票）`}
+        open={addToSetModalOpen}
+        onOk={handleConfirmAddToSet}
+        onCancel={() => setAddToSetModalOpen(false)}
+        confirmLoading={submittingSet}
+        okButtonProps={{ disabled: existingSets.length === 0 }}
+        okText="确认加入"
+        cancelText="取消"
+      >
+        {existingSets.length === 0 ? (
+          <p style={{ marginTop: 16, color: 'var(--muted-foreground)' }}>
+            暂无已有报销集，请先点击「新建报销集」。
+          </p>
+        ) : (
+          <div style={{ marginTop: 16 }}>
+            <Select
+              style={{ width: '100%' }}
+              placeholder="选择报销集"
+              value={targetSetId}
+              onChange={(val) => setTargetSetId(val)}
+              options={existingSets.map((s) => ({
+                label: `${s.name}（${s.item_count} 张 / ¥${Number(s.total_with_tax).toFixed(2)}）`,
+                value: s.id,
+              }))}
+            />
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }
