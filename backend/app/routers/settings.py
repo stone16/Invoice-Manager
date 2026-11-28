@@ -7,6 +7,8 @@ from typing import Optional, List
 from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Header
 
+from app import config as app_config
+
 logger = logging.getLogger(__name__)
 
 
@@ -16,13 +18,14 @@ def _update_env_file(updates: dict[str, str]) -> None:
     Preserves existing entries and comments, updates existing keys,
     and appends new keys at the end.
     """
-    env_path = Path(__file__).parent.parent.parent / ".env"
+    env_path = Path(app_config.get_env_file_path())
+    env_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Read existing content
     existing_lines = []
     existing_keys = set()
     if env_path.exists():
-        with open(env_path, "r") as f:
+        with open(env_path, "r", encoding="utf-8") as f:
             for line in f:
                 stripped = line.strip()
                 # Track existing keys (ignore comments and empty lines)
@@ -53,10 +56,10 @@ def _update_env_file(updates: dict[str, str]) -> None:
             new_lines.append(f"{key}={value}\n")
 
     # Write back
-    with open(env_path, "w") as f:
+    with open(env_path, "w", encoding="utf-8") as f:
         f.writelines(new_lines)
 
-    logger.info(f"Updated .env file with keys: {list(updates.keys())}")
+    logger.info(f"Updated .env file ({env_path}) with keys: {list(updates.keys())}")
 
 
 def _require_llm_config_token(
@@ -79,7 +82,6 @@ def _require_llm_config_token(
     if not candidate or candidate != required_token:
         raise HTTPException(status_code=401, detail="未授权")
 
-from app.config import get_settings, clear_settings_cache
 from app.services.llm_service import get_llm_service, reset_llm_service, PROVIDERS
 from app.services.model_registry import get_models_with_fallback
 
@@ -143,7 +145,7 @@ DEFAULT_MODELS = {
 @router.get("/llm/status", response_model=LLMStatusResponse)
 async def get_llm_status():
     """Get LLM configuration status."""
-    settings = get_settings()
+    settings = app_config.get_settings()
     llm_service = get_llm_service()
 
     active_provider = settings.get_active_llm_provider()
@@ -180,7 +182,7 @@ async def configure_llm(
     provider = request.provider.lower()
 
     _require_llm_config_token(
-        os.environ.get("LLM_CONFIG_TOKEN", ""),
+        app_config.get_settings().llm_config_token,
         x_llm_config_token,
         authorization,
     )
@@ -223,11 +225,11 @@ async def configure_llm(
         _update_env_file(env_updates)
 
         # Clear caches to reload settings
-        clear_settings_cache()
+        app_config.clear_settings_cache()
         reset_llm_service()
 
         # Verify configuration
-        new_settings = get_settings()
+        new_settings = app_config.get_settings()
         if not new_settings.is_llm_configured():
             raise HTTPException(status_code=500, detail="配置失败，请检查API密钥是否正确")
 
@@ -281,7 +283,7 @@ async def test_llm_connection():
 
 def _get_provider_model(provider_name: str) -> Optional[str]:
     """Get the configured model for a provider."""
-    settings = get_settings()
+    settings = app_config.get_settings()
     model_map = {
         "openai": settings.openai_model,
         "anthropic": settings.anthropic_model,
@@ -295,7 +297,7 @@ def _get_provider_model(provider_name: str) -> Optional[str]:
 
 def _get_provider_base_url(provider_name: str) -> Optional[str]:
     """Get the configured base URL for a provider."""
-    settings = get_settings()
+    settings = app_config.get_settings()
     url_map = {
         "openai": settings.openai_base_url,
         "anthropic": settings.anthropic_base_url,

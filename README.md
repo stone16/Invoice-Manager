@@ -204,28 +204,38 @@
 
 ## 🚀 快速开始 | Quick Start
 
-### 最简3步启动 | 3 Steps to Start
+### 方式一：普通用户 / NAS 免构建部署（推荐）
+
+无需克隆代码，无需手工创建 `.env`，直接拉取单镜像即可启动（支持 x86_64 与 ARM64）：
+
+```bash
+# 下载编排文件并启动（NAS 用户可直接复制 deploy/docker-compose.yml 到 Docker 项目面板）
+curl -fsSLO https://raw.githubusercontent.com/stone16/Invoice-Manager/main/deploy/docker-compose.yml
+docker compose up -d
+```
+
+- 浏览器访问：`http://<设备或NAS的IP>:15173`（部署在 NAS 上请勿使用 `localhost`）
+- API 文档：`http://<设备或NAS的IP>:15173/docs`
+- 详细 NAS（绿联 / 群晖 / 威联通 / 飞牛 fnOS）图文步骤与 FAQ 请查看 **[`deploy/README.md`](deploy/README.md)**。
+
+### 方式二：开发者源码启动
 
 ```bash
 # 1. 克隆项目 | Clone
-git clone https://github.com/YOUR_USERNAME/invoice_manager.git
-cd invoice_manager
+git clone https://github.com/stone16/Invoice-Manager.git
+cd Invoice-Manager
 
-# 2. 配置LLM (可选) | Configure LLM (Optional)
-# 在 backend/.env 中设置 API Key，或稍后在界面中配置
-# Set API Key in backend/.env, or configure later in UI
-
-# 3. 启动服务 | Start Services
-docker-compose up -d
+# 2. 启动服务（无需提前创建 backend/.env，LLM 可在界面「设置」中配置）
+docker compose up -d --build
 ```
 
 ### 访问地址 | Access URLs
 
-| 服务 | 地址 | 说明 |
-|-----|------|------|
-| 前端界面 | http://localhost:15173 | 主操作界面 |
-| 后端 API | http://localhost:18080 | REST API |
-| API 文档 | http://localhost:18080/docs | Swagger UI |
+| 服务 | 单镜像 / NAS 部署 | 开发者源码模式 | 说明 |
+|-----|-----------------|--------------|------|
+| 前端界面 | `http://<IP>:15173` | `http://localhost:15173` | 主操作界面 |
+| API 文档 | `http://<IP>:15173/docs` | `http://localhost:18080/docs` | Swagger UI |
+| 后端直连 | （同源 `/api`） | `http://localhost:18080` | 开发调试用 REST API |
 
 ### 配置 LLM | Configure LLM
 
@@ -408,8 +418,7 @@ invoice_manager/
 │   │   ├── schemas/           # Pydantic 数据验证
 │   │   ├── config.py          # 配置管理
 │   │   └── main.py            # 应用入口
-│   ├── requirements.txt
-│   └── Dockerfile
+│   └── requirements.txt
 │
 ├── frontend/                   # React 前端
 │   ├── src/
@@ -439,7 +448,12 @@ invoice_manager/
 │   ├── invoice-manager.pen    # UI 设计稿 (Pencil)
 │   └── UI_REDESIGN.md         # 设计规范文档
 │
-├── docker-compose.yml          # 容器编排
+├── deploy/                     # NAS / 免构建单镜像部署
+│   ├── docker-compose.yml     # 2 容器生产编排
+│   └── README.md              # NAS 中文部署指南与 FAQ
+│
+├── Dockerfile                  # 多阶段构建（web → backend → app）
+├── docker-compose.yml          # 开发者源码编排
 └── README.md
 ```
 

@@ -1,6 +1,15 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
+import os
 from functools import lru_cache
 from typing import Optional
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def get_env_file_path() -> str:
+    """Return the configured .env file path (defaults to '.env')."""
+    return os.getenv("INVOICE_ENV_FILE") or ".env"
+
+
+ENV_FILE = get_env_file_path()
 
 
 class Settings(BaseSettings):
@@ -10,6 +19,9 @@ class Settings(BaseSettings):
     # LLM Provider Configuration
     # Supported providers: openai, anthropic, google, qwen, deepseek, zhipu
     llm_provider: str = ""  # Active provider (empty = not configured)
+
+    # Optional admin token for /api/settings/llm/configure
+    llm_config_token: str = ""
 
     # OpenAI
     openai_api_key: str = ""
@@ -55,7 +67,7 @@ class Settings(BaseSettings):
     # App
     debug: bool = True
 
-    model_config = SettingsConfigDict(env_file=".env")
+    model_config = SettingsConfigDict(env_file=ENV_FILE, extra="ignore")
 
     def get_active_llm_provider(self) -> Optional[str]:
         """Get the active LLM provider based on configuration."""
@@ -86,7 +98,7 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    return Settings(_env_file=get_env_file_path())
 
 
 def clear_settings_cache():

@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 
@@ -11,12 +12,17 @@ router = APIRouter()
 async def health_check(db: AsyncSession = Depends(get_db)):
     try:
         await db.execute(text("SELECT 1"))
-        db_status = "healthy"
+        return {
+            "status": "ok",
+            "database": "healthy",
+            "service": "发票管理系统",
+        }
     except Exception as e:
-        db_status = f"unhealthy: {str(e)}"
-
-    return {
-        "status": "ok",
-        "database": db_status,
-        "service": "发票管理系统"
-    }
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "database": f"unhealthy: {str(e)}",
+                "service": "发票管理系统",
+            },
+        )

@@ -1,6 +1,8 @@
-from fastapi import FastAPI, Request
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
 
 from app.config import get_settings
@@ -48,6 +50,23 @@ async def startup():
         await conn.run_sync(Base.metadata.create_all)
 
 
-@app.get("/")
-async def root():
-    return {"message": "发票管理系统 API", "version": "1.0.0"}
+STATIC_DIR = (Path(__file__).resolve().parent.parent / "static").resolve()
+
+if STATIC_DIR.is_dir():
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        if full_path:
+            candidate = (STATIC_DIR / full_path).resolve()
+            if STATIC_DIR in candidate.parents and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(STATIC_DIR / "index.html")
+else:
+    @app.get("/")
+    async def root():
+        return {"message": "发票管理系统 API", "version": "1.0.0"}

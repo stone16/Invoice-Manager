@@ -1,9 +1,8 @@
-version: '3.8'
-
 services:
   db:
     image: postgres:16-alpine
     container_name: invoice_db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
@@ -13,18 +12,19 @@ services:
     ports:
       - "5435:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d invoice_db"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 20
+      start_period: 30s
 
   backend:
     build:
-      context: ./backend
+      context: .
       dockerfile: Dockerfile
+      target: backend
     container_name: invoice_backend
-    env_file:
-      - ./backend/.env
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/invoice_db
       DEBUG: "true"
@@ -36,6 +36,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/api/health', timeout=4)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     command: uvicorn app.main:app --host 0.0.0.0 --port 18080 --reload
 
   frontend:
@@ -43,13 +49,15 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     container_name: invoice_frontend
+    restart: unless-stopped
     volumes:
       - ./frontend:/app
       - /app/node_modules
     ports:
       - "15173:15173"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     environment:
       - VITE_API_URL=http://backend:18080
 

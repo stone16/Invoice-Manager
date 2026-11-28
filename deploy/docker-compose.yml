@@ -1,0 +1,41 @@
+# Invoice Manager · NAS / 单镜像免构建部署版
+# 无需克隆源码、无需手建 .env，在 NAS 的「Docker / 项目 / Compose」中直接粘贴即可启动。
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres      # 数据库不对外暴露端口，仅容器内部访问
+      POSTGRES_DB: invoice_db
+      TZ: Asia/Shanghai
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d invoice_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  app:
+    image: ${INVOICE_IMAGE:-ghcr.io/stone16/invoice-manager:latest}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/invoice_db
+      TZ: Asia/Shanghai
+      # 可选：局域网多人使用时建议设置管理员口令，修改 LLM 配置时需输入
+      # LLM_CONFIG_TOKEN: "change-me"
+    ports:
+      - "15173:18080"                   # 浏览器访问 http://<NAS的IP>:15173
+    volumes:
+      - app_data:/data                  # 持久化保存界面中配置的 LLM 密钥 (/data/.env)
+      - ocr_models:/root/.paddleocr     # 缓存 OCR 模型，避免重启重复下载
+
+volumes:
+  db_data:
+  app_data:
+  ocr_models:
