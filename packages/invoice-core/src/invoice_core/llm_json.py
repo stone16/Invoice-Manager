@@ -59,14 +59,14 @@ def normalize_field_value(field_name: str, value: Any) -> Optional[str]:
 
 
 def parse_json_response(content: str, provider_name: str = "llm") -> Dict[str, Any]:
-    """Parse JSON from LLM response with schema validation and data cleaning.
+    """Parse JSON from LLM response by verifying a JSON object, ignoring unknown keys, and normalizing expected fields.
 
     Args:
         content: Raw response content from LLM
         provider_name: Name of the provider for logging
 
     Returns:
-        Parsed and validated dictionary of fields
+        Normalized dictionary of expected invoice fields
     """
     # Try to extract JSON from response
     if content.startswith("```"):

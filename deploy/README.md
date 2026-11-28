@@ -93,9 +93,10 @@ ports:
 - 若维护者已开启 Docker Hub 同步，可将 `image:` 替换为对应的 Docker Hub 镜像地址（或设置环境变量 `INVOICE_IMAGE=<namespace>/invoice-manager:latest`）。
 
 ### 3. PDF 电子发票能识别，但手机拍的图片 / 扫描件识别失败或进程崩溃？
-部分老旧低功耗 NAS CPU（如 Intel J4125、N5105 等赛扬处理器）不支持 AVX 指令集，PaddlePaddle 预编译包在图片 OCR 时可能会因缺少 AVX 报错。
-- **数电 PDF 发票不受 AVX 限制**：系统会优先通过 `pdfplumber` 直接读取 PDF 文字层，无需触发 PaddleOCR，可正常识别。
-- **纯图片 / 扫描件目前依赖带 AVX 指令集的 CPU**：当前版本图片/扫描件识别仍依赖本地 PaddleOCR，需要在支持 AVX 的设备上运行，后续版本将补齐无 AVX 降级方案。
+这主要与 **x86 架构** 下部分老旧低功耗 NAS CPU（如 Intel J4125、N5105 等赛扬处理器）不支持 AVX 指令集有关，PaddlePaddle 预编译包在 x86 无 AVX 环境下执行图片 OCR 可能会报错或崩溃：
+- **数电 PDF 发票不受 AVX 限制**：系统会优先通过 `pdfplumber` 直接读取 PDF 文字层，无需触发 PaddleOCR，在无 AVX 的 x86 设备上也可正常识别。
+- **x86 无 AVX 设备的纯图片 / 扫描件识别受限**：当前版本图片 / 扫描件识别仍依赖本地 PaddleOCR，在 x86 平台上需要带 AVX 指令集的 CPU，后续版本将补齐无 AVX 降级方案。
+- **ARM64 设备不受 AVX 限制**：ARM64 架构不存在 x86 AVX 概念，已实测可正常拉取运行镜像并执行数电 PDF 文本提取与图片 / 扫描件 OCR。
 
 ### 4. 忘记了设置的 `LLM_CONFIG_TOKEN` 管理员口令怎么重置？
 - 如果口令写在 Compose 的 `environment` 中：直接修改或注释 `LLM_CONFIG_TOKEN` 一行，然后重建 `app` 容器。

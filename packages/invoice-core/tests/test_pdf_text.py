@@ -1,15 +1,23 @@
 """Tests for pdf_text extraction (pdfplumber via BytesIO) and pypdfium2 rendering."""
 
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from io import BytesIO
+from typing import Optional
 
 from PIL import Image
+import pytest
 
 from invoice_core.parsers.pdf_text import extract_pdf_text_layer, render_pdf_pages
 
 SYNTH_INV_NUM_1 = "0" * 16 + "0001"
 
 
-def _build_synthetic_pdf(pages: list[list[str]]) -> bytes:
+def _build_synthetic_pdf(
+    pages: list[list[str]],
+    page_rects: Optional[list[tuple[float, float, float, float, float, float, float]]] = None,
+    cropbox: Optional[tuple[int, int, int, int]] = None,
+) -> bytes:
     """Build a minimal valid multi-page PDF with an embedded ToUnicode text layer."""
     unique_chars: list[str] = []
     char_to_byte: dict[str, int] = {}
@@ -57,7 +65,11 @@ def _build_synthetic_pdf(pages: list[list[str]]) -> bytes:
 
     for idx, page_lines in enumerate(pages):
         content_id = 6 + 2 * idx
-        content_ops = ["BT", "/F1 12 Tf"]
+        content_ops: list[str] = []
+        if page_rects is not None and idx < len(page_rects):
+            r, g, b, x, y_rect, w, h = page_rects[idx]
+            content_ops.append(f"{r} {g} {b} rg {x} {y_rect} {w} {h} re f")
+        content_ops.extend(["BT", "/F1 12 Tf"])
         y = 750
         for line in page_lines:
             hex_str = "".join(f"{char_to_byte[ch]:02X}" for ch in line)
@@ -66,8 +78,13 @@ def _build_synthetic_pdf(pages: list[list[str]]) -> bytes:
         content_ops.append("ET")
         content_stream = ("\n".join(content_ops) + "\n").encode("ascii")
 
+        cropbox_entry = (
+            f" /CropBox [{cropbox[0]} {cropbox[1]} {cropbox[2]} {cropbox[3]}]"
+            if cropbox is not None
+            else ""
+        )
         objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842]{cropbox_entry} "
             f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>".encode("ascii")
         )
         objects.append(
@@ -128,7 +145,11 @@ def test_extract_pdf_text_layer_invalid_bytes_returns_empty():
 
 
 def test_render_pdf_pages_all_and_range():
-    pdf_bytes = _build_synthetic_pdf([["Page 1"], ["Page 2"]])
+    page_rects = [
+        (0.1, 0.2, 0.85, 40, 620, 140, 100),  # Page 1: blue marker top-left
+        (0.85, 0.15, 0.15, 360, 140, 160, 120),  # Page 2: red marker bottom-right
+    ]
+    pdf_bytes = _build_synthetic_pdf([["Page 1"], ["Page 2"]], page_rects=page_rects)
 
     all_images = render_pdf_pages(pdf_bytes, dpi=72)
     assert len(all_images) == 2
@@ -136,12 +157,77 @@ def test_render_pdf_pages_all_and_range():
         assert isinstance(img, Image.Image)
         assert img.mode == "RGB"
         assert img.size == (595, 842)
+        # Ensure rendered output is not a blank white page
+        assert img.convert("L").getextrema()[0] < 255
+
+    page1_bytes = all_images[0].tobytes()
+    page2_bytes = all_images[1].tobytes()
+    assert page1_bytes != page2_bytes
 
     first_only = render_pdf_pages(pdf_bytes, dpi=144, first_page=1, last_page=1)
     assert len(first_only) == 1
     assert first_only[0].mode == "RGB"
     assert first_only[0].size == (1190, 1684)
+    assert first_only[0].convert("L").getextrema()[0] < 255
 
     second_only = render_pdf_pages(pdf_bytes, dpi=72, first_page=2, last_page=2)
     assert len(second_only) == 1
     assert second_only[0].size == (595, 842)
+    assert second_only[0].tobytes() == page2_bytes
+    assert second_only[0].tobytes() != page1_bytes
+
+
+def test_render_pdf_pages_invalid_bytes_raises():
+    with pytest.raises(Exception):
+        render_pdf_pages(b"not-a-pdf")
+
+
+def test_render_pdf_pages_aligns_cropbox_to_mediabox():
+    # Marker placed outside narrow CropBox [0, 0, 300, 400], inside MediaBox [0, 0, 595, 842]
+    pdf_bytes = _build_synthetic_pdf(
+        [["CropBox Test"]],
+        page_rects=[(0.0, 0.5, 0.2, 380, 520, 120, 120)],
+        cropbox=(0, 0, 300, 400),
+    )
+
+    images = render_pdf_pages(pdf_bytes, dpi=72)
+    assert len(images) == 1
+    assert images[0].mode == "RGB"
+    assert images[0].size == (595, 842)
+    # In top-left PIL coordinates at 72dpi, PDF rect (380..500, 520..640) maps to (380..500, 202..322)
+    assert images[0].getpixel((440, 260)) != (255, 255, 255)
+
+
+def test_render_pdf_pages_concurrent_thread_safety():
+    page_rects = [
+        (0.1, 0.2, 0.85, 50, 650, 120, 90),
+        (0.85, 0.15, 0.15, 220, 400, 130, 100),
+        (0.1, 0.7, 0.2, 380, 120, 140, 110),
+    ]
+    pdf_bytes = _build_synthetic_pdf(
+        [["Page 1"], ["Page 2"], ["Page 3"]],
+        page_rects=page_rects,
+    )
+
+    baseline_images = render_pdf_pages(pdf_bytes, dpi=100)
+    assert len(baseline_images) == 3
+    baseline_signature = [
+        (img.mode, img.size, hashlib.sha256(img.tobytes()).hexdigest())
+        for img in baseline_images
+    ]
+    assert len({sig[2] for sig in baseline_signature}) == 3
+
+    def _render_once() -> list[tuple[str, tuple[int, int], str]]:
+        imgs = render_pdf_pages(pdf_bytes, dpi=100)
+        return [
+            (img.mode, img.size, hashlib.sha256(img.tobytes()).hexdigest())
+            for img in imgs
+        ]
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(_render_once) for _ in range(48)]
+        results = [future.result() for future in futures]
+
+    assert len(results) == 48
+    for sig in results:
+        assert sig == baseline_signature

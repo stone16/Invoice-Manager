@@ -63,6 +63,9 @@ jobs:
       - name: Run backend tests
         run: docker run --rm invoice-manager:ci-test python -m pytest -q
 
+      - name: Run invoice-core tests in backend image
+        run: docker run --rm invoice-manager:ci-test python -m pytest /packages/invoice-core/tests -v
+
   image:
     needs: [core-test, test]
     runs-on: ubuntu-latest

@@ -15,7 +15,6 @@ _llm_lock = threading.Lock()
 from app.services.prompts import (
     INVOICE_VISION_PROMPT,
     INVOICE_VISION_SYSTEM_PROMPT,
-    REQUIRED_FIELDS,
 )
 
 logger = logging.getLogger(__name__)
