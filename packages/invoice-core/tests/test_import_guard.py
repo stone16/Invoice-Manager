@@ -75,4 +75,5 @@ def test_runtime_sys_modules_forbids_backend_and_heavy_imports():
     assert "invoice_core.llm_json" in result["loaded"]
     assert "invoice_core.prompts" in result["loaded"]
     assert "invoice_core.parsers.pdf_text" in result["loaded"]
+    assert "invoice_core.parsers.vision" in result["loaded"]
     assert result["hits"] == [], f"Forbidden modules loaded at runtime: {result['hits']}"

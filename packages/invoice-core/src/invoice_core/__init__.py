@@ -8,6 +8,12 @@ from invoice_core.llm_json import (
     parse_json_response,
 )
 from invoice_core.parsers.pdf_text import extract_pdf_text_layer, render_pdf_pages
+from invoice_core.parsers.vision import (
+    VisionAPIError,
+    build_vision_messages,
+    build_vision_payload,
+    parse_invoice_with_vision,
+)
 from invoice_core.prompts import (
     INVOICE_JSON_SCHEMA,
     INVOICE_VISION_PROMPT,
@@ -49,4 +55,8 @@ __all__ = [
     "INVOICE_VISION_PROMPT",
     "extract_pdf_text_layer",
     "render_pdf_pages",
+    "VisionAPIError",
+    "build_vision_messages",
+    "build_vision_payload",
+    "parse_invoice_with_vision",
 ]

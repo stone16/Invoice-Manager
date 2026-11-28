@@ -13,5 +13,10 @@ dependencies = [
     "Pillow>=10.0,<13",
 ]
 
+[project.optional-dependencies]
+vision = [
+    "httpx>=0.26,<1.0",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
