@@ -63,9 +63,32 @@
   border-bottom: none;
 }
 
-/* Table Row Selection */
-.ant-table-tbody > tr.ant-table-row-selected > td {
-  background-color: rgba(228, 35, 19, 0.05) !important;
+/* Table Row Selection & Opaque Fixed Columns */
+.ant-table-tbody > tr > td.ant-table-cell-fix-right,
+.ant-table-tbody > tr > td.ant-table-cell-fix-left {
+  background-color: var(--background) !important;
+}
+
+.ant-table-tbody > tr:hover > td.ant-table-cell-fix-right,
+.ant-table-tbody > tr:hover > td.ant-table-cell-fix-left {
+  background-color: var(--surface) !important;
+}
+
+.ant-table-tbody > tr.ant-table-row-selected > td,
+.ant-table-tbody > tr.ant-table-row-selected > td.ant-table-cell-fix-right,
+.ant-table-tbody > tr.ant-table-row-selected > td.ant-table-cell-fix-left {
+  background-color: #FEF4F3 !important;
+}
+
+.ant-table-tbody > tr.ant-table-row-selected:hover > td,
+.ant-table-tbody > tr.ant-table-row-selected:hover > td.ant-table-cell-fix-right,
+.ant-table-tbody > tr.ant-table-row-selected:hover > td.ant-table-cell-fix-left {
+  background-color: #FDECEB !important;
+}
+
+.ant-table-cell-fix-right-first {
+  box-shadow: -6px 0 10px -6px rgba(0, 0, 0, 0.12);
+  border-left: 1px solid var(--border);
 }
 
 /* ================ INPUT ================ */

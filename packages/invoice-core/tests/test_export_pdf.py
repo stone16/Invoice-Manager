@@ -6,7 +6,13 @@ import pypdfium2 as pdfium
 import pytest
 from PIL import Image
 
-from invoice_core.export.pdf import CorruptSourceFileError, MergeSource, merge_sources_to_pdf
+from invoice_core.export.pdf import (
+    MAX_RENDER_PIXELS,
+    CorruptSourceFileError,
+    MergeSource,
+    _bounded_render_scale,
+    merge_sources_to_pdf,
+)
 from invoice_core.parsers.pdf_text import render_pdf_pages
 
 
@@ -101,3 +107,45 @@ def test_merge_corrupt_or_missing_sources_raise_corrupt_source_file_error():
 
     with pytest.raises(CorruptSourceFileError):
         merge_sources_to_pdf([MergeSource(data=b"hello", file_type="exe", file_name="bad.exe")])
+
+
+def test_merge_decompression_bomb_and_page_load_failure_raise_corrupt_source(monkeypatch):
+    valid_png = _make_solid_image_bytes((100, 120, 140), "PNG")
+
+    def _raise_bomb(*_args, **_kwargs):
+        raise Image.DecompressionBombError("image exceeds pixel limit")
+
+    monkeypatch.setattr(Image, "open", _raise_bomb)
+    with pytest.raises(CorruptSourceFileError) as exc_bomb:
+        merge_sources_to_pdf([MergeSource(data=valid_png, file_type="png", file_name="bomb.png")])
+    assert exc_bomb.value.index == 0
+    assert exc_bomb.value.file_name == "bomb.png"
+
+    # Huge MediaBox scale clamping protects against bitmap OOM
+    clamped = _bounded_render_scale(20000.0, 20000.0, 200.0 / 72.0)
+    assert (20000.0 * clamped) * (20000.0 * clamped) <= MAX_RENDER_PIXELS + 1
+
+    # Corrupt page-tree access on src_pdf[page_idx] converts to CorruptSourceFileError
+    class _BrokenPdfDoc:
+        def __init__(self, _data):
+            pass
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _idx):
+            raise RuntimeError("broken page tree")
+
+        def close(self):
+            pass
+
+    real_new = pdfium.PdfDocument.new
+
+    def _fake_pdf_doc(data):
+        return _BrokenPdfDoc(data)
+
+    _fake_pdf_doc.new = real_new  # type: ignore[attr-defined]
+    monkeypatch.setattr(pdfium, "PdfDocument", _fake_pdf_doc)
+    with pytest.raises(CorruptSourceFileError) as exc_page:
+        merge_sources_to_pdf([MergeSource(data=b"%PDF-1.4 broken", file_type="pdf", file_name="tree.pdf")])
+    assert exc_page.value.index == 0

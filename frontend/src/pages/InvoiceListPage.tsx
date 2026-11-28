@@ -330,18 +330,19 @@ function InvoiceListPage() {
         dataIndex: 'invoice_number',
         key: 'invoice_number',
         width: columnWidths.invoice_number,
-        ellipsis: true,
         render: (val, record) => (
-          <Space size={6}>
-            <span>{val || '-'}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'nowrap' }}>
+            <span style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+              {val || '-'}
+            </span>
             {record.duplicate_warning && (
               <Tooltip title={record.duplicate_warning}>
-                <Tag color="warning" style={{ marginRight: 0 }}>
+                <Tag color="warning" style={{ marginRight: 0, flexShrink: 0 }}>
                   疑似重复
                 </Tag>
               </Tooltip>
             )}
-          </Space>
+          </div>
         ),
         onHeaderCell: () => ({
           width: columnWidths.invoice_number,
@@ -607,12 +608,13 @@ function InvoiceListPage() {
       .filter(Boolean);
   }, [visibleColumns, allColumnDefinitions]);
 
-  // Calculate total scroll width
+  // Calculate total scroll width (include checkbox selection column width)
   const scrollX = useMemo(() => {
-    return visibleColumns.reduce(
+    const columnsSum = visibleColumns.reduce(
       (sum, col) => sum + (columnWidths[col.key] || 100),
       0
     );
+    return columnsSum + 60;
   }, [visibleColumns, columnWidths]);
 
   // Calculate statistics from current page invoices

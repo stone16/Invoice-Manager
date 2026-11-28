@@ -57,6 +57,7 @@ class CheckContext:
     reference_date: Optional[date] = None
     max_age_days: int = 365
     max_amount: Optional[Decimal] = None
+    allow_multi_format_same_number: bool = False
 
 
 @dataclass(frozen=True)

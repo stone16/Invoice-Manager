@@ -364,14 +364,25 @@ def test_upload_duplicate_warning_is_non_blocking(test_env):
             "备注：这是另一份字节不同但票号相同的合成数电票样本数据二。",
         ]
     )
+    # Pure PNG image with NO invoice number to exercise SHA-256 duplicate path directly
+    png_no_num = _make_png((80, 140, 200))
 
     with SessionLocal() as db:
+        # Store with surrounding spaces to verify trimmed DB matching
         _seed_invoice(
             db,
-            invoice_number=NUM_1,
+            invoice_number=f" {NUM_1} ",
             file_name="existing.pdf",
             file_type="pdf",
             file_data=pdf_a,
+        )
+        existing_img = _seed_invoice(
+            db,
+            invoice_number=None,
+            file_name="existing_scan.png",
+            file_type="png",
+            file_data=png_no_num,
+            status=InvoiceStatus.REVIEWING,
         )
 
     # 1. Upload different file with same 20-digit number -> succeeds with duplicate_warning
@@ -387,15 +398,26 @@ def test_upload_duplicate_warning_is_non_blocking(test_env):
     assert body_num[0]["duplicate_warning"] is not None
     assert NUM_1 in body_num[0]["duplicate_warning"]
 
-    # 2. Upload identical file bytes (SHA-256) -> succeeds with duplicate_warning
+    # 2. Upload identical PNG image (no invoice number) -> genuinely hits SHA-256 branch
     up_sha = client.post(
         "/api/invoices/upload",
-        files=[("files", ("dup_sha.pdf", pdf_a, "application/pdf"))],
+        files=[("files", ("dup_scan.png", png_no_num, "image/png"))],
     )
     assert up_sha.status_code == 200
     body_sha = up_sha.json()
     assert body_sha[0]["status"] == "success"
     assert body_sha[0]["duplicate_warning"] is not None
+    assert "文件内容" in body_sha[0]["duplicate_warning"]
+    new_img_id = body_sha[0]["id"]
+
+    # 3. List and detail endpoints must retain content-only SHA-256 duplicate warnings
+    list_items = {item["id"]: item for item in client.get("/api/invoices").json()["items"]}
+    assert list_items[existing_img.id]["duplicate_warning"] is not None
+    assert list_items[new_img_id]["duplicate_warning"] is not None
+
+    detail_img = client.get(f"/api/invoices/{new_img_id}").json()
+    assert detail_img["duplicate_warning"] is not None
+    assert "文件内容" in detail_img["duplicate_warning"]
 
 
 def test_export_excel_pdf_zip_consistency_and_zip_slip_protection(test_env):
@@ -444,9 +466,12 @@ def test_export_excel_pdf_zip_consistency_and_zip_slip_protection(test_env):
     ).json()
     set_id = rset["id"]
 
-    # 1. Excel export
+    # 1. Excel export (verify ASCII fallback + UTF-8 Content-Disposition)
     excel_resp = client.get(f"/api/reimbursement-sets/{set_id}/export/excel")
     assert excel_resp.status_code == 200
+    cd_excel = excel_resp.headers["content-disposition"]
+    assert f'filename="reimbursement_set_{set_id}.xlsx"' in cd_excel
+    assert "filename*=UTF-8''" in cd_excel
     wb = openpyxl.load_workbook(BytesIO(excel_resp.content), data_only=False)
     assert wb.sheetnames == ["汇总", "明细", "问题清单"]
     ws_detail = wb["明细"]
@@ -614,3 +639,88 @@ def test_export_returns_413_on_limit_exceeded_and_422_on_corrupt_source(test_env
         resp_bad = client.get(f"/api/reimbursement-sets/{set_bad['id']}/export/{fmt}")
         assert resp_bad.status_code == 422
         assert resp_bad.json()["detail"]["code"] == "CORRUPT_SOURCE_FILE"
+
+
+def test_same_number_different_format_pdf_and_png_blocks_export_with_409(test_env):
+    """P1-1: PDF + PNG sharing a 20-digit invoice number must block with DUP_NUMBER / HTTP 409."""
+    client, SessionLocal = test_env
+    with SessionLocal() as db:
+        inv_pdf = _seed_invoice(
+            db,
+            invoice_number=NUM_1,
+            file_name="ticket.pdf",
+            file_type="pdf",
+            file_data=_make_colored_pdf((200, 80, 80)),
+            total_with_tax=Decimal("106.00"),
+        )
+        inv_png = _seed_invoice(
+            db,
+            invoice_number=NUM_1,
+            file_name="ticket_screenshot.png",
+            file_type="png",
+            file_data=_make_png((80, 120, 200)),
+            total_with_tax=Decimal("106.00"),
+        )
+
+    rset = client.post(
+        "/api/reimbursement-sets",
+        json={"name": "同票号不同格式测试集", "invoice_ids": [inv_pdf.id, inv_png.id]},
+    ).json()
+    assert rset["error_count"] >= 1
+    assert any(i["code"] == "DUP_NUMBER" and i["level"] == "error" for i in rset["issues"])
+
+    for fmt in ("excel", "pdf", "zip"):
+        resp = client.get(f"/api/reimbursement-sets/{rset['id']}/export/{fmt}")
+        assert resp.status_code == 409
+        detail = resp.json()["detail"]
+        assert detail["code"] == "VALIDATION_BLOCKED"
+        assert any(i["code"] == "DUP_NUMBER" and i["level"] == "error" for i in detail["issues"])
+
+
+def test_export_precheck_blocks_413_before_loading_blobs_and_missing_ocr_flagged(
+    test_env, monkeypatch
+):
+    """P1-2: 413 pre-check rejects before load_set_snapshot is invoked; unparsed images flag MISSING_DATA."""
+    client, SessionLocal = test_env
+    with SessionLocal() as db:
+        inv_unparsed = _seed_invoice(
+            db,
+            invoice_number=None,
+            file_name="scan_unparsed.png",
+            file_type="png",
+            file_data=_make_png((100, 100, 100)),
+            issue_date=None,
+            amount=None,
+            tax_amount=None,
+            total_with_tax=None,
+            seller_name=None,
+            seller_tax_id=None,
+            status=InvoiceStatus.REVIEWING,
+        )
+
+    rset = client.post(
+        "/api/reimbursement-sets",
+        json={"name": "未识别图片集", "invoice_ids": [inv_unparsed.id]},
+    ).json()
+    missing = [i for i in rset["issues"] if i["code"] == "MISSING_DATA"]
+    assert len(missing) == 1
+    assert "图片未完成OCR识别" in missing[0]["message"]
+
+    # Ensure load_set_snapshot is NEVER called when SQL precheck rejects with 413
+    called = {"snapshot": False}
+    orig_loader = sets_router.load_set_snapshot
+
+    async def _spy_loader(*args, **kwargs):
+        called["snapshot"] = True
+        return await orig_loader(*args, **kwargs)
+
+    monkeypatch.setattr(sets_router, "load_set_snapshot", _spy_loader)
+    monkeypatch.setenv("REIMBURSEMENT_EXPORT_MAX_BYTES", "10")
+    config_module.clear_settings_cache()
+    try:
+        resp = client.get(f"/api/reimbursement-sets/{rset['id']}/export/pdf")
+        assert resp.status_code == 413
+        assert called["snapshot"] is False
+    finally:
+        monkeypatch.delenv("REIMBURSEMENT_EXPORT_MAX_BYTES", raising=False)
+        config_module.clear_settings_cache()

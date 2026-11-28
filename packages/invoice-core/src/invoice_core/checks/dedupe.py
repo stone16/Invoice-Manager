@@ -39,6 +39,34 @@ def _quantize_amount(value: Decimal | None) -> Decimal | None:
     return value.quantize(Decimal("0.01"))
 
 
+def build_seller_key_map(records: Sequence[InvoiceRecord]) -> dict[int, str]:
+    """Resolve canonical seller keys so name-only records merge with same-name tax-ID records."""
+    name_to_taxes: dict[str, set[str]] = defaultdict(set)
+    for rec in records:
+        name = _norm_str(rec.seller_name)
+        tax = _norm_tax_id(rec.seller_tax_id)
+        if name and tax:
+            name_to_taxes[name].add(tax)
+
+    canonical_tax_by_name = {
+        name: next(iter(taxes))
+        for name, taxes in name_to_taxes.items()
+        if len(taxes) == 1
+    }
+
+    result: dict[int, str] = {}
+    for idx, rec in enumerate(records):
+        tax = _norm_tax_id(rec.seller_tax_id)
+        name = _norm_str(rec.seller_name)
+        if tax:
+            result[idx] = f"tax:{tax}"
+        elif name and name in canonical_tax_by_name:
+            result[idx] = f"tax:{canonical_tax_by_name[name]}"
+        elif name:
+            result[idx] = f"name:{name}"
+    return result
+
+
 def check_dup_file(
     records: Sequence[InvoiceRecord],
     ctx: CheckContext,
@@ -89,18 +117,22 @@ def check_dup_number(
     ctx: CheckContext,
     known: KnownLedger,
 ) -> list[CheckIssue]:
-    """Detect duplicate 20-digit digital e-invoice numbers (same format or in KnownLedger)."""
-    del ctx
+    """Detect duplicate 20-digit digital e-invoice numbers.
+
+    By default (`ctx.allow_multi_format_same_number=False`), each InvoiceRecord is treated
+    as a separate reimbursable entry so any repeated 20-digit invoice number is an error
+    regardless of file format (prevents PDF + PNG double reimbursement).
+    """
     issues: list[CheckIssue] = []
-    by_num_fmt: dict[tuple[str, str], list[InvoiceRecord]] = defaultdict(list)
+    by_key: dict[tuple[str, str], list[InvoiceRecord]] = defaultdict(list)
     known_nums = {_norm_str(k): v for k, v in known.numbers.items() if _norm_str(k)}
 
     for rec in records:
         num = _norm_str(rec.invoice_number)
         if not num or not _is_digital_20(num):
             continue
-        fmt = _norm_format(rec.file_format)
-        by_num_fmt[(num, fmt)].append(rec)
+        fmt_key = _norm_format(rec.file_format) if ctx.allow_multi_format_same_number else ""
+        by_key[(num, fmt_key)].append(rec)
 
         if num in known_nums:
             label = known_nums[num]
@@ -114,10 +146,10 @@ def check_dup_number(
                 )
             )
 
-    for (num, fmt), group in by_num_fmt.items():
+    for (num, fmt_key), group in by_key.items():
         if len(group) >= 2:
             seqs = [r.seq for r in group]
-            fmt_hint = f"（格式：{fmt}）" if fmt else ""
+            fmt_hint = f"（格式：{fmt_key}）" if fmt_key else ""
             issues.append(
                 CheckIssue(
                     level="error",
@@ -231,13 +263,14 @@ def check_dup_fuzzy(
     ctx: CheckContext,
     known: KnownLedger,
 ) -> list[CheckIssue]:
-    """Detect fuzzy duplicates: same seller (tax_id or name) + same issue_date + same total_with_tax."""
-    del ctx, known
+    """Detect fuzzy duplicates: same seller (tax_id or matched name) + same issue_date + same total_with_tax."""
+    del known
     issues: list[CheckIssue] = []
+    seller_keys = build_seller_key_map(records)
     buckets: dict[tuple[str, str, Decimal], list[InvoiceRecord]] = defaultdict(list)
 
-    for rec in records:
-        seller_key = _norm_tax_id(rec.seller_tax_id) or _norm_str(rec.seller_name)
+    for idx, rec in enumerate(records):
+        seller_key = seller_keys.get(idx)
         total = _quantize_amount(rec.total_with_tax)
         if not seller_key or rec.issue_date is None or total is None:
             continue
@@ -246,13 +279,14 @@ def check_dup_fuzzy(
     for (_seller_key, issue_date_str, total), group in buckets.items():
         if len(group) < 2:
             continue
-        # Skip if all items in the bucket are multi-format copies of the exact same 20-digit invoice
-        nums = {_norm_str(r.invoice_number) for r in group}
-        fmts = [_norm_format(r.file_format) for r in group]
-        if len(nums) == 1:
-            only_num = next(iter(nums))
-            if only_num and _is_digital_20(only_num) and len(set(fmts)) == len(fmts) and "" not in fmts:
-                continue
+        # Only exempt multi-format copies of the exact same 20-digit invoice when explicitly enabled
+        if ctx.allow_multi_format_same_number:
+            nums = {_norm_str(r.invoice_number) for r in group}
+            fmts = [_norm_format(r.file_format) for r in group]
+            if len(nums) == 1:
+                only_num = next(iter(nums))
+                if only_num and _is_digital_20(only_num) and len(set(fmts)) == len(fmts) and "" not in fmts:
+                    continue
 
         seqs = [r.seq for r in group]
         seller_display = group[0].seller_name or group[0].seller_tax_id or _seller_key

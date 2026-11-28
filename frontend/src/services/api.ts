@@ -354,7 +354,9 @@ export const exportReimbursementSet = async (
     document.body.appendChild(link);
     link.click();
     link.remove();
-    window.URL.revokeObjectURL(url);
+    window.setTimeout(() => {
+      window.URL.revokeObjectURL(url);
+    }, 1000);
     return filename;
   } catch (error) {
     if (axios.isAxiosError(error) && error.response) {

@@ -33,7 +33,7 @@ const defaultColumnConfigs: ColumnConfig[] = [
 ];
 
 const defaultColumnWidths: Record<string, number> = {
-  invoice_number: 150,
+  invoice_number: 280,
   issue_date: 120,
   buyer_name: 180,
   buyer_tax_id: 180,
@@ -48,12 +48,12 @@ const defaultColumnWidths: Record<string, number> = {
   tax_rate: 80,
   tax_amount: 120,
   total_with_tax: 120,
-  status: 100,
+  status: 110,
   owner: 100,
   file_name: 150,
   created_at: 160,
   updated_at: 160,
-  action: 120,
+  action: 136,
 };
 
 function loadSettings(): ColumnSettings | null {
@@ -90,7 +90,14 @@ export function useColumnSettings() {
 
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>(() => {
     const stored = loadSettings();
-    return { ...defaultColumnWidths, ...(stored?.widths || {}) };
+    const merged = { ...defaultColumnWidths, ...(stored?.widths || {}) };
+    if (merged.invoice_number < 240) {
+      merged.invoice_number = defaultColumnWidths.invoice_number;
+    }
+    if (merged.action < 130) {
+      merged.action = defaultColumnWidths.action;
+    }
+    return merged;
   });
 
   // Save settings when they change

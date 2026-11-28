@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Alert,
@@ -70,6 +70,11 @@ function ReimbursementSetsPage() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<'excel' | 'pdf' | 'zip' | null>(null);
 
+  // Race-condition guards for async detail fetch and membership mutations
+  const selectedSetIdRef = useRef<number | null>(selectedSetId);
+  const detailSeqRef = useRef(0);
+  selectedSetIdRef.current = selectedSetId;
+
   // Create / edit modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [editingSet, setEditingSet] = useState<ReimbursementSetSummary | null>(null);
@@ -79,48 +84,86 @@ function ReimbursementSetsPage() {
   // Export error modal state (409 / 413 / 422)
   const [exportError, setExportError] = useState<ReimbursementExportError | null>(null);
 
-  const fetchSets = useCallback(async (preferredId?: number | null) => {
-    setLoadingList(true);
-    try {
-      const data = await listReimbursementSets();
-      setSets(data);
-      const targetId =
-        preferredId !== undefined ? preferredId : selectedSetId;
-      if (targetId && data.some((s) => s.id === targetId)) {
-        setSelectedSetId(targetId);
-      } else if (data.length > 0) {
-        setSelectedSetId(data[0].id);
-      } else {
-        setSelectedSetId(null);
-        setDetail(null);
-      }
-    } catch (error) {
-      message.error(extractApiErrorMessage(error, '加载报销集列表失败'));
-    } finally {
-      setLoadingList(false);
-    }
-  }, [selectedSetId]);
-
   const fetchDetail = useCallback(async (setId: number) => {
+    const reqSeq = ++detailSeqRef.current;
     setLoadingDetail(true);
     try {
       const data = await getReimbursementSet(setId);
-      setDetail(data);
+      if (reqSeq === detailSeqRef.current && selectedSetIdRef.current === setId) {
+        setDetail(data);
+      }
     } catch (error) {
-      message.error(extractApiErrorMessage(error, '加载报销集详情失败'));
+      if (reqSeq === detailSeqRef.current && selectedSetIdRef.current === setId) {
+        message.error(extractApiErrorMessage(error, '加载报销集详情失败'));
+      }
     } finally {
-      setLoadingDetail(false);
+      if (reqSeq === detailSeqRef.current) {
+        setLoadingDetail(false);
+      }
     }
   }, []);
 
+  const fetchSets = useCallback(
+    async (options?: { preferredId?: number | null; preserveCurrent?: boolean }) => {
+      setLoadingList(true);
+      try {
+        const data = await listReimbursementSets();
+        setSets(data);
+        if (options?.preserveCurrent) {
+          const currentId = selectedSetIdRef.current;
+          if (currentId !== null && !data.some((s) => s.id === currentId)) {
+            const fallbackId = data.length > 0 ? data[0].id : null;
+            selectedSetIdRef.current = fallbackId;
+            setSelectedSetId(fallbackId);
+            if (fallbackId === null) {
+              setDetail(null);
+            }
+          }
+          return;
+        }
+
+        const targetId =
+          options && 'preferredId' in options ? options.preferredId : selectedSetIdRef.current;
+        if (targetId && data.some((s) => s.id === targetId)) {
+          selectedSetIdRef.current = targetId;
+          setSelectedSetId(targetId);
+        } else if (data.length > 0) {
+          selectedSetIdRef.current = data[0].id;
+          setSelectedSetId(data[0].id);
+        } else {
+          selectedSetIdRef.current = null;
+          setSelectedSetId(null);
+          setDetail(null);
+        }
+      } catch (error) {
+        message.error(extractApiErrorMessage(error, '加载报销集列表失败'));
+      } finally {
+        setLoadingList(false);
+      }
+    },
+    []
+  );
+
+  const handleRefresh = async () => {
+    const currentId = selectedSetIdRef.current;
+    await fetchSets({ preserveCurrent: true });
+    if (currentId != null && selectedSetIdRef.current === currentId) {
+      await fetchDetail(currentId);
+    }
+  };
+
   useEffect(() => {
     void fetchSets();
-  }, []);
+  }, [fetchSets]);
 
   useEffect(() => {
     if (selectedSetId != null) {
       setSearchParams({ setId: String(selectedSetId) }, { replace: true });
       void fetchDetail(selectedSetId);
+    } else {
+      // Invalidate any in-flight detail fetch when deselected
+      detailSeqRef.current += 1;
+      setLoadingDetail(false);
     }
   }, [selectedSetId, fetchDetail, setSearchParams]);
 
@@ -151,8 +194,10 @@ function ReimbursementSetsPage() {
         });
         message.success('报销集已更新');
         setModalOpen(false);
-        await fetchSets(editingSet.id);
-        await fetchDetail(editingSet.id);
+        await fetchSets({ preferredId: editingSet.id });
+        if (selectedSetIdRef.current === editingSet.id) {
+          await fetchDetail(editingSet.id);
+        }
       } else {
         const created = await createReimbursementSet({
           name: values.name,
@@ -160,7 +205,8 @@ function ReimbursementSetsPage() {
         });
         message.success('报销集已创建');
         setModalOpen(false);
-        await fetchSets(created.id);
+        await fetchSets({ preferredId: created.id });
+        selectedSetIdRef.current = created.id;
         setSelectedSetId(created.id);
         setDetail(created);
       }
@@ -176,11 +222,14 @@ function ReimbursementSetsPage() {
 
   const handleDeleteSet = async () => {
     if (!detail) return;
+    const sourceSetId = detail.id;
     try {
-      await deleteReimbursementSet(detail.id);
+      await deleteReimbursementSet(sourceSetId);
       message.success('报销集已删除（发票本身未被删除）');
-      setDetail(null);
-      await fetchSets(null);
+      if (selectedSetIdRef.current === sourceSetId) {
+        setDetail(null);
+      }
+      await fetchSets({ preferredId: null });
     } catch (error) {
       message.error(extractApiErrorMessage(error, '删除报销集失败'));
     }
@@ -188,11 +237,15 @@ function ReimbursementSetsPage() {
 
   const handleRemoveItem = async (invoiceId: number) => {
     if (!detail) return;
+    const sourceSetId = detail.id;
     try {
-      const updated = await removeItemFromReimbursementSet(detail.id, invoiceId);
-      setDetail(updated);
+      const updated = await removeItemFromReimbursementSet(sourceSetId, invoiceId);
+      if (selectedSetIdRef.current === sourceSetId) {
+        detailSeqRef.current += 1;
+        setDetail(updated);
+      }
       message.success('已移出报销集');
-      void fetchSets(detail.id);
+      void fetchSets({ preserveCurrent: true });
     } catch (error) {
       message.error(extractApiErrorMessage(error, '移出失败'));
     }
@@ -200,14 +253,18 @@ function ReimbursementSetsPage() {
 
   const handleMoveItem = async (index: number, direction: -1 | 1) => {
     if (!detail) return;
+    const sourceSetId = detail.id;
     const target = index + direction;
     if (target < 0 || target >= detail.items.length) return;
     const nextOrder = detail.items.map((i) => i.invoice_id);
     const [moved] = nextOrder.splice(index, 1);
     nextOrder.splice(target, 0, moved);
     try {
-      const updated = await reorderReimbursementSetItems(detail.id, nextOrder);
-      setDetail(updated);
+      const updated = await reorderReimbursementSetItems(sourceSetId, nextOrder);
+      if (selectedSetIdRef.current === sourceSetId) {
+        detailSeqRef.current += 1;
+        setDetail(updated);
+      }
     } catch (error) {
       message.error(extractApiErrorMessage(error, '调整排序失败'));
     }
@@ -236,10 +293,10 @@ function ReimbursementSetsPage() {
   const columns: ColumnsType<ReimbursementSetItem> = [
     {
       title: '序号',
-      dataIndex: 'position',
-      key: 'position',
+      key: 'seq',
       width: 68,
       align: 'center',
+      render: (_val, _record, index) => index + 1,
     },
     {
       title: '发票号码',
@@ -335,7 +392,7 @@ function ReimbursementSetsPage() {
           </p>
         </div>
         <Space>
-          <Button icon={<ReloadOutlined />} onClick={() => fetchSets(selectedSetId)}>
+          <Button icon={<ReloadOutlined />} onClick={() => void handleRefresh()}>
             刷新
           </Button>
           <Button

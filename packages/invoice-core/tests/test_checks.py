@@ -67,7 +67,25 @@ def test_dup_file_in_batch_and_against_known_ledger():
     assert any("历史报销集 #2026-04" in i.message for i in dup_file_issues)
 
 
-def test_dup_number_same_format_blocks_but_multi_format_allowed():
+def test_dup_number_blocks_across_formats_by_default():
+    """By default, PDF + PNG (or OFD + XML) with the same 20-digit number must block with DUP_NUMBER."""
+    r_pdf = _make_record(seq=1, invoice_number=NUM_1, file_format="PDF", file_sha256="a" * 64)
+    r_png = _make_record(seq=2, invoice_number=NUM_1, file_format="PNG", file_sha256="b" * 64)
+
+    issues = run_checks(
+        [r_pdf, r_png],
+        ctx=CheckContext(reference_date=date(2026, 6, 1)),
+    )
+    dup_nums = [i for i in issues if i.code == "DUP_NUMBER"]
+    assert len(dup_nums) == 1
+    assert dup_nums[0].level == "error"
+    assert dup_nums[0].seqs == [1, 2]
+    fuzzy = [i for i in issues if i.code == "DUP_FUZZY"]
+    assert len(fuzzy) == 1
+    assert fuzzy[0].seqs == [1, 2]
+
+
+def test_dup_number_allows_multi_format_only_when_explicitly_enabled():
     r_pdf1 = _make_record(seq=1, invoice_number=NUM_1, file_format="PDF", file_sha256="a" * 64)
     r_pdf2 = _make_record(seq=2, invoice_number=NUM_1, file_format="PDF", file_sha256="b" * 64)
     r_ofd = _make_record(seq=3, invoice_number=NUM_2, file_format="OFD", file_sha256="c" * 64)
@@ -75,15 +93,38 @@ def test_dup_number_same_format_blocks_but_multi_format_allowed():
 
     issues = run_checks(
         [r_pdf1, r_pdf2, r_ofd, r_xml],
-        ctx=CheckContext(reference_date=date(2026, 6, 1)),
+        ctx=CheckContext(
+            reference_date=date(2026, 6, 1),
+            allow_multi_format_same_number=True,
+        ),
     )
     dup_nums = [i for i in issues if i.code == "DUP_NUMBER"]
     assert len(dup_nums) == 1
     assert dup_nums[0].level == "error"
     assert dup_nums[0].seqs == [1, 2]
-    # Different formats for NUM_2 should not falsely raise DUP_FUZZY either
     fuzzy = [i for i in issues if i.code == "DUP_FUZZY" and set(i.seqs) == {3, 4}]
     assert fuzzy == []
+
+
+def test_same_seller_name_with_one_missing_tax_id_merges_for_fuzzy_and_consecutive():
+    r_with_tax = _make_record(
+        seq=1,
+        invoice_number="00000000000000002001",
+        seller_name=SELLER_NAME,
+        seller_tax_id=SELLER_TAX,
+        file_sha256="a" * 64,
+    )
+    r_name_only = _make_record(
+        seq=2,
+        invoice_number="00000000000000002002",
+        seller_name=SELLER_NAME,
+        seller_tax_id=None,
+        file_sha256="b" * 64,
+    )
+    issues = run_checks([r_with_tax, r_name_only], ctx=CheckContext(reference_date=date(2026, 6, 1)))
+    codes = {i.code for i in issues}
+    assert "DUP_FUZZY" in codes
+    assert "CONSECUTIVE" in codes
 
 
 def test_dup_number_against_known_ledger():

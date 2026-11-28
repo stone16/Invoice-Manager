@@ -105,4 +105,20 @@ def test_english_credit_note_negative_amounts():
     )
     fields = FieldExtractor().extract_fields(text)
     assert fields["amount"] == "-120.00"
-    assert fields["total_with_tax"] == "-120.00"
+    assert fields["total_with_tax"] == "-132.00"
+
+
+def test_english_positive_total_does_not_match_subtotal():
+    text = (
+        "INVOICE\n"
+        "#INV-2026-100\n"
+        "Demo Vendor LLC\n"
+        "Date: May 12, 2026\n"
+        "Bill To:\n"
+        "Demo Buyer Inc\n"
+        "Subtotal: $100.00\n"
+        "Total: $106.00\n"
+    )
+    fields = FieldExtractor().extract_fields(text)
+    assert fields["amount"] == "100.00"
+    assert fields["total_with_tax"] == "106.00"

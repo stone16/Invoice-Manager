@@ -36,11 +36,38 @@ from app.services.reimbursement_service import (
     build_set_excel_bytes,
     build_set_pdf_bytes,
     build_set_zip_bytes,
+    is_postgresql,
     load_set_snapshot,
+    precheck_export_limits,
     validate_snapshot_for_export,
 )
 
 router = APIRouter()
+
+
+def _content_disposition(ascii_fallback: str, utf8_filename: str) -> str:
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(utf8_filename)}'
+
+
+def _integrity_error_to_http_409(exc: IntegrityError) -> HTTPException:
+    raw = f"{exc} {getattr(exc, 'orig', '')}".lower()
+    if "uq_reimbursement_set_items_set_position" in raw or (
+        "position" in raw and "invoice_id" not in raw
+    ):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "CONCURRENT_POSITION_CONFLICT",
+                "message": "报销集成员顺序正在被并发修改，请刷新后重试",
+            },
+        )
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "INVOICE_ALREADY_ASSIGNED",
+            "message": "所选发票已归属其他报销集，每张发票只能加入一个报销集",
+        },
+    )
 
 
 def _dedupe_preserve_order(values: Sequence[int]) -> List[int]:
@@ -286,22 +313,19 @@ async def create_reimbursement_set(
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "INVOICE_ALREADY_ASSIGNED", "message": "所选发票已归属其他报销集"},
-        ) from exc
+        raise _integrity_error_to_http_409(exc) from exc
     except HTTPException:
         await db.rollback()
         raise
 
-    snapshot = await load_set_snapshot(db, rset.id)
+    snapshot = await load_set_snapshot(db, rset.id, include_blobs=False)
     return _snapshot_to_detail_response(snapshot)
 
 
 @router.get("/{set_id}", response_model=ReimbursementSetDetailResponse)
 async def get_reimbursement_set(set_id: int, db: AsyncSession = Depends(get_db)):
     """获取报销集详情、有序成员列表、金额汇总及实时校验结果"""
-    snapshot = await load_set_snapshot(db, set_id)
+    snapshot = await load_set_snapshot(db, set_id, include_blobs=False)
     return _snapshot_to_detail_response(snapshot)
 
 
@@ -392,9 +416,10 @@ async def add_items_to_reimbursement_set(
     db: AsyncSession = Depends(get_db),
 ):
     """批量向报销集加入发票（一票一集，冲突返回 409）"""
-    rset = (
-        await db.execute(select(ReimbursementSet).where(ReimbursementSet.id == set_id))
-    ).scalar_one_or_none()
+    stmt = select(ReimbursementSet).where(ReimbursementSet.id == set_id)
+    if is_postgresql(db):
+        stmt = stmt.with_for_update()
+    rset = (await db.execute(stmt)).scalar_one_or_none()
     if not rset:
         raise HTTPException(status_code=404, detail="报销集不存在")
 
@@ -403,15 +428,12 @@ async def add_items_to_reimbursement_set(
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "INVOICE_ALREADY_ASSIGNED", "message": "所选发票已归属其他报销集"},
-        ) from exc
+        raise _integrity_error_to_http_409(exc) from exc
     except HTTPException:
         await db.rollback()
         raise
 
-    snapshot = await load_set_snapshot(db, set_id)
+    snapshot = await load_set_snapshot(db, set_id, include_blobs=False)
     return _snapshot_to_detail_response(snapshot)
 
 
@@ -422,9 +444,10 @@ async def remove_item_from_reimbursement_set(
     db: AsyncSession = Depends(get_db),
 ):
     """从报销集中移出单张发票"""
-    rset = (
-        await db.execute(select(ReimbursementSet).where(ReimbursementSet.id == set_id))
-    ).scalar_one_or_none()
+    stmt = select(ReimbursementSet).where(ReimbursementSet.id == set_id)
+    if is_postgresql(db):
+        stmt = stmt.with_for_update()
+    rset = (await db.execute(stmt)).scalar_one_or_none()
     if not rset:
         raise HTTPException(status_code=404, detail="报销集不存在")
 
@@ -445,7 +468,7 @@ async def remove_item_from_reimbursement_set(
     rset.updated_at = datetime.utcnow()
     await db.commit()
 
-    snapshot = await load_set_snapshot(db, set_id)
+    snapshot = await load_set_snapshot(db, set_id, include_blobs=False)
     return _snapshot_to_detail_response(snapshot)
 
 
@@ -456,9 +479,10 @@ async def reorder_reimbursement_set_items(
     db: AsyncSession = Depends(get_db),
 ):
     """调整报销集内发票顺序"""
-    rset = (
-        await db.execute(select(ReimbursementSet).where(ReimbursementSet.id == set_id))
-    ).scalar_one_or_none()
+    stmt = select(ReimbursementSet).where(ReimbursementSet.id == set_id)
+    if is_postgresql(db):
+        stmt = stmt.with_for_update()
+    rset = (await db.execute(stmt)).scalar_one_or_none()
     if not rset:
         raise HTTPException(status_code=404, detail="报销集不存在")
 
@@ -485,53 +509,71 @@ async def reorder_reimbursement_set_items(
     rset.updated_at = datetime.utcnow()
     await db.commit()
 
-    snapshot = await load_set_snapshot(db, set_id)
+    snapshot = await load_set_snapshot(db, set_id, include_blobs=False)
     return _snapshot_to_detail_response(snapshot)
 
 
 @router.get("/{set_id}/export/excel")
 async def export_reimbursement_set_excel(set_id: int, db: AsyncSession = Depends(get_db)):
     """导出报销集 3-Sheet 报销单 Excel（导出前在 REPEATABLE READ 快照内校验）"""
+    settings = get_settings()
     await begin_repeatable_read(db)
-    snapshot = await load_set_snapshot(db, set_id)
-    validate_snapshot_for_export(snapshot, get_settings())
+    await precheck_export_limits(db, set_id, settings)
+    snapshot = await load_set_snapshot(db, set_id, include_blobs=False)
+    validate_snapshot_for_export(snapshot, settings)
 
     xlsx_bytes = await asyncio.to_thread(build_set_excel_bytes, snapshot)
-    filename = quote(f"{snapshot.reimbursement_set.name}_报销单.xlsx")
+    utf8_name = f"{snapshot.reimbursement_set.name}_报销单.xlsx"
     return StreamingResponse(
         BytesIO(xlsx_bytes),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+        headers={
+            "Content-Disposition": _content_disposition(
+                f"reimbursement_set_{set_id}.xlsx", utf8_name
+            )
+        },
     )
 
 
 @router.get("/{set_id}/export/pdf")
 async def export_reimbursement_set_pdf(set_id: int, db: AsyncSession = Depends(get_db)):
-    """导出报销集合并 PDF（导出前在 REPEATABLE READ 快照内校验）"""
+    """导出报销集合并 PDF（导出前在 REPEATABLE READ 快照内 SQL 预检并校验）"""
+    settings = get_settings()
     await begin_repeatable_read(db)
-    snapshot = await load_set_snapshot(db, set_id)
-    validate_snapshot_for_export(snapshot, get_settings())
+    await precheck_export_limits(db, set_id, settings)
+    snapshot = await load_set_snapshot(db, set_id, include_blobs=True)
+    validate_snapshot_for_export(snapshot, settings)
 
     pdf_bytes = await asyncio.to_thread(build_set_pdf_bytes, snapshot)
-    filename = quote(f"{snapshot.reimbursement_set.name}_合并原件.pdf")
+    utf8_name = f"{snapshot.reimbursement_set.name}_合并原件.pdf"
     return StreamingResponse(
         BytesIO(pdf_bytes),
         media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+        headers={
+            "Content-Disposition": _content_disposition(
+                f"reimbursement_set_{set_id}.pdf", utf8_name
+            )
+        },
     )
 
 
 @router.get("/{set_id}/export/zip")
 async def export_reimbursement_set_zip(set_id: int, db: AsyncSession = Depends(get_db)):
     """导出报销集 ZIP 打包（含按序命名原件 + 3-Sheet Excel + 合并 PDF）"""
+    settings = get_settings()
     await begin_repeatable_read(db)
-    snapshot = await load_set_snapshot(db, set_id)
-    validate_snapshot_for_export(snapshot, get_settings())
+    await precheck_export_limits(db, set_id, settings)
+    snapshot = await load_set_snapshot(db, set_id, include_blobs=True)
+    validate_snapshot_for_export(snapshot, settings)
 
     zip_bytes = await asyncio.to_thread(build_set_zip_bytes, snapshot)
-    filename = quote(f"{snapshot.reimbursement_set.name}_报销资料包.zip")
+    utf8_name = f"{snapshot.reimbursement_set.name}_报销资料包.zip"
     return StreamingResponse(
         BytesIO(zip_bytes),
         media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+        headers={
+            "Content-Disposition": _content_disposition(
+                f"reimbursement_set_{set_id}.zip", utf8_name
+            )
+        },
     )

@@ -212,6 +212,6 @@ def test_extract_en_invoice_text_snapshot():
         "issue_date": "2025-08-13",
         "buyer_name": "Demo Buyer Inc",
         "seller_name": "Acme Services LLC\nDate",
-        "total_with_tax": "1200.00",
+        "total_with_tax": "1320.00",
         "amount": "1200.00",
     }

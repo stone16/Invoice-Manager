@@ -44,7 +44,7 @@ class FieldExtractor:
         'issue_date': r'(?:Date|Invoice\s+Date)[:\s]+([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})',
         'buyer_name': r'Bill\s*To[:\s]*\n(?:.*\n)*?([A-Za-z][A-Za-z0-9\s]+?)(?:\n\d|\n[A-Z][a-z])',
         'seller_name': r'INVOICE\n#[^\n]+\n([A-Za-z][A-Za-z\s]+)',
-        'total_with_tax': r'(?:Total|Balance\s+Due|Amount\s+Due)[:\s]*((?:[-－−]\s*)?\$?\s*(?:[-－−]\s*)?\d[\d,.]*)',
+        'total_with_tax': r'(?:\bTotal|Balance\s+Due|Amount\s+Due)[:\s]*((?:[-－−]\s*)?\$?\s*(?:[-－−]\s*)?\d[\d,.]*)',
         'amount': r'(?:Subtotal)[:\s]*((?:[-－−]\s*)?\$?\s*(?:[-－−]\s*)?\d[\d,.]*)',
     }
 

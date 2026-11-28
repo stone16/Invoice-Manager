@@ -185,15 +185,22 @@ def _safe_excel_text(value: Optional[str]) -> str:
     """Prevent spreadsheet formula injection on untrusted text cells."""
     if not value:
         return ""
-    if value[0] in ("=", "+", "@", "\t", "\r"):
+    if value[0] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + value
     return value
 
 
-def _to_float_or_blank(value: Optional[Decimal]) -> float | str:
+def _round_cents(value: Optional[Decimal]) -> Optional[Decimal]:
     if value is None:
+        return None
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _to_float_or_blank(value: Optional[Decimal]) -> float | str:
+    rounded = _round_cents(value)
+    if rounded is None:
         return ""
-    return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return float(rounded)
 
 
 def _auto_fit_columns(ws, max_width: int = 48) -> None:
@@ -268,15 +275,17 @@ def build_reimbursement_excel(
 
     for row_offset, rec in enumerate(records, start=2):
         category = infer_category(rec)
-        reimb = rec.reimbursable_amount if rec.reimbursable_amount is not None else rec.total_with_tax
-        total_wt = rec.total_with_tax if rec.total_with_tax is not None else Decimal("0.00")
-        reimb_dec = reimb if reimb is not None else Decimal("0.00")
+        reimb_raw = rec.reimbursable_amount if rec.reimbursable_amount is not None else rec.total_with_tax
+        total_wt_rounded = _round_cents(rec.total_with_tax)
+        reimb_rounded = _round_cents(reimb_raw)
+        total_wt_dec = total_wt_rounded if total_wt_rounded is not None else Decimal("0.00")
+        reimb_dec = reimb_rounded if reimb_rounded is not None else Decimal("0.00")
         total_reimbursable += reimb_dec
 
         if category not in category_stats:
             category_stats[category] = [0, Decimal("0.00"), Decimal("0.00")]
         category_stats[category][0] = int(category_stats[category][0]) + 1
-        category_stats[category][1] = Decimal(category_stats[category][1]) + total_wt
+        category_stats[category][1] = Decimal(category_stats[category][1]) + total_wt_dec
         category_stats[category][2] = Decimal(category_stats[category][2]) + reimb_dec
 
         alert_str = "; ".join(issues_by_seq.get(rec.seq, []))
@@ -291,8 +300,8 @@ def build_reimbursement_excel(
             _safe_excel_text(rec.invoice_code),
             _to_float_or_blank(rec.amount),
             _to_float_or_blank(rec.tax_amount),
-            _to_float_or_blank(rec.total_with_tax),
-            _to_float_or_blank(reimb),
+            _to_float_or_blank(total_wt_rounded),
+            _to_float_or_blank(reimb_rounded),
             _safe_excel_text(rec.buyer_name),
             _safe_excel_text(rec.buyer_tax_id),
             _safe_excel_text(rec.seller_name),
@@ -333,7 +342,7 @@ def build_reimbursement_excel(
     # ---- Sheet 1: 汇总 ----
     ws_summary.merge_cells("A1:F1")
     title_cell = ws_summary["A1"]
-    title_cell.value = title
+    title_cell.value = _safe_excel_text(title)
     title_cell.font = title_font
     title_cell.alignment = center
     ws_summary.row_dimensions[1].height = 28
@@ -374,7 +383,7 @@ def build_reimbursement_excel(
         for cat in ordered_categories:
             cnt, sum_total, sum_reimb = category_stats[cat]
             row_vals = [
-                cat,
+                _safe_excel_text(cat),
                 int(cnt),
                 float(Decimal(sum_total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
                 float(Decimal(sum_reimb).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),

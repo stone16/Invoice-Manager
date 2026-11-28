@@ -146,3 +146,41 @@ def test_build_reimbursement_excel_three_sheets_content():
     assert ws_issues.cell(row=2, column=2).value == "CROSS_YEAR"
     assert ws_issues.cell(row=2, column=3).value == "1"
     assert ws_issues.cell(row=2, column=4).value == "序号 1 为跨年发票"
+
+
+def test_excel_rounds_sub_cent_reimbursable_before_summing_and_escapes_summary_formulas():
+    records = [
+        InvoiceRecord(
+            seq=1,
+            invoice_number="00000000000000000001",
+            issue_date=date(2026, 5, 1),
+            category="=SUM(A1:A2)",
+            total_with_tax=Decimal("10.004"),
+            reimbursable_amount=Decimal("10.004"),
+            file_format="PDF",
+        ),
+        InvoiceRecord(
+            seq=2,
+            invoice_number="00000000000000000002",
+            issue_date=date(2026, 5, 2),
+            category="=SUM(A1:A2)",
+            total_with_tax=Decimal("10.004"),
+            reimbursable_amount=Decimal("10.004"),
+            file_format="PDF",
+        ),
+    ]
+
+    xlsx_bytes = build_reimbursement_excel(records, title="=1+1", report_date=date(2026, 5, 20))
+    wb = openpyxl.load_workbook(BytesIO(xlsx_bytes), data_only=False)
+    ws_sum = wb["汇总"]
+
+    # Title and category must be escaped text, never formulas
+    assert ws_sum["A1"].data_type == "s"
+    assert ws_sum["A1"].value == "'=1+1"
+    assert ws_sum.cell(row=8, column=1).data_type == "s"
+    assert ws_sum.cell(row=8, column=1).value == "'=SUM(A1:A2)"
+
+    # Each line rounds to 10.00 -> total is 20.00 (贰拾元整), NOT 20.01
+    assert ws_sum.cell(row=8, column=4).value == pytest.approx(20.00)
+    summary_vals = [c.value for row in ws_sum.iter_rows() for c in row if c.value is not None]
+    assert "贰拾元整" in summary_vals

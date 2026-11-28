@@ -8,6 +8,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Sequence
 
+from invoice_core.checks.dedupe import build_seller_key_map
 from invoice_core.models import CheckContext, CheckIssue, InvoiceRecord, KnownLedger
 
 OFFICIAL_VERIFY_URL = "https://inv-veri.chinatax.gov.cn"
@@ -134,10 +135,11 @@ def check_consecutive(
     """Warn when multiple invoices from the same seller have consecutive invoice numbers."""
     del ctx, known
     issues: list[CheckIssue] = []
+    seller_keys = build_seller_key_map(records)
     by_seller: dict[str, list[tuple[int, InvoiceRecord]]] = defaultdict(list)
 
-    for rec in records:
-        seller_key = _norm_str(rec.seller_tax_id).upper() or _norm_str(rec.seller_name)
+    for idx, rec in enumerate(records):
+        seller_key = seller_keys.get(idx)
         num = _norm_str(rec.invoice_number)
         if not seller_key or not num or not _DIGITS_ONLY_RE.match(num):
             continue
