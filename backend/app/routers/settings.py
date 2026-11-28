@@ -1,14 +1,44 @@
 """Settings and configuration API endpoints."""
 
+from __future__ import annotations
+
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
-from typing import Optional, List
+from typing import Any, List, Optional
+
+import httpx
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException, Header
 
 from app import config as app_config
+from app.services.llm_service import (
+    ANTHROPIC_API_VERSION,
+    PROVIDERS,
+    _get_max_tokens_param,
+    build_anthropic_messages_url,
+    extract_anthropic_text,
+    get_llm_service,
+    reset_llm_service,
+)
+from app.services.model_registry import (
+    get_all_models_with_fallback_async,
+    get_models_with_fallback_async,
+)
+from app.services.provider_presets import (
+    PRESET_BY_ID,
+    PROVIDER_ENV_VARS,
+    PROVIDER_PRESETS,
+    list_presets,
+    resolve_provider_id,
+)
+from invoice_core.parsers.vision import (
+    DEFAULT_USER_AGENT,
+    build_chat_completions_url,
+    extract_chat_completion_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +71,6 @@ def _update_env_file(updates: dict[str, str]) -> None:
         if stripped and not stripped.startswith("#") and "=" in stripped:
             key = stripped.split("=", 1)[0].strip()
             if key in updates:
-                # Replace this line with updated value
                 new_lines.append(f"{key}={updates[key]}\n")
                 updated_keys.add(key)
             else:
@@ -81,7 +110,7 @@ def _update_env_file(updates: dict[str, str]) -> None:
                 pass
         raise
 
-    logger.info(f"Updated .env file ({env_path}) with keys: {list(updates.keys())}")
+    logger.info("Updated .env file (%s) with keys: %s", env_path, list(updates.keys()))
 
 
 def _require_llm_config_token(
@@ -104,93 +133,138 @@ def _require_llm_config_token(
     if not candidate or candidate != required_token:
         raise HTTPException(status_code=401, detail="未授权")
 
-from app.services.llm_service import get_llm_service, reset_llm_service, PROVIDERS
-from app.services.model_registry import get_models_with_fallback
+
+def _validate_no_newlines(*values: Optional[str]) -> None:
+    for value in values:
+        if value is not None and ("\r" in value or "\n" in value):
+            raise HTTPException(status_code=400, detail="配置项不能包含换行符")
+
 
 router = APIRouter()
 
 
+class PresetModelInfo(BaseModel):
+    """Static model item inside a provider preset."""
+
+    id: str
+    name: str
+    vision: bool
+
+
+class ProviderPresetInfo(BaseModel):
+    """Preset metadata returned to frontend settings and onboarding."""
+
+    id: str
+    name: str
+    category: str
+    protocol: str
+    base_url: str
+    docs_url: str
+    default_model: str
+    models: List[PresetModelInfo] = []
+    supports_vision: bool
+    recommended: bool = False
+    description: str = ""
+
+
 class LLMProviderInfo(BaseModel):
-    """Information about an LLM provider."""
+    """Backward-compatible provider status entry."""
+
     name: str
     display_name: str
     is_configured: bool
     model: Optional[str] = None
     base_url: Optional[str] = None
+    category: Optional[str] = None
+    supports_vision: Optional[bool] = None
+    docs_url: Optional[str] = None
 
 
 class LLMStatusResponse(BaseModel):
     """Response for LLM status check."""
+
     is_configured: bool
     active_provider: Optional[str] = None
     active_provider_display: Optional[str] = None
+    active_model: Optional[str] = None
+    active_base_url: Optional[str] = None
+    supports_vision: bool = False
     configured_providers: List[str] = []
     available_providers: List[LLMProviderInfo] = []
+    presets: List[ProviderPresetInfo] = []
 
 
 class LLMConfigRequest(BaseModel):
     """Request to configure an LLM provider."""
+
     provider: str
     api_key: str
     model: Optional[str] = None
     base_url: Optional[str] = None
+    supports_vision: Optional[bool] = None
 
 
 class LLMConfigResponse(BaseModel):
     """Response after configuring LLM."""
+
     success: bool
     message: str
     provider: Optional[str] = None
 
 
-# Display names for providers
-PROVIDER_DISPLAY_NAMES = {
-    "openai": "OpenAI (GPT)",
-    "anthropic": "Anthropic (Claude)",
-    "google": "Google (Gemini)",
-    "qwen": "阿里云 (通义千问)",
-    "deepseek": "DeepSeek",
-    "zhipu": "智谱 (GLM)",
-}
-
-# Default models for providers
-DEFAULT_MODELS = {
-    "openai": "gpt-4o-mini",
-    "anthropic": "claude-3-haiku-20240307",
-    "google": "gemini-1.5-flash",
-    "qwen": "qwen-turbo",
-    "deepseek": "deepseek-chat",
-    "zhipu": "glm-4-flash",
-}
+# Display names derived from single static preset table
+PROVIDER_DISPLAY_NAMES: dict[str, str] = {preset.id: preset.name for preset in PROVIDER_PRESETS}
+DEFAULT_MODELS: dict[str, str] = {preset.id: preset.default_model for preset in PROVIDER_PRESETS}
 
 
 @router.get("/llm/status", response_model=LLMStatusResponse)
 async def get_llm_status():
-    """Get LLM configuration status."""
+    """Get LLM configuration status and full static provider presets."""
     settings = app_config.get_settings()
     llm_service = get_llm_service()
 
     active_provider = settings.get_active_llm_provider()
+    is_configured = settings.is_llm_configured()
     configured_providers = llm_service.get_configured_providers()
 
-    # Build available providers list
-    available_providers = []
-    for name in PROVIDERS.keys():
-        provider_info = LLMProviderInfo(
-            name=name,
-            display_name=PROVIDER_DISPLAY_NAMES.get(name, name),
-            is_configured=name in configured_providers,
-            model=_get_provider_model(name) if name in configured_providers else DEFAULT_MODELS.get(name),
-            base_url=_get_provider_base_url(name) if name in configured_providers else None,
+    active_model: Optional[str] = None
+    active_base_url: Optional[str] = None
+    if active_provider and is_configured:
+        _key, model, base_url = settings.get_provider_credentials(active_provider)
+        active_model = model or None
+        active_base_url = base_url or None
+
+    available_providers: List[LLMProviderInfo] = []
+    for preset in PROVIDER_PRESETS:
+        is_prov_configured = preset.id in configured_providers
+        _key, prov_model, prov_base_url = settings.get_provider_credentials(preset.id)
+        available_providers.append(
+            LLMProviderInfo(
+                name=preset.id,
+                display_name=preset.name,
+                is_configured=is_prov_configured,
+                model=prov_model if is_prov_configured else (preset.default_model or None),
+                base_url=prov_base_url if is_prov_configured else (preset.base_url or None),
+                category=preset.category,
+                supports_vision=preset.supports_vision,
+                docs_url=preset.docs_url or None,
+            )
         )
-        available_providers.append(provider_info)
 
     return LLMStatusResponse(
-        is_configured=settings.is_llm_configured(),
-        active_provider=active_provider,
-        active_provider_display=PROVIDER_DISPLAY_NAMES.get(active_provider, active_provider) if active_provider else None,
+        is_configured=is_configured,
+        active_provider=active_provider if is_configured else None,
+        active_provider_display=(
+            PROVIDER_DISPLAY_NAMES.get(active_provider, active_provider)
+            if (active_provider and is_configured)
+            else None
+        ),
+        active_model=active_model,
+        active_base_url=active_base_url,
+        supports_vision=llm_service.supports_vision() if is_configured else False,
         configured_providers=configured_providers,
         available_providers=available_providers,
+        presets=[ProviderPresetInfo(**item) for item in list_presets()],
     )
 
 
@@ -200,61 +274,58 @@ async def configure_llm(
     x_llm_config_token: Optional[str] = Header(default=None, alias="X-LLM-Config-Token"),
     authorization: Optional[str] = Header(default=None),
 ):
-    """Configure an LLM provider and persist to .env file."""
-    provider = request.provider.lower()
-
+    """Configure an LLM provider and persist atomically to the env file."""
     _require_llm_config_token(
         app_config.get_settings().llm_config_token,
         x_llm_config_token,
         authorization,
     )
 
-    for value in (request.provider, request.api_key, request.model, request.base_url):
-        if value is not None and ("\r" in value or "\n" in value):
-            raise HTTPException(status_code=400, detail="配置项不能包含换行符")
+    _validate_no_newlines(request.provider, request.api_key, request.model, request.base_url)
 
-    if provider not in PROVIDERS:
+    provider = resolve_provider_id(request.provider)
+    if provider not in PROVIDERS or provider not in PROVIDER_ENV_VARS:
         raise HTTPException(
             status_code=400,
-            detail=f"不支持的LLM提供商: {provider}。支持的提供商: {', '.join(PROVIDERS.keys())}"
+            detail=f"不支持的LLM提供商: {request.provider}。支持的提供商: {', '.join(PROVIDERS.keys())}",
         )
 
-    if not request.api_key:
+    api_key = request.api_key.strip()
+    if not api_key:
         raise HTTPException(status_code=400, detail="API密钥不能为空")
 
+    preset = PRESET_BY_ID[provider]
+    base_url = request.base_url.strip() if request.base_url is not None else ""
+    effective_base_url = base_url or preset.base_url
+    if provider == "openai_compatible" and not effective_base_url:
+        raise HTTPException(status_code=400, detail="自定义服务必须填写 API 地址 (Base URL)")
+
+    model = (request.model or "").strip() or preset.default_model
+
     try:
-        # Build env updates for both os.environ and .env file
-        env_updates: dict[str, str] = {"LLM_PROVIDER": provider}
-
-        # Provider-specific configuration
-        provider_config = {
-            "openai": ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL"),
-            "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL"),
-            "google": ("GOOGLE_API_KEY", "GOOGLE_MODEL", "GOOGLE_BASE_URL"),
-            "qwen": ("QWEN_API_KEY", "QWEN_MODEL", "QWEN_BASE_URL"),
-            "deepseek": ("DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL"),
-            "zhipu": ("ZHIPU_API_KEY", "ZHIPU_MODEL", "ZHIPU_BASE_URL"),
+        key_name, model_name, base_url_name = PROVIDER_ENV_VARS[provider]
+        env_updates: dict[str, str] = {
+            "LLM_PROVIDER": provider,
+            key_name: api_key,
         }
+        if model:
+            env_updates[model_name] = model
+        if effective_base_url:
+            env_updates[base_url_name] = effective_base_url
+        if request.supports_vision is not None:
+            env_updates["LLM_SUPPORTS_VISION"] = "true" if request.supports_vision else "false"
+        else:
+            # Clear stale explicit override when switching providers without an explicit toggle
+            env_updates["LLM_SUPPORTS_VISION"] = ""
 
-        key_name, model_name, base_url_name = provider_config[provider]
-        env_updates[key_name] = request.api_key
-        if request.model:
-            env_updates[model_name] = request.model
-        if request.base_url and base_url_name:
-            env_updates[base_url_name] = request.base_url
-
-        # Set environment variables for current process
         for key, value in env_updates.items():
             os.environ[key] = value
 
-        # Persist to .env file for restart persistence
         _update_env_file(env_updates)
 
-        # Clear caches to reload settings
         app_config.clear_settings_cache()
         reset_llm_service()
 
-        # Verify configuration
         new_settings = app_config.get_settings()
         if not new_settings.is_llm_configured():
             raise HTTPException(status_code=500, detail="配置失败，请检查API密钥是否正确")
@@ -268,13 +339,13 @@ async def configure_llm(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"LLM configuration failed: {e}")
+        logger.error("LLM configuration failed: %s", e)
         raise HTTPException(status_code=500, detail="配置失败，请检查配置参数是否正确") from e
 
 
 @router.post("/llm/test")
 async def test_llm_connection():
-    """Test the current LLM configuration with a simple request."""
+    """Test the current saved LLM configuration with a simple request."""
     llm_service = get_llm_service()
 
     if not llm_service.is_available:
@@ -285,196 +356,188 @@ async def test_llm_connection():
         if not provider:
             raise HTTPException(status_code=500, detail="无法获取LLM提供商实例")
 
-        # Simple test prompt
         response = provider.chat_completion(
             "You are a helpful assistant.",
-            "Reply with exactly: OK"
+            "Reply with exactly: OK",
         )
 
         return {
             "success": True,
             "provider": provider.get_provider_name(),
-            "provider_display": PROVIDER_DISPLAY_NAMES.get(provider.get_provider_name(), provider.get_provider_name()),
+            "provider_display": PROVIDER_DISPLAY_NAMES.get(
+                provider.get_provider_name(), provider.get_provider_name()
+            ),
             "message": "LLM连接测试成功",
-            "response": response[:100],  # Limit response length
+            "response": response[:100],
         }
 
     except Exception as e:
-        logger.error(f"LLM connection test failed: {e}")
+        logger.error("LLM connection test failed: %s", e)
         raise HTTPException(
             status_code=500,
-            detail="LLM连接测试失败，请检查API密钥和网络连接"
+            detail="LLM连接测试失败，请检查API密钥和网络连接",
         ) from e
-
-
-def _get_provider_model(provider_name: str) -> Optional[str]:
-    """Get the configured model for a provider."""
-    settings = app_config.get_settings()
-    model_map = {
-        "openai": settings.openai_model,
-        "anthropic": settings.anthropic_model,
-        "google": settings.google_model,
-        "qwen": settings.qwen_model,
-        "deepseek": settings.deepseek_model,
-        "zhipu": settings.zhipu_model,
-    }
-    return model_map.get(provider_name)
-
-
-def _get_provider_base_url(provider_name: str) -> Optional[str]:
-    """Get the configured base URL for a provider."""
-    settings = app_config.get_settings()
-    url_map = {
-        "openai": settings.openai_base_url,
-        "anthropic": settings.anthropic_base_url,
-        "google": settings.google_base_url,
-        "qwen": settings.qwen_base_url,
-        "deepseek": settings.deepseek_base_url,
-        "zhipu": settings.zhipu_base_url,
-    }
-    return url_map.get(provider_name) or None
 
 
 class ConfigTestRequest(BaseModel):
     """Request to test LLM config before saving."""
+
     provider: str
     api_key: str
     model: Optional[str] = None
     base_url: Optional[str] = None
+    supports_vision: Optional[bool] = None
 
 
 class ConfigTestResponse(BaseModel):
     """Response for config test."""
+
     success: bool
     message: str
     response_time_ms: Optional[int] = None
 
 
-# Default base URLs for providers that require them
-_DEFAULT_BASE_URLS = {
-    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "deepseek": "https://api.deepseek.com",
-}
+def _format_test_error(exc: Exception) -> str:
+    error_msg = str(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        body = exc.response.text or ""
+        if status == 401:
+            return "API密钥无效或未授权"
+        if status == 403:
+            return "API密钥权限不足或访问被拒绝"
+        if status == 404:
+            return "API地址无效，请检查URL是否正确（对于OpenAI兼容接口，base_url通常需要包含 /v1 路径）"
+        if "<!DOCTYPE" in body or "<html" in body.lower():
+            return "API地址返回了网页而非API响应，请检查URL是否正确"
+        if "model" in body.lower() and ("not found" in body.lower() or "does not exist" in body.lower()):
+            return "模型不存在，请检查模型名称是否正确"
+        snippet = body.split("\n")[0][:150]
+        return f"测试失败 (HTTP {status}): {snippet}" if snippet else f"测试失败 (HTTP {status})"
+
+    if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
+        return "无法连接到该地址，请检查URL和网络连接"
+
+    if "401" in error_msg or "Unauthorized" in error_msg or "authentication" in error_msg.lower():
+        return "API密钥无效或未授权"
+    if "403" in error_msg or "Forbidden" in error_msg:
+        return "API密钥权限不足或访问被拒绝"
+    if "404" in error_msg or "Not Found" in error_msg:
+        return "API地址无效，请检查URL是否正确（对于OpenAI兼容接口，base_url通常需要包含 /v1 路径）"
+    if "connect" in error_msg.lower() or "timeout" in error_msg.lower():
+        return "无法连接到该地址，请检查URL和网络连接"
+    if "<!DOCTYPE" in error_msg or "<html" in error_msg.lower():
+        return "API地址返回了网页而非API响应，请检查URL是否正确"
+    if "model" in error_msg.lower() and ("not found" in error_msg.lower() or "does not exist" in error_msg.lower()):
+        return "模型不存在，请检查模型名称是否正确"
+
+    clean_msg = error_msg.split("\n")[0][:150]
+    return f"测试失败: {clean_msg}"
 
 
-def _test_openai_compatible(client, model: str) -> str:
-    """Test an OpenAI-compatible client, with fallback to Responses API."""
-    try:
-        # Try Chat Completions API first (standard OpenAI)
-        stream = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": "You are a helpful assistant."},
-                {"role": "user", "content": "Reply with exactly: OK"},
-            ],
-            temperature=0.1,
-            max_tokens=10,
-            stream=True,
-        )
-        parts = []
-        for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
-                parts.append(chunk.choices[0].delta.content)
-        return "".join(parts).strip()
-    except Exception as e:
-        err_msg = str(e)
-        # If proxy doesn't support Chat Completions, try Responses API
-        if "Unsupported parameter" not in err_msg and "messages" not in err_msg.lower():
-            raise
-        # Fall back to Responses API (used by Codex-compatible proxies)
-        if not hasattr(client, 'responses'):
-            raise RuntimeError(
-                "此代理使用 Responses API，但当前 openai SDK 版本不支持。"
-                "请升级: pip install -U openai"
-            ) from e
-        stream = client.responses.create(
-            model=model,
-            input=[{"role": "user", "content": "Reply with exactly: OK"}],
-            stream=True,
-        )
-        parts = []
-        for event in stream:
-            if getattr(event, 'type', '') == 'response.output_text.delta':
-                parts.append(event.delta)
-        return "".join(parts).strip()
+async def _test_openai_compatible_async(
+    base_url: str,
+    api_key: str,
+    model: str,
+) -> str:
+    url = build_chat_completions_url(base_url)
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": DEFAULT_USER_AGENT,
+    }
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Reply with exactly: OK"},
+        ],
+        "temperature": 0.1,
+        **_get_max_tokens_param(model, 16),
+    }
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        response = await client.post(url, json=payload, headers=headers)
+        if response.status_code >= 400:
+            body_lower = (response.text or "").lower()
+            if "unsupported parameter" in body_lower or "responses" in body_lower:
+                responses_url = f"{base_url.strip().rstrip('/')}/responses"
+                resp2 = await client.post(
+                    responses_url,
+                    json={
+                        "model": model,
+                        "input": [{"role": "user", "content": "Reply with exactly: OK"}],
+                    },
+                    headers=headers,
+                )
+                resp2.raise_for_status()
+                data2 = resp2.json()
+                return str(data2.get("output_text") or "OK").strip()
+            response.raise_for_status()
+
+        data = response.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("API返回了非JSON对象响应")
+        return extract_chat_completion_text(data)
+
+
+async def _test_anthropic_async(
+    base_url: str,
+    api_key: str,
+    model: str,
+) -> str:
+    url = build_anthropic_messages_url(base_url)
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": ANTHROPIC_API_VERSION,
+        "content-type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "max_tokens": 16,
+        "system": "You are a helpful assistant.",
+        "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        response = await client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("API返回了非JSON对象响应")
+        return extract_anthropic_text(data)
 
 
 @router.post("/llm/test-config", response_model=ConfigTestResponse)
 async def test_llm_config(request: ConfigTestRequest):
-    """Test LLM configuration before saving using the actual provider client library."""
-    import time
+    """Test LLM configuration before saving using async httpx requests."""
+    _validate_no_newlines(request.provider, request.api_key, request.model, request.base_url)
 
-    provider = request.provider.lower()
-    if provider not in PROVIDERS:
+    provider = resolve_provider_id(request.provider)
+    if provider not in PRESET_BY_ID:
         raise HTTPException(
             status_code=400,
-            detail=f"不支持的LLM提供商: {provider}。支持的提供商: {', '.join(PROVIDERS.keys())}"
+            detail=f"不支持的LLM提供商: {request.provider}。支持的提供商: {', '.join(PROVIDERS.keys())}",
         )
 
-    if not request.api_key:
+    api_key = request.api_key.strip()
+    if not api_key:
         raise HTTPException(status_code=400, detail="API密钥不能为空")
 
-    model = request.model or DEFAULT_MODELS.get(provider, "")
-    base_url = request.base_url.strip().rstrip("/") if request.base_url else None
+    preset = PRESET_BY_ID[provider]
+    model = (request.model or "").strip() or preset.default_model
+    base_url = (request.base_url or "").strip() or preset.base_url
+
+    if provider == "openai_compatible" and not base_url:
+        raise HTTPException(status_code=400, detail="自定义服务必须填写 API 地址 (Base URL)")
+    if not model:
+        raise HTTPException(status_code=400, detail="请填写要测试的模型名称")
 
     start = time.monotonic()
     try:
-        if provider in ("openai", "qwen", "deepseek"):
-            from openai import OpenAI
-            kwargs = {"api_key": request.api_key}
-            effective_url = base_url or _DEFAULT_BASE_URLS.get(provider)
-            if effective_url:
-                kwargs["base_url"] = effective_url
-            # Override User-Agent for custom base URLs to avoid Cloudflare WAF
-            # blocking the default "OpenAI/Python" user agent
-            if base_url:
-                kwargs["default_headers"] = {"User-Agent": "python-httpx/0.27.0"}
-            client = OpenAI(**kwargs)
-            result_text = _test_openai_compatible(client, model)
-
-        elif provider == "anthropic":
-            import anthropic
-            kwargs = {"api_key": request.api_key}
-            if base_url:
-                kwargs["base_url"] = base_url
-            client = anthropic.Anthropic(**kwargs)
-            response = client.messages.create(
-                model=model,
-                max_tokens=10,
-                system="You are a helpful assistant.",
-                messages=[{"role": "user", "content": "Reply with exactly: OK"}],
-            )
-            result_text = response.content[0].text.strip()
-
-        elif provider == "google":
-            import google.generativeai as genai
-            configure_kwargs = {"api_key": request.api_key}
-            if base_url:
-                configure_kwargs["client_options"] = {"api_endpoint": base_url}
-            genai.configure(**configure_kwargs)
-            gmodel = genai.GenerativeModel(model)
-            response = gmodel.generate_content("Reply with exactly: OK")
-            result_text = response.text.strip()
-
-        elif provider == "zhipu":
-            from zhipuai import ZhipuAI
-            kwargs = {"api_key": request.api_key}
-            if base_url:
-                kwargs["base_url"] = base_url
-            client = ZhipuAI(**kwargs)
-            response = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "You are a helpful assistant."},
-                    {"role": "user", "content": "Reply with exactly: OK"},
-                ],
-                temperature=0.1,
-                max_tokens=10,
-            )
-            result_text = response.choices[0].message.content.strip()
-
+        if preset.protocol == "anthropic":
+            result_text = await _test_anthropic_async(base_url, api_key, model)
         else:
-            raise HTTPException(status_code=400, detail=f"不支持的LLM提供商: {provider}")
+            result_text = await _test_openai_compatible_async(base_url, api_key, model)
 
         elapsed_ms = int((time.monotonic() - start) * 1000)
         return ConfigTestResponse(
@@ -482,41 +545,26 @@ async def test_llm_config(request: ConfigTestRequest):
             message=f"连接成功，响应: {result_text[:50]}",
             response_time_ms=elapsed_ms,
         )
-
     except Exception as e:
         elapsed_ms = int((time.monotonic() - start) * 1000)
-        error_msg = str(e)
-        if "401" in error_msg or "Unauthorized" in error_msg or "authentication" in error_msg.lower():
-            msg = "API密钥无效或未授权"
-        elif "403" in error_msg or "Forbidden" in error_msg:
-            msg = "API密钥权限不足或访问被拒绝"
-        elif "404" in error_msg or "Not Found" in error_msg:
-            msg = "API地址无效，请检查URL是否正确（对于OpenAI兼容接口，base_url通常需要包含 /v1 路径）"
-        elif "connect" in error_msg.lower() or "timeout" in error_msg.lower():
-            msg = "无法连接到该地址，请检查URL和网络连接"
-        elif "<!DOCTYPE" in error_msg or "<html" in error_msg:
-            msg = "API地址返回了网页而非API响应，请检查URL是否正确"
-        elif "model" in error_msg.lower() and ("not found" in error_msg.lower() or "does not exist" in error_msg.lower()):
-            msg = f"模型不存在，请检查模型名称是否正确"
-        else:
-            # Clean up error message - remove HTML and limit length
-            clean_msg = error_msg.split('\n')[0][:150]
-            msg = f"测试失败: {clean_msg}"
-        logger.error(f"Config test failed for {provider}: {e}")
+        msg = _format_test_error(e)
+        logger.error("Config test failed for %s: %s", provider, e)
         return ConfigTestResponse(success=False, message=msg, response_time_ms=elapsed_ms)
 
 
 class ModelInfo(BaseModel):
     """Information about a model."""
+
     id: str
     name: str
     vision: bool
     context_length: Optional[int] = None
-    pricing: Optional[dict] = None
+    pricing: Optional[dict[str, Any]] = None
 
 
 class ModelsResponse(BaseModel):
     """Response for available models."""
+
     models: List[ModelInfo]
     source: str  # "openrouter" or "fallback"
 
@@ -524,35 +572,21 @@ class ModelsResponse(BaseModel):
 @router.get("/models", response_model=ModelsResponse)
 async def get_available_models(
     provider: Optional[str] = None,
-    vision_only: bool = False
+    vision_only: bool = False,
 ):
-    """Get available models, optionally filtered by provider or vision capability.
-
-    Args:
-        provider: Filter by provider name (openai, anthropic, google, qwen, deepseek, zhipu)
-        vision_only: If true, only return models that support image input
-
-    Returns:
-        List of available models with their capabilities
-    """
+    """Get available models asynchronously with TTL cache and static preset fallback."""
     if provider:
-        if provider.lower() not in PROVIDERS:
+        canonical = resolve_provider_id(provider)
+        if canonical not in PROVIDERS:
             raise HTTPException(
                 status_code=400,
-                detail=f"不支持的LLM提供商: {provider}。支持的提供商: {', '.join(PROVIDERS.keys())}"
+                detail=f"不支持的LLM提供商: {provider}。支持的提供商: {', '.join(PROVIDERS.keys())}",
             )
-        models = get_models_with_fallback(provider, vision_only)
+        models, source = await get_models_with_fallback_async(canonical, vision_only=vision_only)
     else:
-        # Get models for all providers
-        all_models = []
-        for prov in PROVIDERS.keys():
-            all_models.extend(get_models_with_fallback(prov, vision_only))
-        models = all_models
-
-    # Determine source based on model ID format (OpenRouter uses "provider/model" format)
-    source = "openrouter" if models and "/" in models[0].get("id", "") else "fallback"
+        models, source = await get_all_models_with_fallback_async(vision_only=vision_only)
 
     return ModelsResponse(
         models=[ModelInfo(**m) for m in models],
-        source=source
+        source=source,
     )

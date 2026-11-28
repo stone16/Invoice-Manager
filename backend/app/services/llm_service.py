@@ -1,77 +1,170 @@
-"""LLM-based invoice parsing service with multi-provider support."""
+"""LLM-based invoice parsing service with unified multi-provider support.
+
+All OpenAI-compatible providers (including DashScope, DeepSeek, Zhipu GLM, Kimi,
+Doubao, SiliconFlow, OpenAI, OpenRouter, Google Gemini OpenAI endpoint, and custom
+gateways) share one unified ``httpx``/``invoice_core.parsers.vision`` pipeline.
+Anthropic Claude uses native REST over ``httpx`` directly with zero extra SDK deps.
+"""
+
+from __future__ import annotations
 
 import base64
 import json
 import logging
 import threading
 from abc import ABC, abstractmethod
-from typing import Optional, Dict, Any
+from typing import Any, Dict, Optional
+
+import httpx
 
 from app.config import get_settings
-from invoice_core.llm_json import normalize_field_value, parse_json_response
-
-# Thread lock for singleton initialization
-_llm_lock = threading.Lock()
 from app.services.prompts import (
     INVOICE_VISION_PROMPT,
     INVOICE_VISION_SYSTEM_PROMPT,
 )
+from app.services.provider_presets import (
+    PRESET_BY_ID,
+    PROVIDER_PRESETS,
+    resolve_provider_id,
+)
+from invoice_core.llm_json import normalize_field_value, parse_json_response
+from invoice_core.parsers.vision import (
+    DEFAULT_USER_AGENT,
+    VisionAPIError,
+    build_chat_completions_url,
+    build_vision_payload,
+    extract_chat_completion_text,
+    uses_max_completion_tokens,
+)
 
 logger = logging.getLogger(__name__)
+_llm_lock = threading.Lock()
 settings = get_settings()
+
+ANTHROPIC_API_VERSION = "2023-06-01"
+
+# Legacy fallback vision patterns (used only when LLM_SUPPORTS_VISION is unset
+# and the model is not explicitly listed in preset.models).
+LEGACY_VISION_PATTERNS: list[str] = [
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-4-turbo",
+    "gpt-4-vision-preview",
+    "gpt-5",
+    "o1",
+    "o3",
+    "claude-3",
+    "claude-3.5",
+    "claude-3-5",
+    "claude-sonnet-4",
+    "claude-opus-4",
+    "claude-4",
+    "gemini-1.5",
+    "gemini-2",
+    "gemini-2.0",
+    "gemini-2.5",
+    "gemini-3",
+    "gemini-pro-vision",
+    "qwen-vl",
+    "qwen2-vl",
+    "qwen2.5-vl",
+    "glm-4v",
+    "glm-4.5v",
+    "kimi-latest",
+]
 
 
 def _model_matches_vision_pattern(model_name: str, vision_patterns: list[str]) -> bool:
-    """Check if a model name matches any vision pattern.
+    """Check if a model name matches any vision pattern."""
+    cleaned = model_name.strip().lower()
+    if not cleaned:
+        return False
+    candidates = [cleaned]
+    if "/" in cleaned:
+        candidates.append(cleaned.split("/")[-1])
 
-    Uses exact match or prefix match with separator to avoid false positives.
-    For example, "gpt-4o" matches "gpt-4o" and "gpt-4o-mini" but not "gpt-4o-audio".
-
-    Args:
-        model_name: The configured model name
-        vision_patterns: List of known vision model patterns
-
-    Returns:
-        True if the model supports vision
-    """
-    for pattern in vision_patterns:
-        # Exact match
-        if model_name == pattern:
+    for candidate in candidates:
+        if "vision" in candidate or "-vl" in candidate:
             return True
-        # Prefix match: pattern must be followed by a separator (-) or end
-        if model_name.startswith(pattern + "-") or model_name.startswith(pattern + "."):
-            return True
+        for pattern in vision_patterns:
+            pat = pattern.lower()
+            if candidate == pat:
+                return True
+            if candidate.startswith(pat + "-") or candidate.startswith(pat + "."):
+                return True
     return False
 
 
 def _model_uses_new_token_param(model_name: str) -> bool:
-    """Check if a model uses max_completion_tokens instead of max_tokens.
-
-    Newer OpenAI models (o1, o3, gpt-5.x) require max_completion_tokens parameter.
-
-    Args:
-        model_name: The model name
-
-    Returns:
-        True if the model uses max_completion_tokens
-    """
-    new_format_prefixes = ["o1", "o3", "gpt-5"]
-    return any(model_name.startswith(prefix) for prefix in new_format_prefixes)
+    """Check if a model uses max_completion_tokens instead of max_tokens."""
+    return uses_max_completion_tokens(model_name)
 
 
-def _get_max_tokens_param(model_name: str, value: int) -> dict:
-    """Get the correct max tokens parameter for a model.
-
-    Args:
-        model_name: The model name
-        value: The max tokens value
-
-    Returns:
-        Dict with the appropriate parameter name and value
-    """
+def _get_max_tokens_param(model_name: str, value: int) -> dict[str, int]:
+    """Get the correct max tokens parameter for a model."""
     if _model_uses_new_token_param(model_name):
         return {"max_completion_tokens": value}
     return {"max_tokens": value}
+
+
+def resolve_supports_vision(
+    provider_id: str,
+    model: str,
+    explicit_override: Optional[bool] = None,
+) -> bool:
+    """Determine whether vision parsing should be enabled.
+
+    Precedence:
+    1. Explicit ``LLM_SUPPORTS_VISION`` setting (True or False) always wins.
+    2. Matching entry in the preset's static model list.
+    3. Legacy model-name vision pattern heuristic.
+    4. Preset default ``supports_vision`` value.
+    """
+    if explicit_override is not None:
+        return bool(explicit_override)
+
+    canonical = resolve_provider_id(provider_id)
+    preset = PRESET_BY_ID.get(canonical)
+    model_lower = (model or "").strip().lower()
+
+    if preset is not None and model_lower:
+        for entry in preset.models:
+            if entry["id"].lower() == model_lower:
+                return bool(entry.get("vision", preset.supports_vision))
+
+    if model_lower and _model_matches_vision_pattern(model_lower, LEGACY_VISION_PATTERNS):
+        return True
+
+    if preset is not None:
+        return bool(preset.supports_vision)
+
+    return False
+
+
+def build_anthropic_messages_url(base_url: str) -> str:
+    """Normalize an Anthropic base URL into the ``/v1/messages`` endpoint."""
+    cleaned = (base_url or "https://api.anthropic.com/v1").strip().rstrip("/")
+    if cleaned.endswith("/messages"):
+        return cleaned
+    if cleaned.endswith("/v1"):
+        return f"{cleaned}/messages"
+    return f"{cleaned}/v1/messages"
+
+
+def extract_anthropic_text(response_data: dict[str, Any]) -> str:
+    """Extract assistant text from an Anthropic Messages API JSON payload."""
+    content = response_data.get("content")
+    if not isinstance(content, list) or not content:
+        raise VisionAPIError("Anthropic API response missing non-empty 'content'")
+    parts = [
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    ]
+    text = "".join(parts).strip()
+    if not text:
+        raise VisionAPIError("Anthropic API response contained no text blocks")
+    return text
 
 
 class BaseLLMProvider(ABC):
@@ -80,158 +173,168 @@ class BaseLLMProvider(ABC):
     @abstractmethod
     def is_configured(self) -> bool:
         """Check if provider is configured."""
-        pass
 
     @abstractmethod
     def get_provider_name(self) -> str:
-        """Get provider name."""
-        pass
+        """Get canonical provider name."""
 
     @abstractmethod
     def chat_completion(self, system_prompt: str, user_prompt: str) -> str:
         """Send chat completion request and return response content."""
-        pass
 
     def supports_vision(self) -> bool:
         """Check if provider supports vision/image input."""
         return False
 
-    def vision_completion(self, system_prompt: str, user_prompt: str, image_data: bytes, mime_type: str = "image/png") -> str:
-        """Send vision completion request with image and return response content.
-
-        Args:
-            system_prompt: System prompt for the model
-            user_prompt: User prompt/instructions
-            image_data: Raw image bytes
-            mime_type: MIME type of the image (image/png, image/jpeg, etc.)
-
-        Returns:
-            Response content from the model
-        """
+    def vision_completion(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_data: bytes,
+        mime_type: str = "image/png",
+    ) -> str:
+        """Send vision completion request with image and return response content."""
         raise NotImplementedError("Vision not supported by this provider")
 
 
-class OpenAIProvider(BaseLLMProvider):
-    """OpenAI/OpenAI-compatible provider."""
+class OpenAICompatibleProvider(BaseLLMProvider):
+    """Unified OpenAI-compatible HTTP provider backed by httpx + invoice_core.parsers.vision."""
 
-    # Models that support vision
-    # Note: gpt-5 and o-series models also support vision/multimodal input
-    VISION_MODELS = ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-4-vision-preview", "gpt-5", "o1", "o3"]
+    provider_id: str = "openai_compatible"
 
-    def __init__(self):
-        self._client = None
-        self._lock = threading.Lock()
+    def __init__(self, provider_id: Optional[str] = None, timeout: float = 60.0):
+        if provider_id:
+            self.provider_id = resolve_provider_id(provider_id)
+        self.timeout = timeout
 
-    @property
-    def client(self):
-        if self._client is None:
-            with self._lock:
-                if self._client is None:
-                    from openai import OpenAI
-                    kwargs = {"api_key": settings.openai_api_key}
-                    if settings.openai_base_url:
-                        kwargs["base_url"] = settings.openai_base_url
-                        # Override User-Agent for custom base URLs to avoid
-                        # Cloudflare WAF blocking "OpenAI/Python" user agent
-                        kwargs["default_headers"] = {"User-Agent": "python-httpx/0.27.0"}
-                    self._client = OpenAI(**kwargs)
-        return self._client
+    def _credentials(self) -> tuple[str, str, str]:
+        return get_settings().get_provider_credentials(self.provider_id)
 
     def is_configured(self) -> bool:
-        return bool(settings.openai_api_key)
+        return get_settings().is_provider_configured(self.provider_id)
 
     def get_provider_name(self) -> str:
-        return "openai"
+        return self.provider_id
 
     def supports_vision(self) -> bool:
-        return _model_matches_vision_pattern(settings.openai_model, self.VISION_MODELS)
+        current = get_settings()
+        _api_key, model, _base_url = current.get_provider_credentials(self.provider_id)
+        return resolve_supports_vision(self.provider_id, model, current.llm_supports_vision)
+
+    def _headers(self, api_key: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Content-Type": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
+        }
 
     def chat_completion(self, system_prompt: str, user_prompt: str) -> str:
-        model = settings.openai_model
-        response = self.client.chat.completions.create(
-            model=model,
-            messages=[
+        api_key, model, base_url = self._credentials()
+        if not api_key:
+            raise ValueError(f"Provider '{self.provider_id}' is missing api_key")
+        url = build_chat_completions_url(base_url)
+        payload = {
+            "model": model,
+            "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
+                {"role": "user", "content": user_prompt},
             ],
-            temperature=0.1,
+            "temperature": 0.1,
             **_get_max_tokens_param(model, 1000),
-        )
-        return response.choices[0].message.content.strip()
+        }
+        with httpx.Client(timeout=self.timeout) as client:
+            response = client.post(url, json=payload, headers=self._headers(api_key))
+        response.raise_for_status()
+        return extract_chat_completion_text(response.json())
 
-    def vision_completion(self, system_prompt: str, user_prompt: str, image_data: bytes, mime_type: str = "image/png") -> str:
-        model = settings.openai_model
-        base64_image = base64.b64encode(image_data).decode("utf-8")
-        response = self.client.chat.completions.create(
+    def vision_completion(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_data: bytes,
+        mime_type: str = "image/png",
+    ) -> str:
+        api_key, model, base_url = self._credentials()
+        if not api_key:
+            raise ValueError(f"Provider '{self.provider_id}' is missing api_key")
+        url = build_chat_completions_url(base_url)
+        payload = build_vision_payload(
+            image_bytes=image_data,
             model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:{mime_type};base64,{base64_image}"}
-                        }
-                    ]
-                }
-            ],
+            mime_type=mime_type,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
             temperature=0.1,
-            **_get_max_tokens_param(model, 1500),
+            max_tokens=1500,
         )
-        return response.choices[0].message.content.strip()
+        with httpx.Client(timeout=self.timeout) as client:
+            response = client.post(url, json=payload, headers=self._headers(api_key))
+        response.raise_for_status()
+        return extract_chat_completion_text(response.json())
 
 
 class AnthropicProvider(BaseLLMProvider):
-    """Anthropic Claude provider."""
+    """Anthropic Claude provider via native REST over httpx (zero SDK dependency)."""
 
-    # All Claude 3 models support vision
-    VISION_MODELS = ["claude-3", "claude-3.5"]
+    provider_id: str = "anthropic"
 
-    def __init__(self):
-        self._client = None
-        self._lock = threading.Lock()
+    def __init__(self, timeout: float = 60.0):
+        self.timeout = timeout
 
-    @property
-    def client(self):
-        if self._client is None:
-            with self._lock:
-                if self._client is None:
-                    import anthropic
-                    kwargs = {"api_key": settings.anthropic_api_key}
-                    if settings.anthropic_base_url:
-                        kwargs["base_url"] = settings.anthropic_base_url
-                    self._client = anthropic.Anthropic(**kwargs)
-        return self._client
+    def _credentials(self) -> tuple[str, str, str]:
+        return get_settings().get_provider_credentials("anthropic")
 
     def is_configured(self) -> bool:
-        return bool(settings.anthropic_api_key)
+        return get_settings().is_provider_configured("anthropic")
 
     def get_provider_name(self) -> str:
         return "anthropic"
 
     def supports_vision(self) -> bool:
-        return _model_matches_vision_pattern(settings.anthropic_model, self.VISION_MODELS)
+        current = get_settings()
+        _api_key, model, _base_url = current.get_provider_credentials("anthropic")
+        return resolve_supports_vision("anthropic", model, current.llm_supports_vision)
+
+    def _headers(self, api_key: str) -> dict[str, str]:
+        return {
+            "x-api-key": api_key.strip(),
+            "anthropic-version": ANTHROPIC_API_VERSION,
+            "content-type": "application/json",
+        }
 
     def chat_completion(self, system_prompt: str, user_prompt: str) -> str:
-        response = self.client.messages.create(
-            model=settings.anthropic_model,
-            max_tokens=1000,
-            system=system_prompt,
-            messages=[
-                {"role": "user", "content": user_prompt}
-            ],
-        )
-        return response.content[0].text.strip()
+        api_key, model, base_url = self._credentials()
+        if not api_key:
+            raise ValueError("Provider 'anthropic' is missing api_key")
+        url = build_anthropic_messages_url(base_url)
+        payload = {
+            "model": model,
+            "max_tokens": 1000,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        with httpx.Client(timeout=self.timeout) as client:
+            response = client.post(url, json=payload, headers=self._headers(api_key))
+        response.raise_for_status()
+        return extract_anthropic_text(response.json())
 
-    def vision_completion(self, system_prompt: str, user_prompt: str, image_data: bytes, mime_type: str = "image/png") -> str:
-        base64_image = base64.b64encode(image_data).decode("utf-8")
-        response = self.client.messages.create(
-            model=settings.anthropic_model,
-            max_tokens=1500,
-            system=system_prompt,
-            messages=[
+    def vision_completion(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        image_data: bytes,
+        mime_type: str = "image/png",
+    ) -> str:
+        api_key, model, base_url = self._credentials()
+        if not api_key:
+            raise ValueError("Provider 'anthropic' is missing api_key")
+        url = build_anthropic_messages_url(base_url)
+        base64_image = base64.b64encode(image_data).decode("ascii")
+        payload = {
+            "model": model,
+            "max_tokens": 1500,
+            "system": system_prompt,
+            "messages": [
                 {
                     "role": "user",
                     "content": [
@@ -240,257 +343,74 @@ class AnthropicProvider(BaseLLMProvider):
                             "source": {
                                 "type": "base64",
                                 "media_type": mime_type,
-                                "data": base64_image
-                            }
+                                "data": base64_image,
+                            },
                         },
-                        {"type": "text", "text": user_prompt}
-                    ]
-                }
-            ],
-        )
-        return response.content[0].text.strip()
-
-
-class GoogleProvider(BaseLLMProvider):
-    """Google Gemini provider."""
-
-    # Gemini models with vision support
-    VISION_MODELS = ["gemini-1.5", "gemini-2", "gemini-pro-vision"]
-
-    def __init__(self):
-        self._model = None
-        self._genai = None
-        self._lock = threading.Lock()
-
-    @property
-    def genai(self):
-        if self._genai is None:
-            with self._lock:
-                if self._genai is None:
-                    import google.generativeai as genai
-                    configure_kwargs = {"api_key": settings.google_api_key}
-                    if settings.google_base_url:
-                        configure_kwargs["client_options"] = {
-                            "api_endpoint": settings.google_base_url
-                        }
-                    genai.configure(**configure_kwargs)
-                    self._genai = genai
-        return self._genai
-
-    @property
-    def model(self):
-        if self._model is None:
-            with self._lock:
-                if self._model is None:
-                    self._model = self.genai.GenerativeModel(settings.google_model)
-        return self._model
-
-    def is_configured(self) -> bool:
-        return bool(settings.google_api_key)
-
-    def get_provider_name(self) -> str:
-        return "google"
-
-    def supports_vision(self) -> bool:
-        return _model_matches_vision_pattern(settings.google_model, self.VISION_MODELS)
-
-    def chat_completion(self, system_prompt: str, user_prompt: str) -> str:
-        # Gemini combines system and user prompts
-        full_prompt = f"{system_prompt}\n\n{user_prompt}"
-        response = self.model.generate_content(full_prompt)
-        return response.text.strip()
-
-    def vision_completion(self, system_prompt: str, user_prompt: str, image_data: bytes, mime_type: str = "image/png") -> str:
-        from PIL import Image
-        from io import BytesIO
-
-        # Convert bytes to PIL Image for Gemini
-        image = Image.open(BytesIO(image_data))
-
-        # Combine system and user prompts
-        full_prompt = f"{system_prompt}\n\n{user_prompt}"
-
-        response = self.model.generate_content([full_prompt, image])
-        return response.text.strip()
-
-
-class QwenProvider(BaseLLMProvider):
-    """Alibaba Qwen provider (OpenAI-compatible)."""
-
-    # Qwen-VL models support vision
-    VISION_MODELS = ["qwen-vl", "qwen2-vl"]
-
-    def __init__(self):
-        self._client = None
-        self._lock = threading.Lock()
-
-    @property
-    def client(self):
-        if self._client is None:
-            with self._lock:
-                if self._client is None:
-                    from openai import OpenAI
-                    self._client = OpenAI(
-                        api_key=settings.qwen_api_key,
-                        base_url=settings.qwen_base_url,
-                    )
-        return self._client
-
-    def is_configured(self) -> bool:
-        return bool(settings.qwen_api_key)
-
-    def get_provider_name(self) -> str:
-        return "qwen"
-
-    def supports_vision(self) -> bool:
-        return _model_matches_vision_pattern(settings.qwen_model, self.VISION_MODELS)
-
-    def chat_completion(self, system_prompt: str, user_prompt: str) -> str:
-        response = self.client.chat.completions.create(
-            model=settings.qwen_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.1,
-            max_tokens=1000,
-        )
-        return response.choices[0].message.content.strip()
-
-    def vision_completion(self, system_prompt: str, user_prompt: str, image_data: bytes, mime_type: str = "image/png") -> str:
-        base64_image = base64.b64encode(image_data).decode("utf-8")
-        response = self.client.chat.completions.create(
-            model=settings.qwen_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": [
                         {"type": "text", "text": user_prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:{mime_type};base64,{base64_image}"}
-                        }
-                    ]
+                    ],
                 }
             ],
-            temperature=0.1,
-            max_tokens=1500,
-        )
-        return response.choices[0].message.content.strip()
+        }
+        with httpx.Client(timeout=self.timeout) as client:
+            response = client.post(url, json=payload, headers=self._headers(api_key))
+        response.raise_for_status()
+        return extract_anthropic_text(response.json())
 
 
-class DeepSeekProvider(BaseLLMProvider):
-    """DeepSeek provider (OpenAI-compatible)."""
-
-    def __init__(self):
-        self._client = None
-        self._lock = threading.Lock()
-
-    @property
-    def client(self):
-        if self._client is None:
-            with self._lock:
-                if self._client is None:
-                    from openai import OpenAI
-                    self._client = OpenAI(
-                        api_key=settings.deepseek_api_key,
-                        base_url=settings.deepseek_base_url,
-                    )
-        return self._client
-
-    def is_configured(self) -> bool:
-        return bool(settings.deepseek_api_key)
-
-    def get_provider_name(self) -> str:
-        return "deepseek"
-
-    def chat_completion(self, system_prompt: str, user_prompt: str) -> str:
-        response = self.client.chat.completions.create(
-            model=settings.deepseek_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.1,
-            max_tokens=1000,
-        )
-        return response.choices[0].message.content.strip()
+# Thin named subclasses preserve backward compatibility with existing imports
+class OpenAIProvider(OpenAICompatibleProvider):
+    provider_id = "openai"
 
 
-class ZhipuProvider(BaseLLMProvider):
-    """Zhipu GLM provider."""
-
-    # GLM-4V models support vision
-    VISION_MODELS = ["glm-4v", "glm-4v-plus"]
-
-    def __init__(self):
-        self._client = None
-        self._lock = threading.Lock()
-
-    @property
-    def client(self):
-        if self._client is None:
-            with self._lock:
-                if self._client is None:
-                    from zhipuai import ZhipuAI
-                    kwargs = {"api_key": settings.zhipu_api_key}
-                    if settings.zhipu_base_url:
-                        kwargs["base_url"] = settings.zhipu_base_url
-                    self._client = ZhipuAI(**kwargs)
-        return self._client
-
-    def is_configured(self) -> bool:
-        return bool(settings.zhipu_api_key)
-
-    def get_provider_name(self) -> str:
-        return "zhipu"
-
-    def supports_vision(self) -> bool:
-        return _model_matches_vision_pattern(settings.zhipu_model, self.VISION_MODELS)
-
-    def chat_completion(self, system_prompt: str, user_prompt: str) -> str:
-        response = self.client.chat.completions.create(
-            model=settings.zhipu_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.1,
-            max_tokens=1000,
-        )
-        return response.choices[0].message.content.strip()
-
-    def vision_completion(self, system_prompt: str, user_prompt: str, image_data: bytes, mime_type: str = "image/png") -> str:
-        base64_image = base64.b64encode(image_data).decode("utf-8")
-        response = self.client.chat.completions.create(
-            model=settings.zhipu_model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": f"{system_prompt}\n\n{user_prompt}"},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:{mime_type};base64,{base64_image}"}
-                        }
-                    ]
-                }
-            ],
-            temperature=0.1,
-            max_tokens=1500,
-        )
-        return response.choices[0].message.content.strip()
+class GoogleProvider(OpenAICompatibleProvider):
+    provider_id = "google"
 
 
-# Provider registry
-PROVIDERS: Dict[str, type] = {
+class QwenProvider(OpenAICompatibleProvider):
+    provider_id = "qwen"
+
+
+class DeepSeekProvider(OpenAICompatibleProvider):
+    provider_id = "deepseek"
+
+
+class ZhipuProvider(OpenAICompatibleProvider):
+    provider_id = "zhipu"
+
+
+class KimiProvider(OpenAICompatibleProvider):
+    provider_id = "kimi"
+
+
+class DoubaoProvider(OpenAICompatibleProvider):
+    provider_id = "doubao"
+
+
+class SiliconFlowProvider(OpenAICompatibleProvider):
+    provider_id = "siliconflow"
+
+
+class OpenRouterProvider(OpenAICompatibleProvider):
+    provider_id = "openrouter"
+
+
+class CustomOpenAICompatibleProvider(OpenAICompatibleProvider):
+    provider_id = "openai_compatible"
+
+
+# Provider registry keyed by canonical preset ID
+PROVIDERS: Dict[str, type[BaseLLMProvider]] = {
     "openai": OpenAIProvider,
     "anthropic": AnthropicProvider,
     "google": GoogleProvider,
     "qwen": QwenProvider,
     "deepseek": DeepSeekProvider,
     "zhipu": ZhipuProvider,
+    "kimi": KimiProvider,
+    "doubao": DoubaoProvider,
+    "siliconflow": SiliconFlowProvider,
+    "openrouter": OpenRouterProvider,
+    "openai_compatible": CustomOpenAICompatibleProvider,
 }
 
 
@@ -502,43 +422,39 @@ class LLMService:
         self._active_provider: Optional[BaseLLMProvider] = None
 
     def _get_provider(self, provider_name: str) -> Optional[BaseLLMProvider]:
-        """Get or create a provider instance."""
-        if provider_name not in self._providers:
-            if provider_name in PROVIDERS:
-                self._providers[provider_name] = PROVIDERS[provider_name]()
-        return self._providers.get(provider_name)
+        """Get or create a provider instance (resolving aliases automatically)."""
+        canonical = resolve_provider_id(provider_name)
+        if canonical not in self._providers and canonical in PROVIDERS:
+            self._providers[canonical] = PROVIDERS[canonical]()
+        return self._providers.get(canonical)
 
     @property
     def active_provider(self) -> Optional[BaseLLMProvider]:
-        """Get the active LLM provider.
-
-        Always fetch fresh settings to ensure config changes are reflected.
-        """
-        if self._active_provider is None:
-            provider_name = get_settings().get_active_llm_provider()
-            if provider_name:
-                self._active_provider = self._get_provider(provider_name)
+        """Get the active LLM provider based on current settings."""
+        provider_name = get_settings().get_active_llm_provider()
+        if not provider_name:
+            self._active_provider = None
+            return None
+        if self._active_provider is None or self._active_provider.get_provider_name() != provider_name:
+            self._active_provider = self._get_provider(provider_name)
         return self._active_provider
 
     @property
     def is_available(self) -> bool:
-        """Check if any LLM provider is available.
-
-        Always fetch fresh settings to ensure config changes are reflected.
-        """
+        """Check if any LLM provider is available."""
         return get_settings().is_llm_configured()
 
     def get_configured_providers(self) -> list[str]:
-        """Get list of configured provider names."""
+        """Get list of configured canonical provider IDs."""
         configured = []
-        for name, provider_class in PROVIDERS.items():
-            provider = self._get_provider(name)
+        for preset in PROVIDER_PRESETS:
+            provider = self._get_provider(preset.id)
             if provider and provider.is_configured():
-                configured.append(name)
+                configured.append(preset.id)
         return configured
 
     def get_active_provider_name(self) -> Optional[str]:
-        """Get the name of the active provider."""
+        """Get the canonical name of the active provider."""
         return get_settings().get_active_llm_provider()
 
     def supports_vision(self) -> bool:
@@ -546,16 +462,12 @@ class LLMService:
         provider = self.active_provider
         return provider.supports_vision() if provider else False
 
-    def parse_invoice_from_image(self, image_data: bytes, mime_type: str = "image/png") -> Dict[str, Any]:
-        """Parse invoice directly from image using vision capabilities.
-
-        Args:
-            image_data: Raw image bytes
-            mime_type: MIME type of the image
-
-        Returns:
-            Dictionary of extracted fields
-        """
+    def parse_invoice_from_image(
+        self,
+        image_data: bytes,
+        mime_type: str = "image/png",
+    ) -> Dict[str, Any]:
+        """Parse invoice directly from image using vision capabilities."""
         if not self.is_available:
             logger.warning("No LLM provider configured, skipping vision parsing")
             return {}
@@ -574,11 +486,9 @@ class LLMService:
                 INVOICE_VISION_SYSTEM_PROMPT,
                 INVOICE_VISION_PROMPT,
                 image_data,
-                mime_type
+                mime_type,
             )
-
             return self._parse_json_response(content, provider.get_provider_name())
-
         except json.JSONDecodeError as e:
             logger.error(f"Failed to parse LLM vision response as JSON: {e}")
             return {}
@@ -604,20 +514,14 @@ def get_llm_service() -> LLMService:
     global _llm_service
     if _llm_service is None:
         with _llm_lock:
-            # Double-check after acquiring lock
             if _llm_service is None:
                 _llm_service = LLMService()
     return _llm_service
 
 
 def reset_llm_service():
-    """Reset the LLM service singleton (useful after config changes).
-
-    Also refreshes the module-level settings to ensure providers
-    see the updated configuration.
-    """
+    """Reset the LLM service singleton and refresh module-level settings."""
     global _llm_service, settings
     with _llm_lock:
         _llm_service = None
-        # Refresh module-level settings so providers see new config
         settings = get_settings()
