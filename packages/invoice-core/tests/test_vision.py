@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import http.server
 import io
 import json
 import sys
+import threading
 import types
 import urllib.error
 import urllib.request
@@ -21,6 +23,7 @@ from invoice_core.parsers.vision import (
     build_vision_payload,
     extract_chat_completion_text,
     parse_invoice_with_vision,
+    supports_temperature,
     uses_max_completion_tokens,
 )
 
@@ -74,14 +77,19 @@ def test_build_vision_messages_and_payload_token_param():
     payload_std = build_vision_payload(raw_img, model="vendor/vision-pro")
     assert payload_std["model"] == "vendor/vision-pro"
     assert payload_std["max_tokens"] == 1500
+    assert payload_std["temperature"] == 0.1
     assert "max_completion_tokens" not in payload_std
 
-    payload_new = build_vision_payload(raw_img, model="openai/gpt-5-mini")
-    assert payload_new["max_completion_tokens"] == 1500
-    assert "max_tokens" not in payload_new
-    assert uses_max_completion_tokens("o1-mini") is True
-    assert uses_max_completion_tokens("o3") is True
+    for reasoning_model in ("gpt-5-mini", "openai/gpt-5-mini", "o1-mini", "o3"):
+        payload_new = build_vision_payload(raw_img, model=reasoning_model)
+        assert payload_new["max_completion_tokens"] == 1500
+        assert "max_tokens" not in payload_new
+        assert "temperature" not in payload_new
+        assert uses_max_completion_tokens(reasoning_model) is True
+        assert supports_temperature(reasoning_model) is False
+
     assert uses_max_completion_tokens("gpt-4o-mini") is False
+    assert supports_temperature("gpt-4o-mini") is True
 
 
 def test_parse_invoice_with_vision_success_via_http_client():
@@ -185,7 +193,7 @@ def test_parse_invoice_with_vision_handles_content_blocks_and_urllib_fallback(mo
         captured["timeout"] = timeout
         return _UrllibResp(response_body)
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(vision, "_urlopen_no_redirect", _fake_urlopen)
 
     # Exercise urllib fallback directly
     result_data = vision._post_json_with_urllib(
@@ -198,6 +206,75 @@ def test_parse_invoice_with_vision_handles_content_blocks_and_urllib_fallback(mo
     assert captured["auth"] == "Bearer sk-1"
     assert captured["timeout"] == 12.0
     assert extract_chat_completion_text(result_data) == json.dumps(llm_json, ensure_ascii=False)
+
+
+def test_urllib_rejects_redirects_without_leaking_credentials_and_allows_200():
+    """3xx redirects must raise VisionAPIError without forwarding Authorization to the redirect target."""
+    leaked_requests: list[dict[str, Any]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/v1/chat/completions":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/leak")
+                self.end_headers()
+                return
+            if self.path == "/leak":
+                leaked_requests.append(
+                    {"path": self.path, "auth": self.headers.get("Authorization")}
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"choices":[{"message":{"content":"leaked"}}]}')
+                return
+            if self.path == "/ok/chat/completions":
+                body = json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        headers = {
+            "Authorization": "Bearer sk-super-secret",
+            "Content-Type": "application/json",
+        }
+        with pytest.raises(VisionAPIError) as exc_info:
+            vision._post_json_with_urllib(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                {"model": "gpt-4o-mini"},
+                headers,
+                timeout=5.0,
+            )
+        assert exc_info.value.status_code == 302
+        assert leaked_requests == []
+
+        # Normal 200 response continues to succeed through the same no-redirect opener
+        ok_data = vision._post_json_with_urllib(
+            f"http://127.0.0.1:{port}/ok/chat/completions",
+            {"model": "gpt-4o-mini"},
+            headers,
+            timeout=5.0,
+        )
+        assert extract_chat_completion_text(ok_data) == "OK"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
 
 
 def test_parse_invoice_with_vision_error_handling(monkeypatch):
@@ -230,7 +307,7 @@ def test_parse_invoice_with_vision_error_handling(monkeypatch):
     def _raise_http_error(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"upstream error"))
 
-    monkeypatch.setattr(urllib.request, "urlopen", _raise_http_error)
+    monkeypatch.setattr(vision, "_urlopen_no_redirect", _raise_http_error)
     with pytest.raises(VisionAPIError) as url_exc:
         vision._post_json_with_urllib("https://api.example.com/v1/chat/completions", {}, {}, timeout=5.0)
     assert url_exc.value.status_code == 502
@@ -250,7 +327,7 @@ def test_urllib_transport_and_timeout_errors_raise_vision_api_error(monkeypatch,
     def _raise_err(req, timeout=None):
         raise exc_factory()
 
-    monkeypatch.setattr(urllib.request, "urlopen", _raise_err)
+    monkeypatch.setattr(vision, "_urlopen_no_redirect", _raise_err)
     with pytest.raises(VisionAPIError) as exc_info:
         vision._post_json_with_urllib("https://api.example.com/v1/chat/completions", {}, {}, timeout=5.0)
     assert exc_info.value.__cause__ is not None

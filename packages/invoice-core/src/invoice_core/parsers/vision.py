@@ -36,6 +36,11 @@ def uses_max_completion_tokens(model: str) -> bool:
     return any(short_name.startswith(prefix) for prefix in ("o1", "o3", "gpt-5"))
 
 
+def supports_temperature(model: str) -> bool:
+    """Return False for reasoning/GPT-5 models that reject custom ``temperature`` values."""
+    return not uses_max_completion_tokens(model)
+
+
 def build_chat_completions_url(base_url: str) -> str:
     """Normalize an OpenAI-compatible base URL into a chat completions endpoint URL."""
     cleaned = base_url.strip().rstrip("/")
@@ -79,7 +84,7 @@ def build_vision_payload(
     mime_type: str = "image/png",
     system_prompt: str = INVOICE_VISION_SYSTEM_PROMPT,
     user_prompt: str = INVOICE_VISION_PROMPT,
-    temperature: float = 0.1,
+    temperature: Optional[float] = 0.1,
     max_tokens: int = 1500,
 ) -> dict[str, Any]:
     """Build the full JSON request payload for an OpenAI-compatible vision chat completion."""
@@ -87,7 +92,7 @@ def build_vision_payload(
         raise ValueError("model must not be empty")
 
     token_key = "max_completion_tokens" if uses_max_completion_tokens(model) else "max_tokens"
-    return {
+    payload: dict[str, Any] = {
         "model": model.strip(),
         "messages": build_vision_messages(
             image_bytes=image_bytes,
@@ -95,9 +100,11 @@ def build_vision_payload(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         ),
-        "temperature": temperature,
         token_key: max_tokens,
     }
+    if temperature is not None and supports_temperature(model):
+        payload["temperature"] = temperature
+    return payload
 
 
 def extract_chat_completion_text(response_data: Mapping[str, Any]) -> str:
@@ -189,6 +196,18 @@ def _post_json_with_httpx(
     return data
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP 3xx redirects so Authorization headers are never forwarded across hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+
+def _urlopen_no_redirect(req: urllib.request.Request, *, timeout: float):
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def _post_json_with_urllib(
     url: str,
     payload: dict[str, Any],
@@ -198,7 +217,7 @@ def _post_json_with_urllib(
     encoded_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=encoded_body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_no_redirect(req, timeout=timeout) as resp:
             status_code = getattr(resp, "status", 200)
             body_text = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:

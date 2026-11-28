@@ -165,7 +165,7 @@ class Settings(BaseSettings):
         """Return True if the specified provider has required credentials configured."""
         canonical = resolve_provider_id(provider_id)
         api_key, _model, base_url = self.get_provider_credentials(canonical)
-        if not api_key:
+        if not api_key.strip():
             return False
         if canonical == "openai_compatible":
             return bool(base_url.strip())

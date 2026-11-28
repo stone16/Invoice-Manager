@@ -55,7 +55,8 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsSource, setModelsSource] = useState<'openrouter' | 'fallback'>('fallback');
   const [testFeedback, setTestFeedback] = useState<TestFeedback | null>(null);
-  const latestProviderRef = useRef<string>('');
+  const modelsRequestSeqRef = useRef<number>(0);
+  const testRequestSeqRef = useRef<number>(0);
   const [form] = Form.useForm();
 
   const presets: ProviderPresetInfo[] = useMemo(() => status?.presets || [], [status]);
@@ -112,13 +113,14 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
   }, [presets, recommendedPresets]);
 
   const enrichModelsAsync = async (providerId: string, presetModels: ModelInfo[]) => {
+    const reqId = ++modelsRequestSeqRef.current;
     setModels(presetModels);
     setModelsSource('fallback');
     setModelsLoading(true);
     try {
       const response = await getAvailableModels(providerId, false);
-      // Guard against race conditions if the user already switched providers
-      if (latestProviderRef.current !== providerId) {
+      // Guard against stale async callbacks from an earlier request
+      if (modelsRequestSeqRef.current !== reqId) {
         return;
       }
       if (response.models && response.models.length > 0) {
@@ -126,20 +128,21 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
         setModelsSource(response.source);
       }
     } catch (error) {
-      if (latestProviderRef.current === providerId) {
+      if (modelsRequestSeqRef.current === reqId) {
         setModels(presetModels);
         setModelsSource('fallback');
       }
       console.error('Failed to fetch models:', error);
     } finally {
-      if (latestProviderRef.current === providerId) {
+      if (modelsRequestSeqRef.current === reqId) {
         setModelsLoading(false);
       }
     }
   };
 
   const applyPresetToForm = (providerId: string, statusData: LLMStatusResponse) => {
-    latestProviderRef.current = providerId;
+    testRequestSeqRef.current += 1;
+    setTestingConfig(false);
     setSelectedProvider(providerId);
     setTestFeedback(null);
 
@@ -204,9 +207,16 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
 
   useEffect(() => {
     if (open) {
+      modelsRequestSeqRef.current += 1;
+      testRequestSeqRef.current += 1;
+      setTestingConfig(false);
       setTestFeedback(null);
       form.resetFields();
       void fetchStatus();
+    } else {
+      modelsRequestSeqRef.current += 1;
+      testRequestSeqRef.current += 1;
+      setTestingConfig(false);
     }
   }, [open]);
 
@@ -274,16 +284,24 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
       return;
     }
 
+    const reqId = ++testRequestSeqRef.current;
     setTestingConfig(true);
     setTestFeedback(null);
     try {
-      const result = await testLLMConfig({
-        provider: values.provider,
-        api_key: values.api_key.trim(),
-        model: values.model?.trim() || undefined,
-        base_url: values.base_url?.trim() || undefined,
-        supports_vision: Boolean(values.supports_vision),
-      });
+      const configToken = values.config_token?.trim() || undefined;
+      const result = await testLLMConfig(
+        {
+          provider: values.provider,
+          api_key: values.api_key.trim(),
+          model: values.model?.trim() || undefined,
+          base_url: values.base_url?.trim() || undefined,
+          supports_vision: Boolean(values.supports_vision),
+        },
+        configToken
+      );
+      if (testRequestSeqRef.current !== reqId) {
+        return;
+      }
       setTestFeedback({
         success: result.success,
         message: result.message,
@@ -299,6 +317,9 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
         message.error(result.message);
       }
     } catch (error: unknown) {
+      if (testRequestSeqRef.current !== reqId) {
+        return;
+      }
       let detail = '配置测试失败';
       if (error && typeof error === 'object' && 'response' in error) {
         const axiosError = error as { response?: { data?: { detail?: string } } };
@@ -309,7 +330,9 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
       setTestFeedback({ success: false, message: detail });
       message.error(detail);
     } finally {
-      setTestingConfig(false);
+      if (testRequestSeqRef.current === reqId) {
+        setTestingConfig(false);
+      }
     }
   };
 
@@ -414,7 +437,15 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
 
           <Divider style={{ margin: '12px 0 16px' }} />
 
-          <Form form={form} layout="vertical">
+          <Form
+            form={form}
+            layout="vertical"
+            onValuesChange={() => {
+              testRequestSeqRef.current += 1;
+              setTestingConfig(false);
+              setTestFeedback(null);
+            }}
+          >
             <Form.Item
               name="provider"
               label="选择模型服务商"

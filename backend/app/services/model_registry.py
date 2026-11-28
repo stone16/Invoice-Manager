@@ -33,10 +33,11 @@ _fetch_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
     weakref.WeakKeyDictionary()
 )
 
-# Providers that benefit from dynamic OpenRouter catalog lookups
+# Providers that benefit from dynamic OpenRouter catalog lookups.
+# Anthropic native endpoints use dated/native IDs (e.g. claude-sonnet-4-20250514) that differ from
+# OpenRouter slugs (e.g. anthropic/claude-haiku-4.5), so native "anthropic" stays on verified presets.
 _OPENROUTER_PREFIXES: dict[str, tuple[str, ...]] = {
     "openai": ("openai/",),
-    "anthropic": ("anthropic/",),
     "google": ("google/",),
 }
 
@@ -81,15 +82,29 @@ def _read_cache(now: float, *, force_refresh: bool) -> Optional[list[dict[str, A
 
 
 async def _fetch_models_from_openrouter_async() -> list[dict[str, Any]]:
-    """Fetch model catalog from OpenRouter asynchronously without blocking the event loop."""
-    try:
+    """Fetch and validate model catalog from OpenRouter within a total deadline."""
+
+    async def _do_fetch() -> list[dict[str, Any]]:
         async with httpx.AsyncClient(timeout=OPENROUTER_TIMEOUT_SECONDS) as client:
             response = await client.get(OPENROUTER_MODELS_URL)
             response.raise_for_status()
             payload = response.json()
+            if not isinstance(payload, dict):
+                return []
             data = payload.get("data", [])
-            return data if isinstance(data, list) else []
-    except httpx.TimeoutException:
+            if not isinstance(data, list):
+                return []
+            return [
+                item
+                for item in data
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and item["id"].strip()
+            ]
+
+    try:
+        return await asyncio.wait_for(_do_fetch(), timeout=OPENROUTER_TIMEOUT_SECONDS)
+    except (httpx.TimeoutException, asyncio.TimeoutError):
         logger.warning("OpenRouter models API request timed out after %.1fs", OPENROUTER_TIMEOUT_SECONDS)
         return []
     except httpx.HTTPStatusError as e:
@@ -162,8 +177,8 @@ async def get_models_with_fallback_async(
     """Return ``(models, source)`` asynchronously, falling back cleanly to static presets."""
     canonical = resolve_provider_id(provider)
 
-    # Domestic & custom providers use their native static preset lists directly
-    if canonical not in ("openrouter", "openai", "anthropic", "google"):
+    # Domestic, custom, and native Anthropic providers use verified static preset lists directly
+    if canonical not in ("openrouter", "openai", "google"):
         return _static_preset_models(canonical, vision_only=vision_only), "fallback"
 
     catalog = await get_available_models_async()

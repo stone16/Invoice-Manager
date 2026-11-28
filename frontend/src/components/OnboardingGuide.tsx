@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Card,
@@ -61,6 +61,7 @@ export default function OnboardingGuide({
     model: string;
     supportsVision: boolean;
   } | null>(null);
+  const actionSeqRef = useRef<number>(0);
   const [form] = Form.useForm();
 
   const recommendedPresets = useMemo(
@@ -84,8 +85,16 @@ export default function OnboardingGuide({
     [presets, selectedPresetId]
   );
 
+  const goToStepOne = () => {
+    if (submitting || savingDirect) return;
+    actionSeqRef.current += 1;
+    setTestFeedback(null);
+    setStep(0);
+  };
+
   const goToStepTwo = (presetId: string) => {
     const preset = presets.find((p) => p.id === presetId);
+    actionSeqRef.current += 1;
     setSelectedPresetId(presetId);
     setTestFeedback(null);
     form.setFieldsValue({
@@ -106,9 +115,11 @@ export default function OnboardingGuide({
   };
 
   const handleTestAndSave = async () => {
-    if (!selectedPreset) return;
+    if (!selectedPreset || submitting || savingDirect) return;
+    const seq = ++actionSeqRef.current;
     try {
       const values = await form.validateFields();
+      if (actionSeqRef.current !== seq) return;
       setSubmitting(true);
       setTestFeedback(null);
 
@@ -119,8 +130,10 @@ export default function OnboardingGuide({
         model: values.model?.trim() || undefined,
         supports_vision: Boolean(values.supports_vision),
       };
+      const configToken = values.config_token?.trim() || undefined;
 
-      const testResult = await testLLMConfig(payload);
+      const testResult = await testLLMConfig(payload, configToken);
+      if (actionSeqRef.current !== seq) return;
       setTestFeedback({
         success: testResult.success,
         message: testResult.message,
@@ -132,8 +145,8 @@ export default function OnboardingGuide({
         return;
       }
 
-      const configToken = values.config_token?.trim() || undefined;
       const saveResult = await configureLLM(payload, configToken);
+      if (actionSeqRef.current !== seq) return;
       if (saveResult.success) {
         message.success(saveResult.message);
         setSavedSummary({
@@ -142,9 +155,11 @@ export default function OnboardingGuide({
           supportsVision: payload.supports_vision,
         });
         await onConfigured();
+        if (actionSeqRef.current !== seq) return;
         setStep(2);
       }
     } catch (error: unknown) {
+      if (actionSeqRef.current !== seq) return;
       if (error && typeof error === 'object' && 'errorFields' in error) {
         return;
       }
@@ -158,14 +173,18 @@ export default function OnboardingGuide({
       setTestFeedback({ success: false, message: detail });
       message.error(detail);
     } finally {
-      setSubmitting(false);
+      if (actionSeqRef.current === seq) {
+        setSubmitting(false);
+      }
     }
   };
 
   const handleSaveWithoutTest = async () => {
-    if (!selectedPreset) return;
+    if (!selectedPreset || submitting || savingDirect) return;
+    const seq = ++actionSeqRef.current;
     try {
       const values = await form.validateFields();
+      if (actionSeqRef.current !== seq) return;
       setSavingDirect(true);
       const payload = {
         provider: selectedPreset.id,
@@ -176,6 +195,7 @@ export default function OnboardingGuide({
       };
       const configToken = values.config_token?.trim() || undefined;
       const saveResult = await configureLLM(payload, configToken);
+      if (actionSeqRef.current !== seq) return;
       if (saveResult.success) {
         message.success(saveResult.message);
         setSavedSummary({
@@ -184,9 +204,11 @@ export default function OnboardingGuide({
           supportsVision: payload.supports_vision,
         });
         await onConfigured();
+        if (actionSeqRef.current !== seq) return;
         setStep(2);
       }
     } catch (error: unknown) {
+      if (actionSeqRef.current !== seq) return;
       if (error && typeof error === 'object' && 'errorFields' in error) {
         return;
       }
@@ -199,7 +221,9 @@ export default function OnboardingGuide({
       }
       message.error('保存配置失败');
     } finally {
-      setSavingDirect(false);
+      if (actionSeqRef.current === seq) {
+        setSavingDirect(false);
+      }
     }
   };
 
@@ -292,12 +316,15 @@ export default function OnboardingGuide({
           </div>
         </Space>
 
-        <Button
-          onClick={onSkipOcrOnly}
-          data-testid="skip-ocr-only-btn"
-        >
-          暂不配置，先只用纯本地 OCR
-        </Button>
+        {step !== 2 && (
+          <Button
+            onClick={onSkipOcrOnly}
+            disabled={submitting || savingDirect}
+            data-testid="skip-ocr-only-btn"
+          >
+            暂不配置，先只用纯本地 OCR
+          </Button>
+        )}
       </div>
 
       <Steps
@@ -372,7 +399,8 @@ export default function OnboardingGuide({
                 type="link"
                 size="small"
                 icon={<ArrowLeftOutlined />}
-                onClick={() => setStep(0)}
+                onClick={goToStepOne}
+                disabled={submitting || savingDirect}
                 style={{ padding: 0 }}
               >
                 返回重选
@@ -485,15 +513,22 @@ export default function OnboardingGuide({
             )}
 
             <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <Button onClick={() => setStep(0)}>上一步</Button>
+              <Button onClick={goToStepOne} disabled={submitting || savingDirect}>
+                上一步
+              </Button>
               <Space>
-                <Button onClick={handleSaveWithoutTest} loading={savingDirect}>
+                <Button
+                  onClick={handleSaveWithoutTest}
+                  loading={savingDirect}
+                  disabled={submitting}
+                >
                   跳过测试直接保存
                 </Button>
                 <Button
                   type="primary"
                   onClick={handleTestAndSave}
                   loading={submitting}
+                  disabled={savingDirect}
                   data-testid="onboarding-test-save-btn"
                 >
                   测试并保存

@@ -546,7 +546,6 @@ def test_models_single_flight_coalesces_concurrent_fetches(monkeypatch):
         results = await asyncio.gather(
             model_registry.get_models_with_fallback_async("openrouter"),
             model_registry.get_models_with_fallback_async("openai"),
-            model_registry.get_models_with_fallback_async("anthropic"),
             model_registry.get_models_with_fallback_async("google"),
             model_registry.get_models_with_fallback_async("openrouter"),
         )
@@ -554,8 +553,247 @@ def test_models_single_flight_coalesces_concurrent_fetches(monkeypatch):
 
     ok_fetches, ok_sources = asyncio.run(_run_single_flight(fail=False))
     assert ok_fetches == 1
-    assert ok_sources == ["openrouter"] * 5
+    assert ok_sources == ["openrouter"] * 4
 
     fail_fetches, fail_sources = asyncio.run(_run_single_flight(fail=True))
     assert fail_fetches == 1
-    assert fail_sources == ["fallback"] * 5
+    assert fail_sources == ["fallback"] * 4
+
+
+def test_anthropic_models_stay_on_verified_native_ids_while_openrouter_keeps_slugs(monkeypatch):
+    """Native anthropic endpoint must NOT receive OpenRouter slugs like claude-haiku-4.5."""
+    fetch_count = 0
+
+    async def _fake_get(self, url, **kwargs):
+        nonlocal fetch_count
+        fetch_count += 1
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "anthropic/claude-haiku-4.5",
+                        "name": "Claude Haiku 4.5 (OpenRouter)",
+                        "architecture": {"input_modalities": ["text", "image"]},
+                    },
+                    {
+                        "id": "openai/gpt-4o-mini",
+                        "name": "GPT-4o Mini",
+                        "architecture": {"input_modalities": ["text", "image"]},
+                    },
+                ]
+            },
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
+    client = _make_client()
+
+    # Native anthropic uses verified static preset IDs without calling OpenRouter
+    r_anth = client.get("/api/settings/models?provider=anthropic")
+    assert r_anth.status_code == 200
+    body_anth = r_anth.json()
+    assert body_anth["source"] == "fallback"
+    assert fetch_count == 0
+    anth_ids = [m["id"] for m in body_anth["models"]]
+    assert "claude-sonnet-4-20250514" in anth_ids
+    assert "claude-haiku-4.5" not in anth_ids
+
+    # OpenRouter still exposes the full anthropic/claude-haiku-4.5 OpenRouter ID
+    r_or = client.get("/api/settings/models?provider=openrouter")
+    assert r_or.status_code == 200
+    body_or = r_or.json()
+    assert body_or["source"] == "openrouter"
+    assert any(m["id"] == "anthropic/claude-haiku-4.5" for m in body_or["models"])
+
+
+def test_models_catalog_filters_invalid_entries_and_falls_back(monkeypatch):
+    """Malformed catalog entries must be filtered before caching; empty validated list falls back."""
+    async def _fake_get_bad(self, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"data": ["bad-entry", {"name": "missing-id"}, {"id": "   "}]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get_bad)
+    client = _make_client()
+
+    resp = client.get("/api/settings/models?provider=openrouter")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["source"] == "fallback"
+    assert len(body["models"]) == len(PRESET_BY_ID["openrouter"].models)
+
+
+def test_configure_rejects_blank_model_for_openai_compatible(tmp_path: Path, monkeypatch):
+    """Saving openai_compatible without a non-empty model must fail with HTTP 400."""
+    env_file = tmp_path / ".env"
+    monkeypatch.setenv("INVOICE_ENV_FILE", str(env_file))
+    client = _make_client()
+
+    resp = client.post(
+        "/api/settings/llm/configure",
+        json={
+            "provider": "openai_compatible",
+            "api_key": "sk-custom-key",
+            "base_url": "https://gateway.example.com/v1",
+            "model": "   ",
+        },
+    )
+    assert resp.status_code == 400
+    assert not env_file.exists()
+
+
+def test_test_config_enforces_llm_config_token(tmp_path: Path, monkeypatch):
+    """When LLM_CONFIG_TOKEN is set, /llm/test-config must require matching token just like /configure."""
+    monkeypatch.setenv("LLM_CONFIG_TOKEN", "admin-secret-token")
+    config_module.clear_settings_cache()
+
+    called = 0
+
+    async def _fake_async_post(self, url, *, json=None, headers=None, **kwargs):
+        nonlocal called
+        called += 1
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "OK"}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_async_post)
+    client = _make_client()
+    payload = {"provider": "openai", "api_key": "sk-test", "model": "gpt-4o-mini"}
+
+    # Missing token -> 401 and no outbound request made
+    r_missing = client.post("/api/settings/llm/test-config", json=payload)
+    assert r_missing.status_code == 401
+    assert called == 0
+
+    # Wrong token -> 401 and no outbound request made
+    r_wrong = client.post(
+        "/api/settings/llm/test-config",
+        json=payload,
+        headers={"X-LLM-Config-Token": "wrong"},
+    )
+    assert r_wrong.status_code == 401
+    assert called == 0
+
+    # Correct token -> 200 and outbound probe executes
+    r_ok = client.post(
+        "/api/settings/llm/test-config",
+        json=payload,
+        headers={"X-LLM-Config-Token": "admin-secret-token"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["success"] is True
+    assert called == 1
+
+
+def test_test_config_no_responses_fallback_and_omits_temperature_for_gpt5(monkeypatch):
+    """test-config must stay on /chat/completions, omit temperature for gpt-5, and reject empty content."""
+    captured: list[dict[str, Any]] = []
+
+    async def _fake_post_gpt5_ok(self, url, *, json=None, headers=None, **kwargs):
+        captured.append({"url": url, "json": json})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "OK"}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post_gpt5_ok)
+    client = _make_client()
+
+    r_ok = client.post(
+        "/api/settings/llm/test-config",
+        json={"provider": "openai", "api_key": "sk-test", "model": "gpt-5-mini"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["success"] is True
+    assert len(captured) == 1
+    assert captured[0]["url"].endswith("/chat/completions")
+    assert "temperature" not in captured[0]["json"]
+    assert captured[0]["json"]["max_completion_tokens"] == 16
+
+    # HTTP 400 mentioning "responses" must fail directly without falling back to /responses
+    urls_called: list[str] = []
+
+    async def _fake_post_responses_only(self, url, *, json=None, headers=None, **kwargs):
+        urls_called.append(url)
+        return httpx.Response(
+            400,
+            text='{"error":{"message":"use /responses endpoint instead"}}',
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post_responses_only)
+    r_fail = client.post(
+        "/api/settings/llm/test-config",
+        json={"provider": "openai", "api_key": "sk-test", "model": "gpt-5-mini"},
+    )
+    assert r_fail.status_code == 200
+    assert r_fail.json()["success"] is False
+    assert urls_called == ["https://api.openai.com/v1/chat/completions"]
+
+    # Empty completion content must NOT synthesize "OK"
+    async def _fake_post_empty_content(self, url, *, json=None, headers=None, **kwargs):
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": ""}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post_empty_content)
+    r_empty = client.post(
+        "/api/settings/llm/test-config",
+        json={"provider": "openai", "api_key": "sk-test", "model": "gpt-4o-mini"},
+    )
+    assert r_empty.status_code == 200
+    assert r_empty.json()["success"] is False
+
+
+def test_gpt5_chat_completion_omits_temperature_and_whitespace_key_is_unconfigured(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """OpenAICompatibleProvider.chat_completion omits temperature for gpt-5; whitespace key is unconfigured."""
+    monkeypatch.setenv("OPENAI_API_KEY", "   ")
+    config_module.clear_settings_cache()
+    assert config_module.get_settings().is_provider_configured("openai") is False
+
+    # 404 with model-not-found body reports model error rather than generic URL error
+    req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    resp_404_model = httpx.Response(
+        404,
+        text='{"error":{"message":"The model `bad-model` does not exist"}}',
+        request=req,
+    )
+    err_msg = settings_router._format_test_error(
+        httpx.HTTPStatusError("404", request=req, response=resp_404_model)
+    )
+    assert "模型不存在" in err_msg
+
+    # Verify runtime chat_completion payload for gpt-5-mini omits temperature
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-5-mini")
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    config_module.clear_settings_cache()
+    reset_llm_service()
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    def _fake_sync_post(self, url, *, json=None, headers=None, **kwargs):
+        sent_payloads.append(json)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "OK"}}]},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", _fake_sync_post)
+    reply = get_llm_service().active_provider.chat_completion("sys", "usr")
+    assert reply == "OK"
+    assert len(sent_payloads) == 1
+    assert "temperature" not in sent_payloads[0]
+    assert sent_payloads[0]["max_completion_tokens"] == 1000

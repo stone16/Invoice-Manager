@@ -193,9 +193,12 @@ export const testLLMConnection = async (): Promise<LLMTestResponse> => {
 
 // Test LLM config before saving
 export const testLLMConfig = async (
-  config: LLMConfigTestRequest
+  config: LLMConfigTestRequest,
+  configToken?: string
 ): Promise<{ success: boolean; message: string; response_time_ms?: number }> => {
-  const response = await api.post('/settings/llm/test-config', config);
+  const response = await api.post('/settings/llm/test-config', config, {
+    headers: configToken ? { 'X-LLM-Config-Token': configToken } : undefined,
+  });
   return response.data;
 };
 

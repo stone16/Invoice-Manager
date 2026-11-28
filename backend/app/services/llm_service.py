@@ -34,6 +34,7 @@ from invoice_core.parsers.vision import (
     build_chat_completions_url,
     build_vision_payload,
     extract_chat_completion_text,
+    supports_temperature,
     uses_max_completion_tokens,
 )
 
@@ -105,6 +106,13 @@ def _get_max_tokens_param(model_name: str, value: int) -> dict[str, int]:
     if _model_uses_new_token_param(model_name):
         return {"max_completion_tokens": value}
     return {"max_tokens": value}
+
+
+def _get_temperature_param(model_name: str, value: float = 0.1) -> dict[str, float]:
+    """Return ``temperature`` only for models that accept custom sampling temperature."""
+    if supports_temperature(model_name):
+        return {"temperature": value}
+    return {}
 
 
 def resolve_supports_vision(
@@ -239,7 +247,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.1,
+            **_get_temperature_param(model, 0.1),
             **_get_max_tokens_param(model, 1000),
         }
         with httpx.Client(timeout=self.timeout) as client:

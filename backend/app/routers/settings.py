@@ -18,6 +18,7 @@ from app.services.llm_service import (
     ANTHROPIC_API_VERSION,
     PROVIDERS,
     _get_max_tokens_param,
+    _get_temperature_param,
     build_anthropic_messages_url,
     extract_anthropic_text,
     get_llm_service,
@@ -301,6 +302,8 @@ async def configure_llm(
         raise HTTPException(status_code=400, detail="自定义服务必须填写 API 地址 (Base URL)")
 
     model = (request.model or "").strip() or preset.default_model
+    if not model:
+        raise HTTPException(status_code=400, detail="请填写模型名称")
 
     try:
         key_name, model_name, base_url_name = PROVIDER_ENV_VARS[provider]
@@ -402,34 +405,36 @@ def _format_test_error(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         body = exc.response.text or ""
+        body_lower = body.lower()
         if status == 401:
             return "API密钥无效或未授权"
         if status == 403:
             return "API密钥权限不足或访问被拒绝"
+        if "model" in body_lower and ("not found" in body_lower or "does not exist" in body_lower):
+            return "模型不存在，请检查模型名称是否正确"
+        if "<!DOCTYPE" in body or "<html" in body_lower:
+            return "API地址返回了网页而非API响应，请检查URL是否正确"
         if status == 404:
             return "API地址无效，请检查URL是否正确（对于OpenAI兼容接口，base_url通常需要包含 /v1 路径）"
-        if "<!DOCTYPE" in body or "<html" in body.lower():
-            return "API地址返回了网页而非API响应，请检查URL是否正确"
-        if "model" in body.lower() and ("not found" in body.lower() or "does not exist" in body.lower()):
-            return "模型不存在，请检查模型名称是否正确"
         snippet = body.split("\n")[0][:150]
         return f"测试失败 (HTTP {status}): {snippet}" if snippet else f"测试失败 (HTTP {status})"
 
     if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
         return "无法连接到该地址，请检查URL和网络连接"
 
-    if "401" in error_msg or "Unauthorized" in error_msg or "authentication" in error_msg.lower():
+    error_lower = error_msg.lower()
+    if "401" in error_msg or "Unauthorized" in error_msg or "authentication" in error_lower:
         return "API密钥无效或未授权"
     if "403" in error_msg or "Forbidden" in error_msg:
         return "API密钥权限不足或访问被拒绝"
+    if "model" in error_lower and ("not found" in error_lower or "does not exist" in error_lower):
+        return "模型不存在，请检查模型名称是否正确"
+    if "<!DOCTYPE" in error_msg or "<html" in error_lower:
+        return "API地址返回了网页而非API响应，请检查URL是否正确"
     if "404" in error_msg or "Not Found" in error_msg:
         return "API地址无效，请检查URL是否正确（对于OpenAI兼容接口，base_url通常需要包含 /v1 路径）"
-    if "connect" in error_msg.lower() or "timeout" in error_msg.lower():
+    if "connect" in error_lower or "timeout" in error_lower:
         return "无法连接到该地址，请检查URL和网络连接"
-    if "<!DOCTYPE" in error_msg or "<html" in error_msg.lower():
-        return "API地址返回了网页而非API响应，请检查URL是否正确"
-    if "model" in error_msg.lower() and ("not found" in error_msg.lower() or "does not exist" in error_msg.lower()):
-        return "模型不存在，请检查模型名称是否正确"
 
     clean_msg = error_msg.split("\n")[0][:150]
     return f"测试失败: {clean_msg}"
@@ -452,29 +457,13 @@ async def _test_openai_compatible_async(
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "Reply with exactly: OK"},
         ],
-        "temperature": 0.1,
+        **_get_temperature_param(model, 0.1),
         **_get_max_tokens_param(model, 16),
     }
 
     async with httpx.AsyncClient(timeout=15.0) as client:
         response = await client.post(url, json=payload, headers=headers)
-        if response.status_code >= 400:
-            body_lower = (response.text or "").lower()
-            if "unsupported parameter" in body_lower or "responses" in body_lower:
-                responses_url = f"{base_url.strip().rstrip('/')}/responses"
-                resp2 = await client.post(
-                    responses_url,
-                    json={
-                        "model": model,
-                        "input": [{"role": "user", "content": "Reply with exactly: OK"}],
-                    },
-                    headers=headers,
-                )
-                resp2.raise_for_status()
-                data2 = resp2.json()
-                return str(data2.get("output_text") or "OK").strip()
-            response.raise_for_status()
-
+        response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict):
             raise RuntimeError("API返回了非JSON对象响应")
@@ -508,8 +497,17 @@ async def _test_anthropic_async(
 
 
 @router.post("/llm/test-config", response_model=ConfigTestResponse)
-async def test_llm_config(request: ConfigTestRequest):
+async def test_llm_config(
+    request: ConfigTestRequest,
+    x_llm_config_token: Optional[str] = Header(default=None, alias="X-LLM-Config-Token"),
+    authorization: Optional[str] = Header(default=None),
+):
     """Test LLM configuration before saving using async httpx requests."""
+    _require_llm_config_token(
+        app_config.get_settings().llm_config_token,
+        x_llm_config_token,
+        authorization,
+    )
     _validate_no_newlines(request.provider, request.api_key, request.model, request.base_url)
 
     provider = resolve_provider_id(request.provider)
