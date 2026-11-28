@@ -1,76 +1,115 @@
-import { useState, useEffect, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Card,
-  Table,
-  Tag,
-  Button,
-  Space,
-  Select,
-  Input,
-  message,
-  Popconfirm,
-  Modal,
-  Statistic,
-  Row,
-  Col,
-  Tooltip,
+  Checkbox,
+  Dropdown,
   Form,
+  Input,
+  Modal,
+  Select,
+  Spin,
+  message,
 } from 'antd';
-import {
-  EyeOutlined,
-  DeleteOutlined,
-  UploadOutlined,
-  ReloadOutlined,
-  DownloadOutlined,
-  SyncOutlined,
-  FolderAddOutlined,
-  PlusOutlined,
-} from '@ant-design/icons';
-import type { ColumnsType } from 'antd/es/table';
-import dayjs from 'dayjs';
+import type { MenuProps } from 'antd';
 import {
   listInvoices,
-  deleteInvoice,
+  getFilteredStatistics,
   batchUpdateInvoices,
   batchDeleteInvoices,
   batchReprocessInvoices,
-  getStatistics,
   listReimbursementSets,
   createReimbursementSet,
   addItemsToReimbursementSet,
+  uploadInvoices,
+  seedDemoInvoices,
   extractApiErrorMessage,
 } from '../services/api';
-import type { Invoice, ReimbursementSetSummary, Statistics } from '../types/invoice';
+import type {
+  Invoice,
+  ReimbursementSetSummary,
+  Statistics,
+} from '../types/invoice';
 import { InvoiceStatus } from '../types/invoice';
-import ResizableTitle from '../components/ResizableTitle';
-import ColumnSelector from '../components/ColumnSelector';
-import { useColumnSettings } from '../hooks/useColumnSettings';
-import { useInvoiceStatistics } from '../hooks/useInvoiceStatistics';
-import MetricCard from '../components/dashboard/MetricCard';
-import ControlBar from '../components/dashboard/ControlBar';
+import LedgerKpiStrip from '../components/dashboard/LedgerKpiStrip/LedgerKpiStrip';
 import styles from './InvoiceListPage.module.css';
-import 'react-resizable/css/styles.css';
 
-const statusColors: Record<string, string> = {
-  '已上传': 'default',
-  '解析中': 'processing',
-  '待处理': 'blue',
-  '待审核': 'warning',
-  '已确认': 'success',
-  '已报销': 'green',
-  '未报销': 'orange',
-};
+type FilterTab = 'all' | 'pending' | 'duplicate' | 'confirmed' | 'reimbursed';
 
-function InvoiceListPage() {
+function splitCurrency(val: number | string | null | undefined): { intPart: string; decPart: string } {
+  const n = Number(val ?? 0);
+  const safe = Number.isNaN(n) ? 0 : n;
+  const [intPart, decPart] = safe
+    .toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    .split('.');
+  return { intPart, decPart };
+}
+
+function fmtPlain(val: number | string | null | undefined): string {
+  const n = Number(val ?? 0);
+  const safe = Number.isNaN(n) ? 0 : n;
+  return '¥' + safe.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function getStatusDisplay(inv: Invoice): { label: string; cls: string } {
+  if (inv.duplicate_warning) {
+    return { label: '重复异常', cls: styles.stDup };
+  }
+  switch (inv.status) {
+    case InvoiceStatus.REIMBURSED:
+      return { label: '已报销', cls: styles.stReimbursed };
+    case InvoiceStatus.CONFIRMED:
+    case InvoiceStatus.NOT_REIMBURSED:
+      return { label: '待报销', cls: styles.stConfirmed };
+    case InvoiceStatus.UPLOADED:
+    case InvoiceStatus.PROCESSING:
+      return { label: inv.status, cls: styles.stPending };
+    default:
+      return { label: '待校对', cls: styles.stReview };
+  }
+}
+
+function inferTypeChip(inv: Invoice): { label: string; special: boolean } {
+  const item = inv.item_name || '';
+  const seller = inv.seller_name || '';
+  if (/铁路|客票|旅客运输/.test(item + seller)) {
+    return { label: '电子行程', special: false };
+  }
+  if (inv.tax_rate && ['6%', '9%', '13%'].includes(inv.tax_rate) && /信息技术|办公|服务|软件|云/.test(item)) {
+    return { label: '专票', special: true };
+  }
+  return { label: '普票', special: false };
+}
+
+export default function InvoiceListPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+
   const [loading, setLoading] = useState(false);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
-  const [selectedRowKeys, setSelectedRowKeys] = useState<number[]>([]);
-  const [statistics, setStatistics] = useState<Statistics | null>(null);
+  const [pageSize] = useState(20);
+  const [stats, setStats] = useState<Statistics | null>(null);
+
+  // Filters & view state
+  const [activeTab, setActiveTab] = useState<FilterTab>(() => {
+    const t = searchParams.get('tab');
+    if (t === 'pending' || t === 'duplicate' || t === 'confirmed' || t === 'reimbursed') {
+      return t;
+    }
+    return 'all';
+  });
+  const [searchValue, setSearchValue] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [ownerFilter, setOwnerFilter] = useState('');
+  const [multiEntityMode, setMultiEntityMode] = useState(false);
+  const [highlightCategory, setHighlightCategory] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+
+  // Drag overlay state
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
+  const [seedingDemo, setSeedingDemo] = useState(false);
 
   // Batch reimbursement set modals
   const [createSetModalOpen, setCreateSetModalOpen] = useState(false);
@@ -80,187 +119,181 @@ function InvoiceListPage() {
   const [submittingSet, setSubmittingSet] = useState(false);
   const [createSetForm] = Form.useForm();
 
-  // Filters
-  const [statusFilter, setStatusFilter] = useState<string | undefined>();
-  const [ownerFilter, setOwnerFilter] = useState<string>('');
-  const [dateRange, setDateRange] = useState<[dayjs.Dayjs | null, dayjs.Dayjs | null] | null>(null);
-  const [searchValue, setSearchValue] = useState<string>('');
+  // Sync ?tab= from CommandPalette navigation
+  useEffect(() => {
+    const t = searchParams.get('tab');
+    if (t === 'pending' || t === 'duplicate' || t === 'confirmed' || t === 'reimbursed') {
+      setActiveTab(t);
+      setPage(1);
+    }
+  }, [searchParams]);
 
-  // Column settings
-  const {
-    columnConfigs,
-    setColumnConfigs,
-    columnWidths,
-    handleColumnResize,
-    visibleColumns,
-  } = useColumnSettings();
+  // Debounce keyword search
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchValue.trim());
+      setPage(1);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [searchValue]);
 
-  const fetchInvoices = async () => {
+  const buildFilterParams = useCallback(() => {
+    const params: {
+      q?: string;
+      status_group?: string;
+      duplicate_only?: boolean;
+      owner?: string;
+    } = {};
+    if (debouncedQuery) params.q = debouncedQuery;
+    if (ownerFilter) params.owner = ownerFilter;
+    if (activeTab === 'duplicate') {
+      params.duplicate_only = true;
+    } else if (activeTab !== 'all') {
+      params.status_group = activeTab;
+    }
+    return params;
+  }, [debouncedQuery, ownerFilter, activeTab]);
+
+  const fetchWorkbench = useCallback(async () => {
     setLoading(true);
     try {
-      const params: Record<string, unknown> = { page, page_size: pageSize };
-      if (statusFilter) params.status = statusFilter;
-      if (ownerFilter) params.owner = ownerFilter;
-      if (dateRange?.[0]) params.start_date = dateRange[0].format('YYYY-MM-DD');
-      if (dateRange?.[1]) params.end_date = dateRange[1].format('YYYY-MM-DD');
-      if (searchValue) params.invoice_number = searchValue;
-
-      const response = await listInvoices(params);
-      setInvoices(response.items);
-      setTotal(response.total);
+      const filters = buildFilterParams();
+      const [listResp, statsResp] = await Promise.all([
+        listInvoices({ page, page_size: pageSize, ...filters }),
+        getFilteredStatistics(filters),
+      ]);
+      setInvoices(listResp.items);
+      setTotal(listResp.total);
+      setStats(statsResp);
+      window.dispatchEvent(new Event('invoice:refresh-shell'));
     } catch (error) {
-      message.error('获取发票列表失败');
+      message.error('获取发票台账失败');
       console.error(error);
     } finally {
       setLoading(false);
     }
-  };
-
-  const fetchStatistics = async () => {
-    if (selectedRowKeys.length === 0) {
-      setStatistics(null);
-      return;
-    }
-
-    try {
-      const stats = await getStatistics(selectedRowKeys);
-      setStatistics(stats);
-    } catch (error) {
-      console.error(error);
-    }
-  };
+  }, [page, pageSize, buildFilterParams]);
 
   useEffect(() => {
-    fetchInvoices();
-  }, [page, pageSize, statusFilter, ownerFilter, dateRange, searchValue]);
+    void fetchWorkbench();
+  }, [fetchWorkbench]);
 
-  useEffect(() => {
-    fetchStatistics();
-  }, [selectedRowKeys]);
-
-  const handleStatusChange = (value: string | undefined) => {
-    setStatusFilter(value);
+  const handleSelectTab = (tab: FilterTab) => {
+    setActiveTab(tab);
     setPage(1);
-  };
-
-  const handleSearchChange = (value: string) => {
-    setSearchValue(value);
-    setPage(1);
-  };
-
-  const handleDateRangeChange = (range: [dayjs.Dayjs | null, dayjs.Dayjs | null] | null) => {
-    setDateRange(range);
-    setPage(1);
-  };
-
-  const handleOwnerChange = (value: string) => {
-    setOwnerFilter(value);
-    setPage(1);
-  };
-
-  const handleDelete = async (id: number) => {
-    try {
-      await deleteInvoice(id);
-      message.success('删除成功');
-      fetchInvoices();
-    } catch (error) {
-      message.error('删除失败');
+    setSelectedIds([]);
+    if (searchParams.has('tab')) {
+      setSearchParams({}, { replace: true });
     }
   };
 
-  const handleBatchUpdate = async (status: string) => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择发票');
-      return;
-    }
+  const handleResetFilters = () => {
+    setSearchValue('');
+    setDebouncedQuery('');
+    setOwnerFilter('');
+    setHighlightCategory(null);
+    setActiveTab('all');
+    setPage(1);
+  };
 
+  const handleToggleCategory = (cat: string) => {
+    setHighlightCategory((prev) => (prev === cat ? null : cat));
+  };
+
+  // Selection helpers
+  const pageIds = invoices.map((i) => i.id);
+  const allPageSelected =
+    pageIds.length > 0 && pageIds.every((id) => selectedIds.includes(id));
+  const somePageSelected =
+    pageIds.some((id) => selectedIds.includes(id)) && !allPageSelected;
+
+  const toggleSelectAllPage = (checked: boolean) => {
+    if (checked) {
+      setSelectedIds(Array.from(new Set([...selectedIds, ...pageIds])));
+    } else {
+      setSelectedIds(selectedIds.filter((id) => !pageIds.includes(id)));
+    }
+  };
+
+  const toggleRow = (id: number, checked: boolean) => {
+    setSelectedIds((prev) =>
+      checked ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((x) => x !== id)
+    );
+  };
+
+  const selectedInvoices = invoices.filter((i) => selectedIds.includes(i.id));
+  const selectedTotalWithTax = selectedInvoices.reduce(
+    (sum, i) => sum + Number(i.total_with_tax ?? 0),
+    0
+  );
+
+  // Batch actions
+  const handleBatchUpdateStatus = async (status: InvoiceStatus, label: string) => {
+    if (!selectedIds.length) return;
     try {
-      await batchUpdateInvoices(selectedRowKeys, status);
-      message.success('批量更新成功');
-      setSelectedRowKeys([]);
-      fetchInvoices();
-    } catch (error) {
+      await batchUpdateInvoices(selectedIds, status);
+      message.success(`已将 ${selectedIds.length} 张发票标记为「${label}」`);
+      setSelectedIds([]);
+      await fetchWorkbench();
+    } catch {
       message.error('批量更新失败');
     }
   };
 
-  const handleBatchDelete = () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择发票');
-      return;
-    }
-
-    Modal.confirm({
-      title: '确认批量删除',
-      content: `确定要删除选中的 ${selectedRowKeys.length} 张发票吗？此操作不可恢复。`,
-      okText: '确认删除',
-      okType: 'danger',
-      cancelText: '取消',
-      onOk: async () => {
-        try {
-          const result = await batchDeleteInvoices(selectedRowKeys);
-          message.success(result.message);
-          setSelectedRowKeys([]);
-          fetchInvoices();
-        } catch (error) {
-          message.error('批量删除失败');
-        }
-      },
-    });
-  };
-
   const handleBatchReprocess = () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择发票');
-      return;
-    }
-
+    if (!selectedIds.length) return;
     Modal.confirm({
-      title: '确认重新解析',
-      content: `确定要重新解析选中的 ${selectedRowKeys.length} 张发票吗？旧的解析结果将被清除。`,
+      title: '确认重新解析所选发票',
+      content: `将清除选中的 ${selectedIds.length} 张发票旧解析结果并重新运行 OCR/AI 解析。`,
       okText: '确认重新解析',
       cancelText: '取消',
       onOk: async () => {
         try {
-          const result = await batchReprocessInvoices(selectedRowKeys);
-          message.success(result.message);
-          setSelectedRowKeys([]);
-          fetchInvoices();
-        } catch (error) {
+          const res = await batchReprocessInvoices(selectedIds);
+          message.success(res.message);
+          setSelectedIds([]);
+          await fetchWorkbench();
+        } catch {
           message.error('批量重新解析失败');
         }
       },
     });
   };
 
-  const handleExport = (format: 'csv' | 'excel') => {
-    const params = new URLSearchParams();
-
-    if (selectedRowKeys.length > 0) {
-      params.append('invoice_ids', selectedRowKeys.join(','));
-    }
-    if (statusFilter) {
-      params.append('status', statusFilter);
-    }
-    if (ownerFilter) {
-      params.append('owner', ownerFilter);
-    }
-    if (dateRange?.[0]) {
-      params.append('start_date', dateRange[0].format('YYYY-MM-DD'));
-    }
-    if (dateRange?.[1]) {
-      params.append('end_date', dateRange[1].format('YYYY-MM-DD'));
-    }
-
-    const url = `/api/invoices/export/${format}?${params.toString()}`;
-    window.open(url, '_blank');
+  const handleBatchDelete = () => {
+    if (!selectedIds.length) return;
+    Modal.confirm({
+      title: '确认批量删除',
+      content: `确定要删除选中的 ${selectedIds.length} 张发票吗？此操作不可恢复。`,
+      okText: '确认删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          const res = await batchDeleteInvoices(selectedIds);
+          message.success(res.message);
+          setSelectedIds([]);
+          await fetchWorkbench();
+        } catch {
+          message.error('批量删除失败');
+        }
+      },
+    });
   };
 
-  const handleOpenCreateSetModal = () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择发票');
-      return;
+  const handleExport = (format: 'excel' | 'csv', onlySelected = false) => {
+    const params = new URLSearchParams();
+    if (onlySelected && selectedIds.length > 0) {
+      params.append('invoice_ids', selectedIds.join(','));
     }
+    if (debouncedQuery) params.append('q', debouncedQuery);
+    if (ownerFilter) params.append('owner', ownerFilter);
+    const qs = params.toString();
+    window.open(`/api/invoices/export/${format}${qs ? `?${qs}` : ''}`, '_blank');
+  };
+
+  const handleOpenCreateSet = () => {
+    if (!selectedIds.length) return;
     createSetForm.resetFields();
     setCreateSetModalOpen(true);
   };
@@ -272,27 +305,22 @@ function InvoiceListPage() {
       const created = await createReimbursementSet({
         name: values.name,
         description: values.description || undefined,
-        invoice_ids: selectedRowKeys,
+        invoice_ids: selectedIds,
       });
-      message.success(`已创建报销集「${created.name}」（共 ${created.item_count} 张发票）`);
+      message.success(`已创建报销集「${created.name}」（共 ${created.item_count} 张）`);
       setCreateSetModalOpen(false);
-      setSelectedRowKeys([]);
+      setSelectedIds([]);
       navigate(`/reimbursement-sets?setId=${created.id}`);
     } catch (error) {
-      if (error && typeof error === 'object' && 'errorFields' in error) {
-        return;
-      }
+      if (error && typeof error === 'object' && 'errorFields' in error) return;
       message.error(extractApiErrorMessage(error, '新建报销集失败'));
     } finally {
       setSubmittingSet(false);
     }
   };
 
-  const handleOpenAddToSetModal = async () => {
-    if (selectedRowKeys.length === 0) {
-      message.warning('请先选择发票');
-      return;
-    }
+  const handleOpenAddToSet = async () => {
+    if (!selectedIds.length) return;
     try {
       const sets = await listReimbursementSets();
       setExistingSets(sets);
@@ -310,10 +338,10 @@ function InvoiceListPage() {
     }
     setSubmittingSet(true);
     try {
-      const updated = await addItemsToReimbursementSet(targetSetId, selectedRowKeys);
+      const updated = await addItemsToReimbursementSet(targetSetId, selectedIds);
       message.success(`已加入报销集「${updated.name}」（当前共 ${updated.item_count} 张）`);
       setAddToSetModalOpen(false);
-      setSelectedRowKeys([]);
+      setSelectedIds([]);
       navigate(`/reimbursement-sets?setId=${updated.id}`);
     } catch (error) {
       message.error(extractApiErrorMessage(error, '加入报销集失败'));
@@ -322,547 +350,602 @@ function InvoiceListPage() {
     }
   };
 
-  // All column definitions
-  const allColumnDefinitions: Record<string, ColumnsType<Invoice>[number]> = useMemo(
-    () => ({
-      invoice_number: {
-        title: '发票号码',
-        dataIndex: 'invoice_number',
-        key: 'invoice_number',
-        width: columnWidths.invoice_number,
-        render: (val, record) => (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'nowrap' }}>
-            <span style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
-              {val || '-'}
-            </span>
-            {record.duplicate_warning && (
-              <Tooltip title={record.duplicate_warning}>
-                <Tag color="warning" style={{ marginRight: 0, flexShrink: 0 }}>
-                  疑似重复
-                </Tag>
-              </Tooltip>
-            )}
-          </div>
-        ),
-        onHeaderCell: () => ({
-          width: columnWidths.invoice_number,
-          onResize: handleColumnResize('invoice_number'),
-        }),
-      },
-      issue_date: {
-        title: '开票日期',
-        dataIndex: 'issue_date',
-        key: 'issue_date',
-        width: columnWidths.issue_date,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.issue_date,
-          onResize: handleColumnResize('issue_date'),
-        }),
-      },
-      buyer_name: {
-        title: '购买方',
-        dataIndex: 'buyer_name',
-        key: 'buyer_name',
-        width: columnWidths.buyer_name,
-        ellipsis: true,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.buyer_name,
-          onResize: handleColumnResize('buyer_name'),
-        }),
-      },
-      buyer_tax_id: {
-        title: '购买方税号',
-        dataIndex: 'buyer_tax_id',
-        key: 'buyer_tax_id',
-        width: columnWidths.buyer_tax_id,
-        ellipsis: true,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.buyer_tax_id,
-          onResize: handleColumnResize('buyer_tax_id'),
-        }),
-      },
-      seller_name: {
-        title: '销售方',
-        dataIndex: 'seller_name',
-        key: 'seller_name',
-        width: columnWidths.seller_name,
-        ellipsis: true,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.seller_name,
-          onResize: handleColumnResize('seller_name'),
-        }),
-      },
-      seller_tax_id: {
-        title: '销售方税号',
-        dataIndex: 'seller_tax_id',
-        key: 'seller_tax_id',
-        width: columnWidths.seller_tax_id,
-        ellipsis: true,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.seller_tax_id,
-          onResize: handleColumnResize('seller_tax_id'),
-        }),
-      },
-      item_name: {
-        title: '项目名称',
-        dataIndex: 'item_name',
-        key: 'item_name',
-        width: columnWidths.item_name,
-        ellipsis: true,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.item_name,
-          onResize: handleColumnResize('item_name'),
-        }),
-      },
-      specification: {
-        title: '规格型号',
-        dataIndex: 'specification',
-        key: 'specification',
-        width: columnWidths.specification,
-        ellipsis: true,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.specification,
-          onResize: handleColumnResize('specification'),
-        }),
-      },
-      unit: {
-        title: '单位',
-        dataIndex: 'unit',
-        key: 'unit',
-        width: columnWidths.unit,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.unit,
-          onResize: handleColumnResize('unit'),
-        }),
-      },
-      quantity: {
-        title: '数量',
-        dataIndex: 'quantity',
-        key: 'quantity',
-        width: columnWidths.quantity,
-        align: 'right',
-        render: (val) => (val != null ? Number(val) : '-'),
-        onHeaderCell: () => ({
-          width: columnWidths.quantity,
-          onResize: handleColumnResize('quantity'),
-        }),
-      },
-      unit_price: {
-        title: '单价',
-        dataIndex: 'unit_price',
-        key: 'unit_price',
-        width: columnWidths.unit_price,
-        align: 'right',
-        render: (val) => (val != null ? `¥${Number(val).toFixed(4)}` : '-'),
-        onHeaderCell: () => ({
-          width: columnWidths.unit_price,
-          onResize: handleColumnResize('unit_price'),
-        }),
-      },
-      amount: {
-        title: '金额(不含税)',
-        dataIndex: 'amount',
-        key: 'amount',
-        width: columnWidths.amount,
-        align: 'right',
-        render: (val) => (val != null ? `¥${Number(val).toFixed(2)}` : '-'),
-        onHeaderCell: () => ({
-          width: columnWidths.amount,
-          onResize: handleColumnResize('amount'),
-        }),
-      },
-      tax_rate: {
-        title: '税率',
-        dataIndex: 'tax_rate',
-        key: 'tax_rate',
-        width: columnWidths.tax_rate,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.tax_rate,
-          onResize: handleColumnResize('tax_rate'),
-        }),
-      },
-      tax_amount: {
-        title: '税额',
-        dataIndex: 'tax_amount',
-        key: 'tax_amount',
-        width: columnWidths.tax_amount,
-        align: 'right',
-        render: (val) => (val != null ? `¥${Number(val).toFixed(2)}` : '-'),
-        onHeaderCell: () => ({
-          width: columnWidths.tax_amount,
-          onResize: handleColumnResize('tax_amount'),
-        }),
-      },
-      total_with_tax: {
-        title: '价税合计',
-        dataIndex: 'total_with_tax',
-        key: 'total_with_tax',
-        width: columnWidths.total_with_tax,
-        align: 'right',
-        render: (val) => (val != null ? `¥${Number(val).toFixed(2)}` : '-'),
-        onHeaderCell: () => ({
-          width: columnWidths.total_with_tax,
-          onResize: handleColumnResize('total_with_tax'),
-        }),
-      },
-      status: {
-        title: '状态',
-        dataIndex: 'status',
-        key: 'status',
-        width: columnWidths.status,
-        render: (status: string) => (
-          <Tag color={statusColors[status] || 'default'}>{status}</Tag>
-        ),
-        onHeaderCell: () => ({
-          width: columnWidths.status,
-          onResize: handleColumnResize('status'),
-        }),
-      },
-      owner: {
-        title: '归属人',
-        dataIndex: 'owner',
-        key: 'owner',
-        width: columnWidths.owner,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.owner,
-          onResize: handleColumnResize('owner'),
-        }),
-      },
-      file_name: {
-        title: '文件名',
-        dataIndex: 'file_name',
-        key: 'file_name',
-        width: columnWidths.file_name,
-        ellipsis: true,
-        render: (val) => val || '-',
-        onHeaderCell: () => ({
-          width: columnWidths.file_name,
-          onResize: handleColumnResize('file_name'),
-        }),
-      },
-      created_at: {
-        title: '创建时间',
-        dataIndex: 'created_at',
-        key: 'created_at',
-        width: columnWidths.created_at,
-        render: (val) => (val ? dayjs(val).format('YYYY-MM-DD HH:mm') : '-'),
-        onHeaderCell: () => ({
-          width: columnWidths.created_at,
-          onResize: handleColumnResize('created_at'),
-        }),
-      },
-      updated_at: {
-        title: '更新时间',
-        dataIndex: 'updated_at',
-        key: 'updated_at',
-        width: columnWidths.updated_at,
-        render: (val) => (val ? dayjs(val).format('YYYY-MM-DD HH:mm') : '-'),
-        onHeaderCell: () => ({
-          width: columnWidths.updated_at,
-          onResize: handleColumnResize('updated_at'),
-        }),
-      },
-      action: {
-        title: '操作',
-        key: 'action',
-        width: columnWidths.action,
-        fixed: 'right' as const,
-        render: (_, record) => (
-          <Space>
-            <Button
-              type="link"
-              icon={<EyeOutlined />}
-              onClick={() => navigate(`/invoices/${record.id}`)}
-            >
-              详情
-            </Button>
-            <Popconfirm
-              title="确定删除？"
-              onConfirm={() => handleDelete(record.id)}
-              okText="确定"
-              cancelText="取消"
-            >
-              <Button type="link" danger icon={<DeleteOutlined />} />
-            </Popconfirm>
-          </Space>
-        ),
-      },
-    }),
-    [columnWidths, handleColumnResize, navigate]
-  );
-
-  // Build columns based on visible column configs
-  const columns: ColumnsType<Invoice> = useMemo(() => {
-    return visibleColumns
-      .map((config) => allColumnDefinitions[config.key])
-      .filter(Boolean);
-  }, [visibleColumns, allColumnDefinitions]);
-
-  // Calculate total scroll width (include checkbox selection column width)
-  const scrollX = useMemo(() => {
-    const columnsSum = visibleColumns.reduce(
-      (sum, col) => sum + (columnWidths[col.key] || 100),
-      0
-    );
-    return columnsSum + 60;
-  }, [visibleColumns, columnWidths]);
-
-  // Calculate statistics from current page invoices
-  const pageStatistics = useInvoiceStatistics(invoices);
-
-  // Generate total text for control bar
-  const totalPages = useMemo(() => Math.max(1, Math.ceil(total / pageSize)), [total, pageSize]);
-  const displayStart = total === 0 ? 0 : (page - 1) * pageSize + 1;
-  const displayEnd = total === 0 ? 0 : Math.min(page * pageSize, total);
-
-  const totalText = useMemo(() => {
-    return `显示 ${displayStart}-${displayEnd} 条，共 ${total} 条`;
-  }, [displayStart, displayEnd, total]);
-
-  useEffect(() => {
-    if (page > totalPages) {
-      setPage(totalPages);
+  // One-click demo seed for empty workbench
+  const handleSeedDemo = async () => {
+    setSeedingDemo(true);
+    try {
+      const res = await seedDemoInvoices();
+      message.success(res.message);
+      await fetchWorkbench();
+    } catch (error) {
+      message.error(extractApiErrorMessage(error, '载入演示发票失败'));
+    } finally {
+      setSeedingDemo(false);
     }
-  }, [page, totalPages]);
-
-  // Table components with resizable header
-  const tableComponents = {
-    header: {
-      cell: ResizableTitle,
-    },
   };
 
+  // Global workbench drag-and-drop upload
+  const handleDragEnter = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    if (e.dataTransfer.types.includes('Files')) {
+      setDragActive(true);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current -= 1;
+    if (dragDepthRef.current <= 0) {
+      dragDepthRef.current = 0;
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    const files = Array.from(e.dataTransfer.files || []).filter((f) =>
+      /\.(pdf|jpg|jpeg|png)$/i.test(f.name)
+    );
+    if (!files.length) {
+      message.warning('请拖入 PDF、JPG 或 PNG 格式的发票文件');
+      return;
+    }
+    try {
+      const resp = await uploadInvoices(files);
+      const ok = resp.filter((r) => r.status === 'success').length;
+      if (ok > 0) {
+        message.success(`已上传 ${ok} 个文件，后台正在自动解析`);
+        await fetchWorkbench();
+      }
+    } catch {
+      message.error('拖拽上传失败，请重试');
+    }
+  };
+
+  const exportMenuItems: MenuProps['items'] = [
+    {
+      key: 'excel',
+      label: '导出财务明细 Excel (.xlsx)',
+      onClick: () => handleExport('excel', false),
+    },
+    {
+      key: 'csv',
+      label: '导出台账数据 CSV (.csv)',
+      onClick: () => handleExport('csv', false),
+    },
+    { type: 'divider' },
+    {
+      key: 'sets',
+      label: '前往报销集打包原件 ZIP / 合并 PDF →',
+      onClick: () => navigate('/reimbursement-sets'),
+    },
+  ];
+
+  const primaryBuyer = stats?.buyers?.[0];
+  const entityPillText = multiEntityMode
+    ? '主体：全部公司抬头'
+    : primaryBuyer
+      ? `主体：${primaryBuyer.length > 14 ? primaryBuyer.slice(0, 14) + '…' : primaryBuyer}`
+      : '主体：默认单主体';
+
+  const gCounts = stats?.global_counts || {};
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const displayStart = total === 0 ? 0 : (page - 1) * pageSize + 1;
+  const displayEnd = total === 0 ? 0 : Math.min(page * pageSize, total);
+  const isPureEmpty =
+    !loading &&
+    total === 0 &&
+    activeTab === 'all' &&
+    !debouncedQuery &&
+    !ownerFilter &&
+    (gCounts.all ?? 0) === 0;
+
   return (
-    <div className={styles.pageContainer}>
-      {/* Page Header */}
-      <div className={styles.pageHeader}>
-        <div className={styles.headerContent}>
-          <h1 className={styles.pageTitle}>发票列表</h1>
-          <p className={styles.pageSubtitle}>管理和查看所有发票记录</p>
+    <div
+      className={styles.pageContainer}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Full-page drag-and-drop upload overlay */}
+      {dragActive && (
+        <div className={styles.dropOverlay}>
+          <div className={styles.dropOverlayBox}>
+            <div className={styles.dropOverlayTitle}>松手即上传并自动解析</div>
+            <div className={styles.dropOverlaySub}>支持批量拖入数电 PDF、专/普票及图片原件</div>
+          </div>
         </div>
-        <div className={styles.headerActions}>
-          <Button
-            icon={<DownloadOutlined />}
-            onClick={() => handleExport('excel')}
-            className={styles.secondaryButton}
-          >
-            导出
-          </Button>
-          <Button
-            type="primary"
-            icon={<UploadOutlined />}
-            onClick={() => navigate('/upload')}
-            className={styles.primaryButton}
-          >
-            上传发票
-          </Button>
-        </div>
-      </div>
-
-      {/* Metric Cards */}
-      <div className={styles.metricsSection}>
-        <MetricCard
-          label="发票数量"
-          value={pageStatistics.count}
-        />
-        <MetricCard
-          label="金额合计"
-          value={pageStatistics.totalAmount.toFixed(2)}
-          prefix="¥"
-        />
-        <MetricCard
-          label="税额合计"
-          value={pageStatistics.totalTax.toFixed(2)}
-          prefix="¥"
-        />
-        <MetricCard
-          label="价税合计"
-          value={pageStatistics.totalWithTax.toFixed(2)}
-          prefix="¥"
-        />
-      </div>
-
-      {/* Selected Statistics Card */}
-      {statistics && (
-        <Card style={{ marginBottom: 32 }}>
-          <Row gutter={24}>
-            <Col span={6}>
-              <Statistic title="选中数量" value={statistics.count} suffix="张" />
-            </Col>
-            <Col span={6}>
-              <Statistic
-                title="金额合计"
-                value={statistics.total_amount}
-                precision={2}
-                prefix="¥"
-              />
-            </Col>
-            <Col span={6}>
-              <Statistic
-                title="税额合计"
-                value={statistics.total_tax}
-                precision={2}
-                prefix="¥"
-              />
-            </Col>
-            <Col span={6}>
-              <Statistic
-                title="价税合计"
-                value={statistics.total_with_tax}
-                precision={2}
-                prefix="¥"
-              />
-            </Col>
-          </Row>
-        </Card>
       )}
 
-      {/* Control Bar */}
-      <ControlBar
-        searchPlaceholder="搜索发票号码..."
-        searchValue={searchValue}
-        onSearchChange={handleSearchChange}
-        statusFilter={statusFilter}
-        onStatusChange={handleStatusChange}
-        statusOptions={Object.values(InvoiceStatus).map((s) => ({ label: s, value: s }))}
-        dateRange={dateRange}
-        onDateRangeChange={handleDateRangeChange}
-        totalText={totalText}
+      {/* Compact 48px Single-Line Header */}
+      <header className={styles.pageHeader}>
+        <div className={styles.headerLeftCluster}>
+          <h1 className={styles.pageTitle}>发票工作台</h1>
+          <button
+            type="button"
+            className={`${styles.entityPill} ${multiEntityMode ? styles.entityPillMulti : ''}`}
+            onClick={() => setMultiEntityMode((prev) => !prev)}
+            title="点击切换单主体简洁视图（隐藏重复购方列）/ 多主体抬头列视图"
+            data-testid="entity-switcher-pill"
+          >
+            <span>{entityPillText}</span>
+            <span className={styles.entityTag}>{multiEntityMode ? '多主体列' : '单主体'}</span>
+          </button>
+        </div>
+
+        <div className={styles.headerActions}>
+          <button
+            type="button"
+            className={styles.cmdTrigger}
+            onClick={() => window.dispatchEvent(new Event('invoice:open-cmd'))}
+            title="打开快捷命令面板 (⌘K)"
+            data-testid="cmd-trigger-btn"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <span>快捷命令</span>
+            <span className={styles.kbd}>⌘K</span>
+          </button>
+
+          <Dropdown menu={{ items: exportMenuItems }} trigger={['click']} placement="bottomRight">
+            <button type="button" className={styles.btn} data-testid="export-dropdown-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>导出 ▾</span>
+            </button>
+          </Dropdown>
+
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnPrimary}`}
+            onClick={() => navigate('/upload')}
+            data-testid="upload-cta-btn"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+            <span>上传发票</span>
+          </button>
+        </div>
+      </header>
+
+      {/* H6: Strict 4-Cell Symmetric KPI Ledger Strip */}
+      <LedgerKpiStrip
+        stats={stats}
+        highlightCategory={highlightCategory}
+        onToggleCategory={handleToggleCategory}
       />
 
-      {/* Additional Controls */}
-      <div className={styles.additionalControls}>
-        <Input
-          placeholder="归属人"
-          style={{ width: 120 }}
-          value={ownerFilter}
-          onChange={(e) => handleOwnerChange(e.target.value)}
-          onPressEnter={fetchInvoices}
-        />
+      {/* H15: In-Place Morphing Toolbar (Filters <-> Contextual Batch Bar, ZERO position:fixed occlusion) */}
+      <div className={styles.toolbarShell} data-testid="toolbar-shell">
+        {selectedIds.length === 0 ? (
+          <div className={styles.toolbarRow} data-testid="normal-toolbar">
+            <div className={styles.segmented} role="tablist" aria-label="状态快捷视图">
+              <button
+                type="button"
+                className={`${styles.segBtn} ${activeTab === 'all' ? styles.segBtnActive : ''}`}
+                onClick={() => handleSelectTab('all')}
+                data-testid="tab-all"
+              >
+                全部 <span className={`tabular ${styles.segCount}`}>{gCounts.all ?? total}</span>
+              </button>
+              <button
+                type="button"
+                className={`${styles.segBtn} ${activeTab === 'pending' ? styles.segBtnActive : ''}`}
+                onClick={() => handleSelectTab('pending')}
+                data-testid="tab-pending"
+              >
+                待校对{' '}
+                <span className={`tabular ${styles.segCount} ${styles.segWarn}`}>
+                  {gCounts.pending ?? 0}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`${styles.segBtn} ${activeTab === 'duplicate' ? styles.segBtnActive : ''}`}
+                onClick={() => handleSelectTab('duplicate')}
+                data-testid="tab-duplicate"
+              >
+                重复异常{' '}
+                <span className={`tabular ${styles.segCount} ${styles.segAlert}`}>
+                  {gCounts.duplicate ?? 0}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`${styles.segBtn} ${activeTab === 'confirmed' ? styles.segBtnActive : ''}`}
+                onClick={() => handleSelectTab('confirmed')}
+                data-testid="tab-confirmed"
+              >
+                待报销{' '}
+                <span className={`tabular ${styles.segCount}`}>{gCounts.confirmed ?? 0}</span>
+              </button>
+              <button
+                type="button"
+                className={`${styles.segBtn} ${activeTab === 'reimbursed' ? styles.segBtnActive : ''}`}
+                onClick={() => handleSelectTab('reimbursed')}
+                data-testid="tab-reimbursed"
+              >
+                已报销{' '}
+                <span className={`tabular ${styles.segCount}`}>{gCounts.reimbursed ?? 0}</span>
+              </button>
+            </div>
 
-        <Button icon={<ReloadOutlined />} onClick={fetchInvoices}>
-          刷新
-        </Button>
+            <div className={styles.filterGroup}>
+              <div className={styles.inputWrap}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <circle cx="11" cy="11" r="8" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+                <input
+                  className={styles.searchInput}
+                  type="text"
+                  value={searchValue}
+                  onChange={(e) => setSearchValue(e.target.value)}
+                  placeholder="搜票号、销方或项目..."
+                  data-testid="workbench-search-input"
+                />
+              </div>
 
-        <Button icon={<DownloadOutlined />} onClick={() => handleExport('csv')}>
-          导出CSV
-        </Button>
+              <select
+                className={styles.selectBox}
+                value={ownerFilter}
+                onChange={(e) => {
+                  setOwnerFilter(e.target.value);
+                  setPage(1);
+                }}
+                aria-label="按归属人筛选"
+                data-testid="owner-filter-select"
+              >
+                <option value="">全部归属人</option>
+                {(stats?.owners || []).map((o) => (
+                  <option key={o} value={o}>
+                    {o}
+                  </option>
+                ))}
+              </select>
 
-        <ColumnSelector columns={columnConfigs} onChange={setColumnConfigs} />
+              <button
+                type="button"
+                className={styles.btn}
+                onClick={handleResetFilters}
+                data-testid="reset-filters-btn"
+              >
+                重置
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className={styles.batchInlineBar} data-testid="batch-inline-bar">
+            <div className={styles.batchSummaryLeft}>
+              <Checkbox
+                checked={allPageSelected}
+                indeterminate={somePageSelected}
+                onChange={(e) => toggleSelectAllPage(e.target.checked)}
+              />
+              <span className={`tabular ${styles.batchSummaryText}`}>
+                已选 {selectedIds.length} 张 · 价税合计 {fmtPlain(selectedTotalWithTax)}
+              </span>
+            </div>
 
-        {selectedRowKeys.length > 0 && (
-          <>
-            <Button
-              type="primary"
-              className={styles.primaryButton}
-              icon={<PlusOutlined />}
-              onClick={handleOpenCreateSetModal}
-            >
-              新建报销集
-            </Button>
-            <Button
-              icon={<FolderAddOutlined />}
-              onClick={handleOpenAddToSetModal}
-            >
-              加入已有报销集
-            </Button>
-            <Select
-              placeholder="批量修改状态"
-              style={{ width: 140 }}
-              onChange={handleBatchUpdate}
-              options={Object.values(InvoiceStatus).map((s) => ({ label: s, value: s }))}
-            />
-            <Button
-              icon={<SyncOutlined />}
-              onClick={handleBatchReprocess}
-            >
-              重新解析
-            </Button>
-            <Button
-              danger
-              icon={<DeleteOutlined />}
-              onClick={handleBatchDelete}
-            >
-              批量删除
-            </Button>
-            <span style={{ lineHeight: '32px' }}>
-              已选择 {selectedRowKeys.length} 项
-            </span>
-          </>
+            <div className={styles.batchInlineActions}>
+              <button
+                type="button"
+                className={`${styles.batchBtn} ${styles.batchBtnSeal}`}
+                onClick={handleOpenCreateSet}
+                data-testid="batch-create-set-btn"
+              >
+                新建报销集
+              </button>
+              <button
+                type="button"
+                className={styles.batchBtn}
+                onClick={() => void handleOpenAddToSet()}
+                data-testid="batch-add-to-set-btn"
+              >
+                加入报销集
+              </button>
+              <button
+                type="button"
+                className={styles.batchBtn}
+                onClick={() => void handleBatchUpdateStatus(InvoiceStatus.CONFIRMED, '待报销')}
+              >
+                批量确认
+              </button>
+              <button
+                type="button"
+                className={styles.batchBtn}
+                onClick={() => void handleBatchUpdateStatus(InvoiceStatus.REIMBURSED, '已报销')}
+              >
+                标记已报销
+              </button>
+              <button
+                type="button"
+                className={styles.batchBtn}
+                onClick={() => handleExport('excel', true)}
+              >
+                导出选中
+              </button>
+              <button
+                type="button"
+                className={styles.batchBtn}
+                onClick={handleBatchReprocess}
+              >
+                重新解析
+              </button>
+              <button
+                type="button"
+                className={`${styles.batchBtn} ${styles.batchBtnDanger}`}
+                onClick={handleBatchDelete}
+              >
+                删除
+              </button>
+              <button
+                type="button"
+                className={styles.batchBtn}
+                onClick={() => setSelectedIds([])}
+              >
+                取消
+              </button>
+            </div>
+          </div>
         )}
       </div>
 
-      {/* Table */}
-      <div className={styles.tableContainer}>
-        <Table
-          rowKey="id"
-          loading={loading}
-          columns={columns}
-          dataSource={invoices}
-          components={tableComponents}
-          rowSelection={{
-            selectedRowKeys,
-            onChange: (keys) => setSelectedRowKeys(keys as number[]),
-          }}
-          pagination={false}
-          scroll={{ x: scrollX }}
-          className={styles.invoiceTable}
-        />
-      </div>
+      {/* Empty Onboarding Workbench vs Zero-Truncation Ledger Table */}
+      {isPureEmpty ? (
+        <div className={styles.emptyCard} data-testid="empty-workbench">
+          <div className={styles.emptyTitle}>开始整理你的第一本电子票据台账</div>
+          <div className={styles.emptySub}>
+            拖入数电 PDF 或图片发票，自动完成本地 OCR + AI 双引擎校对、20 位全电票号查重与报销单打包导出
+          </div>
+          <div className={styles.emptySteps}>
+            <div className={styles.emptyStep}>
+              <span className={`mono ${styles.emptyStepNum}`}>01</span>
+              <div>
+                <div className={styles.emptyStepTitle}>拖拽上传原件</div>
+                <div className={styles.emptyStepDesc}>支持批量 PDF / JPG / PNG 无损向量提取</div>
+              </div>
+            </div>
+            <div className={styles.emptyStep}>
+              <span className={`mono ${styles.emptyStepNum}`}>02</span>
+              <div>
+                <div className={styles.emptyStepTitle}>空间联动校对</div>
+                <div className={styles.emptyStepDesc}>字段与原件双向定位，差异一键裁决</div>
+              </div>
+            </div>
+            <div className={styles.emptyStep}>
+              <span className={`mono ${styles.emptyStepNum}`}>03</span>
+              <div>
+                <div className={styles.emptyStepTitle}>归集报销导出</div>
+                <div className={styles.emptyStepDesc}>3-Sheet Excel、合并 PDF 与原件 ZIP</div>
+              </div>
+            </div>
+          </div>
+          <div className={styles.emptyActions}>
+            <button
+              type="button"
+              className={`${styles.btn} ${styles.btnPrimary}`}
+              onClick={() => navigate('/upload')}
+            >
+              + 上传第一张发票
+            </button>
+            <button
+              type="button"
+              className={styles.btn}
+              onClick={() => void handleSeedDemo()}
+              disabled={seedingDemo}
+              data-testid="seed-demo-btn"
+            >
+              {seedingDemo ? '正在生成演示数据...' : '一键载入 5 张合成演示发票'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div
+          className={`${styles.tableCard} ${multiEntityMode ? styles.multiEntity : ''}`}
+          data-testid="ledger-table-card"
+        >
+          <Spin spinning={loading}>
+            <table className={styles.ledgerTable}>
+              <colgroup>
+                <col style={{ width: 38 }} />
+                <col style={{ width: 228 }} />
+                <col style={{ width: 'auto' }} />
+                {multiEntityMode && <col style={{ width: 158 }} />}
+                <col style={{ width: 146 }} />
+                <col style={{ width: 178 }} />
+                <col style={{ width: 74 }} />
+                <col style={{ width: 72 }} />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>
+                    <Checkbox
+                      checked={allPageSelected}
+                      indeterminate={somePageSelected}
+                      onChange={(e) => toggleSelectAllPage(e.target.checked)}
+                      aria-label="全选当前页"
+                      data-testid="select-all-checkbox"
+                    />
+                  </th>
+                  <th>完整 20 位发票号码 / 日期</th>
+                  <th>销售方 / 货物或服务摘要</th>
+                  {multiEntityMode && <th data-testid="col-buyer-header">购买方抬头</th>}
+                  <th className={styles.numCol}>价税合计 / 实报</th>
+                  <th>状态与报销集</th>
+                  <th>归属人</th>
+                  <th className={styles.numCol}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {invoices.length === 0 ? (
+                  <tr>
+                    <td colSpan={multiEntityMode ? 8 : 7} className={styles.emptyTableRow}>
+                      未找到匹配的发票记录，可调整筛选条件或点击「重置」
+                    </td>
+                  </tr>
+                ) : (
+                  invoices.map((inv) => {
+                    const checked = selectedIds.includes(inv.id);
+                    const statusInfo = getStatusDisplay(inv);
+                    const typeChip = inferTypeChip(inv);
+                    const wt = Number(inv.total_with_tax ?? 0);
+                    const reimb =
+                      inv.reimbursable_amount != null ? Number(inv.reimbursable_amount) : wt;
+                    const hasReimbDiff = Math.abs(reimb - wt) > 0.01;
+                    const wtParts = splitCurrency(wt);
+                    const isCatHit = Boolean(
+                      highlightCategory && inv.category === highlightCategory
+                    );
 
-      {/* Custom Pagination */}
-      <div className={styles.paginationRow}>
-        <div className={styles.paginationLeft}>
-          <span className={styles.paginationText}>
-            显示 {displayStart}-{displayEnd} 共 {total} 条
-          </span>
+                    return (
+                      <tr
+                        key={inv.id}
+                        className={`${checked ? styles.rowSelected : ''} ${isCatHit ? styles.rowCatHighlight : ''}`}
+                        onClick={() => navigate(`/invoices/${inv.id}`)}
+                        data-testid={`invoice-row-${inv.id}`}
+                        data-category={inv.category || '其他'}
+                      >
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <Checkbox
+                            checked={checked}
+                            onChange={(e) => toggleRow(inv.id, e.target.checked)}
+                            aria-label={`选择发票 ${inv.invoice_number || inv.id}`}
+                          />
+                        </td>
+                        <td>
+                          <div className={`mono ${styles.invNumFull}`}>
+                            {inv.invoice_number || `#${inv.id}（待识别）`}
+                          </div>
+                          <div className={styles.invMetaLine}>
+                            <span
+                              className={`${styles.typeChip} ${typeChip.special ? styles.typeChipSpecial : ''}`}
+                            >
+                              {typeChip.label}
+                            </span>
+                            <span className="mono">{inv.issue_date || '-'}</span>
+                          </div>
+                        </td>
+                        <td>
+                          <div className={styles.cellMain} title={inv.seller_name || inv.file_name}>
+                            {inv.seller_name || inv.file_name}
+                          </div>
+                          <div className={styles.cellSub} title={inv.item_name || ''}>
+                            {inv.item_name || '暂无项目摘要'}
+                          </div>
+                        </td>
+                        {multiEntityMode && (
+                          <td>
+                            <div className={styles.cellMain} title={inv.buyer_name || ''}>
+                              {inv.buyer_name || '-'}
+                            </div>
+                            <div className={`mono ${styles.cellSub}`}>{inv.buyer_tax_id || '-'}</div>
+                          </td>
+                        )}
+                        <td className={styles.numCol}>
+                          <div className={`tabular ${styles.amountMain}`}>
+                            <span className={styles.amountCur}>¥</span>
+                            {wtParts.intPart}
+                            <span className={styles.amountDec}>.{wtParts.decPart}</span>
+                          </div>
+                          {hasReimbDiff ? (
+                            <div className={`tabular ${styles.amountReimbBadge}`}>
+                              实报 {fmtPlain(reimb)}
+                            </div>
+                          ) : (
+                            <div className={`tabular ${styles.cellSub}`}>
+                              税额 {fmtPlain(inv.tax_amount)}
+                              {inv.tax_rate ? ` (${inv.tax_rate})` : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          <span className={`${styles.statusPill} ${statusInfo.cls}`}>
+                            <span className={styles.sDot} />
+                            {statusInfo.label}
+                          </span>
+                          {inv.duplicate_warning ? (
+                            <div className={`${styles.complianceHint} ${styles.complianceDanger}`}>
+                              ⚠ 疑似同票号重复
+                            </div>
+                          ) : (inv.unresolved_diff_count ?? 0) > 0 ? (
+                            <div className={styles.complianceHint}>
+                              ● {inv.unresolved_diff_count} 项双引擎差异待决
+                            </div>
+                          ) : inv.reimbursement_set_name ? (
+                            <div className={styles.setFull}>{inv.reimbursement_set_name}</div>
+                          ) : (
+                            <div className={styles.setUnassigned}>未归入报销集</div>
+                          )}
+                        </td>
+                        <td>
+                          <div className={styles.ownerText}>{inv.owner || '-'}</div>
+                        </td>
+                        <td className={styles.numCol} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className={`${styles.btn} ${styles.btnSm}`}
+                            onClick={() => navigate(`/invoices/${inv.id}`)}
+                            data-testid={`proofread-btn-${inv.id}`}
+                          >
+                            校对
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </Spin>
+
+          <div className={styles.tableFooter} data-testid="table-footer">
+            <span className="tabular">
+              显示 {displayStart}–{displayEnd} 条，共 {total} 条 · 完整展示 20 位全电票号
+            </span>
+            <div className={styles.paginationControls}>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnSm}`}
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                上一页
+              </button>
+              <span className={`mono ${styles.pageIndicator}`}>
+                {page} / {totalPages}
+              </span>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnSm}`}
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              >
+                下一页
+              </button>
+            </div>
+          </div>
         </div>
-        <div className={styles.paginationRight}>
-          <Button
-            disabled={page === 1}
-            onClick={() => setPage(page - 1)}
-          >
-            上一页
-          </Button>
-          <span className={styles.pageNumbers}>
-            {page} / {totalPages}
-          </span>
-          <Button
-            disabled={page >= totalPages}
-            onClick={() => setPage(page + 1)}
-          >
-            下一页
-          </Button>
-          <Select
-            value={pageSize}
-            onChange={(val) => {
-              setPageSize(val);
-              setPage(1);
-            }}
-            options={[
-              { label: '10 条/页', value: 10 },
-              { label: '20 条/页', value: 20 },
-              { label: '50 条/页', value: 50 },
-              { label: '100 条/页', value: 100 },
-            ]}
-            style={{ width: 120, marginLeft: 12 }}
-          />
-        </div>
-      </div>
+      )}
 
       {/* Create Reimbursement Set Modal */}
       <Modal
-        title={`新建报销集（已选 ${selectedRowKeys.length} 张发票）`}
+        title={`新建报销集（已选 ${selectedIds.length} 张发票）`}
         open={createSetModalOpen}
         onOk={handleConfirmCreateSet}
         onCancel={() => setCreateSetModalOpen(false)}
@@ -870,44 +953,46 @@ function InvoiceListPage() {
         okText="创建并查看"
         cancelText="取消"
       >
-        <Form form={createSetForm} layout="vertical" style={{ marginTop: 16 }}>
+        <Form form={createSetForm} layout="vertical" style={{ marginTop: 12 }}>
           <Form.Item
             name="name"
             label="报销集名称"
             rules={[{ required: true, message: '请输入报销集名称' }]}
           >
-            <Input placeholder="例如：2026-05 差旅报销" maxLength={200} />
+            <Input placeholder="例如：2026-11 华东客户拜访" maxLength={200} />
           </Form.Item>
           <Form.Item name="description" label="备注说明（可选）">
-            <Input.TextArea rows={3} placeholder="可填写项目或事由说明" maxLength={2000} />
+            <Input.TextArea rows={3} placeholder="可填写差旅项目或报销周期说明" maxLength={2000} />
           </Form.Item>
         </Form>
       </Modal>
 
       {/* Add to Existing Reimbursement Set Modal */}
       <Modal
-        title={`加入已有报销集（已选 ${selectedRowKeys.length} 张发票）`}
+        title={`加入已有报销集（已选 ${selectedIds.length} 张发票）`}
         open={addToSetModalOpen}
         onOk={handleConfirmAddToSet}
         onCancel={() => setAddToSetModalOpen(false)}
         confirmLoading={submittingSet}
-        okButtonProps={{ disabled: existingSets.length === 0 }}
         okText="确认加入"
         cancelText="取消"
+        okButtonProps={{ disabled: existingSets.length === 0 }}
       >
         {existingSets.length === 0 ? (
-          <p style={{ marginTop: 16, color: 'var(--muted-foreground)' }}>
-            暂无已有报销集，请先点击「新建报销集」。
-          </p>
+          <div style={{ padding: '16px 0', color: 'var(--text-muted)' }}>
+            暂无已有报销集，请点击「新建报销集」。
+          </div>
         ) : (
-          <div style={{ marginTop: 16 }}>
+          <div style={{ marginTop: 12 }}>
+            <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--text-secondary)' }}>
+              选择目标报销集（一票一集，冲突会自动拦截）：
+            </div>
             <Select
               style={{ width: '100%' }}
-              placeholder="选择报销集"
               value={targetSetId}
               onChange={(val) => setTargetSetId(val)}
               options={existingSets.map((s) => ({
-                label: `${s.name}（${s.item_count} 张 / ¥${Number(s.total_with_tax).toFixed(2)}）`,
+                label: `${s.name}（当前 ${s.item_count} 张，合计 ${fmtPlain(s.total_with_tax)}）`,
                 value: s.id,
               }))}
             />
@@ -917,5 +1002,3 @@ function InvoiceListPage() {
     </div>
   );
 }
-
-export default InvoiceListPage;

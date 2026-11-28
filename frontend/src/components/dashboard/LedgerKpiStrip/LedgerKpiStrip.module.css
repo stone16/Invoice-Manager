@@ -1,0 +1,161 @@
+.kpiStrip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.kpiCell {
+  padding: 14px 16px 13px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  transition: background-color 150ms ease;
+}
+
+.kpiCell + .kpiCell::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 14px;
+  bottom: 14px;
+  width: 1px;
+  background: var(--border-subtle);
+}
+
+.kpiHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.kpiUnit {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.kpiValue {
+  font-size: 23px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  color: var(--text-primary);
+  line-height: 1.18;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cur {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  margin-right: 1px;
+}
+
+.dec {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.kpiFoot {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.footWarn {
+  color: var(--status-warn-text);
+  font-weight: 500;
+}
+
+.footSeal {
+  color: var(--brand-seal-text);
+  font-weight: 500;
+}
+
+.catLegend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  height: 18px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.catLegendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.catLegendItem:hover,
+.catLegendActive {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.catSwatch {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.microBar {
+  display: flex;
+  height: 5px;
+  width: 100%;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.microSeg {
+  height: 100%;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: opacity 150ms ease;
+}
+
+.microSeg:hover {
+  opacity: 0.78;
+}
+
+@media (max-width: 1320px) {
+  .kpiCell {
+    padding: 12px 13px;
+  }
+
+  .kpiValue {
+    font-size: 20px;
+  }
+}

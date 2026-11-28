@@ -1,68 +1,68 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { Spin, Switch, message } from 'antd';
 import {
-  Modal,
-  Form,
-  Select,
-  Input,
-  Button,
-  Space,
-  message,
-  Alert,
-  Spin,
-  Tag,
-  Divider,
-  Tooltip,
-  AutoComplete,
-  Switch,
-  Typography,
-} from 'antd';
-import {
-  SettingOutlined,
-  CheckCircleOutlined,
-  ExclamationCircleOutlined,
-  ApiOutlined,
-  EyeOutlined,
-  LinkOutlined,
-} from '@ant-design/icons';
-import { getLLMStatus, configureLLM, testLLMConfig, getAvailableModels } from '../services/api';
+  getLLMStatus,
+  configureLLM,
+  disableLLM,
+  testLLMConfig,
+} from '../services/api';
 import type {
   LLMStatusResponse,
-  ModelInfo,
   ProviderPresetInfo,
 } from '../types/invoice';
-
-const { Text } = Typography;
+import styles from './LLMConfigModal.module.css';
 
 interface LLMConfigModalProps {
   open: boolean;
   onClose: () => void;
-  onConfigured?: () => void;
+  onConfigured?: () => Promise<void> | void;
 }
 
 interface TestFeedback {
-  success: boolean;
+  state: 'idle' | 'testing' | 'success' | 'error';
   message: string;
   responseTimeMs?: number;
 }
 
-function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
+const OFFLINE_ID = 'ocr_only';
+
+export default function LLMConfigModal({
+  open,
+  onClose,
+  onConfigured,
+}: LLMConfigModalProps) {
   const [loading, setLoading] = useState(true);
-  const [testingConfig, setTestingConfig] = useState(false);
-  const [configuring, setConfiguring] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<LLMStatusResponse | null>(null);
-  const [selectedProvider, setSelectedProvider] = useState<string>('');
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
-  const [modelsSource, setModelsSource] = useState<'openrouter' | 'fallback'>('fallback');
-  const [testFeedback, setTestFeedback] = useState<TestFeedback | null>(null);
-  const modelsRequestSeqRef = useRef<number>(0);
-  const testRequestSeqRef = useRef<number>(0);
-  const [form] = Form.useForm();
+
+  const [selectedProvider, setSelectedProvider] = useState<string>(OFFLINE_ID);
+  const [apiKey, setApiKey] = useState('');
+  const [model, setModel] = useState('');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [supportsVision, setSupportsVision] = useState(true);
+  const [configToken, setConfigToken] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [testFeedback, setTestFeedback] = useState<TestFeedback>({
+    state: 'idle',
+    message: '配置更改仅在点击「保存并启用」后生效',
+  });
+
+  const testSeqRef = useRef(0);
 
   const presets: ProviderPresetInfo[] = useMemo(() => status?.presets || [], [status]);
-
   const recommendedPresets = useMemo(
     () => presets.filter((p) => p.recommended),
+    [presets]
+  );
+  const domesticPresets = useMemo(
+    () => presets.filter((p) => !p.recommended && p.category === 'domestic'),
+    [presets]
+  );
+  const intlPresets = useMemo(
+    () =>
+      presets.filter(
+        (p) => !p.recommended && (p.category === 'global' || p.category === 'custom')
+      ),
     [presets]
   );
 
@@ -71,120 +71,51 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
     [presets, selectedProvider]
   );
 
-  const groupedSelectOptions = useMemo(() => {
-    const groups: Array<{
-      label: string;
-      options: Array<{ label: string; value: string }>;
-    }> = [];
-
-    // Recommended group is ONLY rendered when at least one preset has recommended=true
-    if (recommendedPresets.length > 0) {
-      groups.push({
-        label: '推荐',
-        options: recommendedPresets.map((p) => ({ label: p.name, value: p.id })),
-      });
-    }
-
-    const domestic = presets.filter((p) => !p.recommended && p.category === 'domestic');
-    if (domestic.length > 0) {
-      groups.push({
-        label: '国内常用',
-        options: domestic.map((p) => ({ label: p.name, value: p.id })),
-      });
-    }
-
-    const global = presets.filter((p) => !p.recommended && p.category === 'global');
-    if (global.length > 0) {
-      groups.push({
-        label: '海外服务',
-        options: global.map((p) => ({ label: p.name, value: p.id })),
-      });
-    }
-
-    const custom = presets.filter((p) => !p.recommended && p.category === 'custom');
-    if (custom.length > 0) {
-      groups.push({
-        label: '自定义',
-        options: custom.map((p) => ({ label: p.name, value: p.id })),
-      });
-    }
-
-    return groups;
-  }, [presets, recommendedPresets]);
-
-  const enrichModelsAsync = async (providerId: string, presetModels: ModelInfo[]) => {
-    const reqId = ++modelsRequestSeqRef.current;
-    setModels(presetModels);
-    setModelsSource('fallback');
-    setModelsLoading(true);
-    try {
-      const response = await getAvailableModels(providerId, false);
-      // Guard against stale async callbacks from an earlier request
-      if (modelsRequestSeqRef.current !== reqId) {
-        return;
-      }
-      if (response.models && response.models.length > 0) {
-        setModels(response.models);
-        setModelsSource(response.source);
-      }
-    } catch (error) {
-      if (modelsRequestSeqRef.current === reqId) {
-        setModels(presetModels);
-        setModelsSource('fallback');
-      }
-      console.error('Failed to fetch models:', error);
-    } finally {
-      if (modelsRequestSeqRef.current === reqId) {
-        setModelsLoading(false);
-      }
-    }
-  };
-
-  const applyPresetToForm = (providerId: string, statusData: LLMStatusResponse) => {
-    testRequestSeqRef.current += 1;
-    setTestingConfig(false);
+  const applyProviderSelection = (providerId: string, statusData: LLMStatusResponse) => {
+    testSeqRef.current += 1;
     setSelectedProvider(providerId);
-    setTestFeedback(null);
+    setApiKey('');
+    setConfigToken('');
+    setTestFeedback({
+      state: 'idle',
+      message: '各服务商模型与密钥状态完全隔离',
+    });
+
+    if (providerId === OFFLINE_ID) {
+      setModel('');
+      setBaseUrl('');
+      setSupportsVision(false);
+      setShowAdvanced(false);
+      return;
+    }
 
     const preset = (statusData.presets || []).find((p) => p.id === providerId);
-    const savedProvider = statusData.available_providers.find((p) => p.name === providerId);
+    const saved = statusData.available_providers.find((p) => p.name === providerId);
     const isActive = statusData.is_configured && statusData.active_provider === providerId;
 
     const nextModel = isActive
       ? (statusData.active_model ?? preset?.default_model ?? '')
-      : savedProvider?.is_configured
-        ? (savedProvider.model ?? preset?.default_model ?? '')
+      : saved?.is_configured
+        ? (saved.model ?? preset?.default_model ?? '')
         : (preset?.default_model ?? '');
 
-    const nextBaseUrl = isActive
+    const nextBase = isActive
       ? (statusData.active_base_url ?? preset?.base_url ?? '')
-      : savedProvider?.is_configured
-        ? (savedProvider.base_url ?? preset?.base_url ?? '')
+      : saved?.is_configured
+        ? (saved.base_url ?? preset?.base_url ?? '')
         : (preset?.base_url ?? '');
 
-    const matchedPresetModel = (preset?.models || []).find((m) => m.id === nextModel);
-    const nextSupportsVision = isActive
+    const matchedModel = (preset?.models || []).find((m) => m.id === nextModel);
+    const nextVision = isActive
       ? Boolean(statusData.supports_vision)
-      : matchedPresetModel
-        ? matchedPresetModel.vision
+      : matchedModel
+        ? matchedModel.vision
         : Boolean(preset?.supports_vision);
 
-    // Unconditionally reset all form fields for the chosen provider (prevents model/base_url bleed)
-    form.setFieldsValue({
-      provider: providerId,
-      model: nextModel,
-      base_url: nextBaseUrl,
-      supports_vision: nextSupportsVision,
-      api_key: '',
-      config_token: '',
-    });
-
-    const staticModels: ModelInfo[] = (preset?.models || []).map((m) => ({
-      id: m.id,
-      name: m.name,
-      vision: m.vision,
-    }));
-    void enrichModelsAsync(providerId, staticModels);
+    setModel(nextModel);
+    setBaseUrl(nextBase);
+    setSupportsVision(nextVision);
+    setShowAdvanced(preset?.category === 'custom');
   };
 
   const fetchStatus = async (preferredProvider?: string) => {
@@ -192,14 +123,13 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
     try {
       const data = await getLLMStatus();
       setStatus(data);
-      const targetProvider =
+      const target =
         preferredProvider ||
-        (data.is_configured && data.active_provider) ||
-        data.presets?.[0]?.id ||
-        'qwen';
-      applyPresetToForm(targetProvider, data);
+        (data.is_configured && data.active_provider ? data.active_provider : OFFLINE_ID);
+      applyProviderSelection(target, data);
     } catch (error) {
       console.error('Failed to fetch LLM status:', error);
+      message.error('加载引擎配置状态失败');
     } finally {
       setLoading(false);
     }
@@ -207,410 +137,469 @@ function LLMConfigModal({ open, onClose, onConfigured }: LLMConfigModalProps) {
 
   useEffect(() => {
     if (open) {
-      modelsRequestSeqRef.current += 1;
-      testRequestSeqRef.current += 1;
-      setTestingConfig(false);
-      setTestFeedback(null);
-      form.resetFields();
       void fetchStatus();
     } else {
-      modelsRequestSeqRef.current += 1;
-      testRequestSeqRef.current += 1;
-      setTestingConfig(false);
+      testSeqRef.current += 1;
     }
   }, [open]);
 
-  const handleProviderChange = (providerId: string) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  const handleSelectCard = (providerId: string) => {
     if (!status) return;
-    applyPresetToForm(providerId, status);
+    applyProviderSelection(providerId, status);
   };
 
-  const handleModelSelect = (modelId: string) => {
-    const matched = models.find((m) => m.id === modelId);
-    if (matched) {
-      form.setFieldValue('supports_vision', matched.vision);
+  const handlePickModelChip = (modelId: string, isVision: boolean) => {
+    setModel(modelId);
+    setSupportsVision(isVision);
+    setTestFeedback({ state: 'idle', message: '已切换推荐模型，点击「测试连接」验证' });
+  };
+
+  const handleTestConnection = async () => {
+    if (selectedProvider === OFFLINE_ID) return;
+    const trimmedKey = apiKey.trim();
+    if (!trimmedKey) {
+      setTestFeedback({ state: 'error', message: '请先输入 API 密钥' });
+      return;
     }
-  };
+    if (selectedPreset?.category === 'custom' && !baseUrl.trim()) {
+      setTestFeedback({ state: 'error', message: '自定义服务请先填写 API 地址 (Base URL)' });
+      return;
+    }
 
-  const handleConfigure = async () => {
+    const seq = ++testSeqRef.current;
+    setTestFeedback({ state: 'testing', message: '正在测试模型连通性...' });
     try {
-      const values = await form.validateFields();
-      setConfiguring(true);
-
-      const config = {
-        provider: values.provider,
-        api_key: values.api_key.trim(),
-        model: values.model?.trim() || undefined,
-        base_url: values.base_url?.trim() || undefined,
-        supports_vision: Boolean(values.supports_vision),
-      };
-
-      const configToken = values.config_token?.trim();
-      const result = await configureLLM(config, configToken || undefined);
-      if (result.success) {
-        message.success(result.message);
-        await fetchStatus(result.provider || values.provider);
-        onConfigured?.();
-      }
-    } catch (error: unknown) {
-      if (error && typeof error === 'object' && 'response' in error) {
-        const axiosError = error as { response?: { data?: { detail?: string } } };
-        if (axiosError.response?.data?.detail) {
-          message.error(axiosError.response.data.detail);
-          return;
-        }
-      }
-      if (error && typeof error === 'object' && 'errorFields' in error) {
-        return;
-      }
-      message.error('配置失败');
-    } finally {
-      setConfiguring(false);
-    }
-  };
-
-  const handleTestConfig = async () => {
-    const values = form.getFieldsValue();
-    if (!values.provider) {
-      message.warning('请先选择模型服务商');
-      return;
-    }
-    if (!values.api_key?.trim()) {
-      message.warning('请先输入 API 密钥');
-      return;
-    }
-    if (selectedPreset?.category === 'custom' && !values.base_url?.trim()) {
-      message.warning('自定义服务请先填写 API 地址 (Base URL)');
-      return;
-    }
-
-    const reqId = ++testRequestSeqRef.current;
-    setTestingConfig(true);
-    setTestFeedback(null);
-    try {
-      const configToken = values.config_token?.trim() || undefined;
-      const result = await testLLMConfig(
+      const res = await testLLMConfig(
         {
-          provider: values.provider,
-          api_key: values.api_key.trim(),
-          model: values.model?.trim() || undefined,
-          base_url: values.base_url?.trim() || undefined,
-          supports_vision: Boolean(values.supports_vision),
+          provider: selectedProvider,
+          api_key: trimmedKey,
+          model: model.trim() || undefined,
+          base_url: baseUrl.trim() || undefined,
+          supports_vision: supportsVision,
         },
-        configToken
+        configToken.trim() || undefined
       );
-      if (testRequestSeqRef.current !== reqId) {
+      if (testSeqRef.current !== seq) return;
+      setTestFeedback({
+        state: res.success ? 'success' : 'error',
+        message: res.message,
+        responseTimeMs: res.response_time_ms,
+      });
+    } catch (error: unknown) {
+      if (testSeqRef.current !== seq) return;
+      let detail = '连接测试失败';
+      if (error && typeof error === 'object' && 'response' in error) {
+        const ax = error as { response?: { data?: { detail?: string } } };
+        if (ax.response?.data?.detail) detail = ax.response.data.detail;
+      }
+      setTestFeedback({ state: 'error', message: detail });
+    }
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      if (selectedProvider === OFFLINE_ID) {
+        const res = await disableLLM(configToken.trim() || undefined);
+        message.success(res.message);
+        await onConfigured?.();
+        onClose();
         return;
       }
-      setTestFeedback({
-        success: result.success,
-        message: result.message,
-        responseTimeMs: result.response_time_ms,
-      });
-      if (result.success) {
-        message.success(
-          result.response_time_ms != null
-            ? `${result.message} (${result.response_time_ms}ms)`
-            : result.message
-        );
-      } else {
-        message.error(result.message);
+
+      const trimmedKey = apiKey.trim();
+      if (!trimmedKey) {
+        setTestFeedback({ state: 'error', message: '保存前请输入 API 密钥' });
+        setSaving(false);
+        return;
+      }
+      if (selectedPreset?.category === 'custom' && !baseUrl.trim()) {
+        setTestFeedback({ state: 'error', message: '自定义服务必须填写 API Base URL' });
+        setSaving(false);
+        return;
+      }
+      if (selectedPreset?.category === 'custom' && !model.trim()) {
+        setTestFeedback({ state: 'error', message: '自定义服务必须填写模型 ID' });
+        setSaving(false);
+        return;
+      }
+
+      const res = await configureLLM(
+        {
+          provider: selectedProvider,
+          api_key: trimmedKey,
+          model: model.trim() || undefined,
+          base_url: baseUrl.trim() || undefined,
+          supports_vision: supportsVision,
+        },
+        configToken.trim() || undefined
+      );
+      if (res.success) {
+        message.success(res.message);
+        await onConfigured?.();
+        onClose();
       }
     } catch (error: unknown) {
-      if (testRequestSeqRef.current !== reqId) {
-        return;
-      }
-      let detail = '配置测试失败';
+      let detail = '保存配置失败';
       if (error && typeof error === 'object' && 'response' in error) {
-        const axiosError = error as { response?: { data?: { detail?: string } } };
-        if (axiosError.response?.data?.detail) {
-          detail = axiosError.response.data.detail;
-        }
+        const ax = error as { response?: { data?: { detail?: string } } };
+        if (ax.response?.data?.detail) detail = ax.response.data.detail;
       }
-      setTestFeedback({ success: false, message: detail });
+      setTestFeedback({ state: 'error', message: detail });
       message.error(detail);
     } finally {
-      if (testRequestSeqRef.current === reqId) {
-        setTestingConfig(false);
-      }
+      setSaving(false);
     }
   };
 
-  const isCustomProvider = selectedPreset?.category === 'custom';
+  if (!open) return null;
+
+  const activeProviderId = status?.is_configured ? status.active_provider : OFFLINE_ID;
+
+  const renderProviderCard = (p: ProviderPresetInfo) => {
+    const isSelected = p.id === selectedProvider;
+    const isActive = p.id === activeProviderId;
+    const isConfigured = Boolean(status?.configured_providers.includes(p.id));
+    return (
+      <button
+        key={p.id}
+        type="button"
+        className={`${styles.providerCard} ${isSelected ? styles.providerCardSelected : ''}`}
+        onClick={() => handleSelectCard(p.id)}
+        data-testid={`provider-card-${p.id}`}
+      >
+        <div className={styles.providerCardTop}>
+          <span className={styles.providerName}>{p.name}</span>
+          <div className={styles.cardBadges}>
+            {isActive && <span className={`${styles.miniTag} ${styles.miniTagActive}`}>使用中</span>}
+            {!isActive && isConfigured && (
+              <span className={`${styles.miniTag} ${styles.miniTagSaved}`}>已配置</span>
+            )}
+            {p.supports_vision && (
+              <span className={`${styles.miniTag} ${styles.miniTagVision}`}>视觉</span>
+            )}
+          </div>
+        </div>
+        <div className={styles.providerDesc} title={p.description || p.default_model}>
+          {p.description || p.default_model || '自定义端点与模型'}
+        </div>
+      </button>
+    );
+  };
 
   return (
-    <Modal
-      title={
-        <Space>
-          <SettingOutlined />
-          <span>模型服务配置</span>
-        </Space>
-      }
-      open={open}
-      onCancel={onClose}
-      footer={null}
-      width={640}
-      destroyOnClose={false}
+    <div
+      className={styles.backdrop}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      data-testid="settings-modal-backdrop"
     >
-      {loading ? (
-        <div style={{ textAlign: 'center', padding: 40 }}>
-          <Spin size="large" />
-        </div>
-      ) : (
-        <>
-          {/* Current Status Banner */}
-          {status?.is_configured ? (
-            <Alert
-              message={
-                <Space wrap>
-                  <CheckCircleOutlined />
-                  <span>当前使用: {status.active_provider_display}</span>
-                  {status.active_model && <Tag color="blue">{status.active_model}</Tag>}
-                  <Tag color={status.supports_vision ? 'green' : 'default'}>
-                    {status.supports_vision ? '视觉看图：已开启' : '视觉看图：未开启'}
-                  </Tag>
-                </Space>
-              }
-              type="success"
-              showIcon={false}
-              style={{ marginBottom: 16 }}
-            />
-          ) : (
-            <Alert
-              message="未配置模型服务（当前为纯本地 OCR 模式）"
-              description="模型服务为可选增强能力，可进行发票视觉识别与 OCR 双源比对。不配置也可正常使用纯本地 OCR。"
-              type="warning"
-              showIcon
-              icon={<ExclamationCircleOutlined />}
-              style={{ marginBottom: 16 }}
-            />
-          )}
-
-          {/* Recommended Preset Card — ONLY rendered when recommended presets exist */}
-          {recommendedPresets.length > 0 && (
-            <div style={{ marginBottom: 16 }}>
-              {recommendedPresets.map((preset) => (
-                <Alert
-                  key={preset.id}
-                  type="info"
-                  message={
-                    <Space>
-                      <Tag color="red">推荐</Tag>
-                      <strong>{preset.name}</strong>
-                      {preset.docs_url && (
-                        <a href={preset.docs_url} target="_blank" rel="noopener noreferrer">
-                          获取 Key <LinkOutlined />
-                        </a>
-                      )}
-                    </Space>
-                  }
-                  description={preset.description}
-                  style={{ marginBottom: 8 }}
-                />
-              ))}
+      <div
+        className={styles.modal}
+        role="dialog"
+        aria-modal="true"
+        aria-label="识别引擎与模型配置"
+        data-testid="settings-modal"
+      >
+        {/* Fixed Header */}
+        <div className={styles.header}>
+          <div>
+            <div className={styles.headerTitle}>识别引擎与模型配置</div>
+            <div className={styles.headerSub}>
+              内置免费本地 OCR；接入 LLM 后自动交叉校验抬头、税额与明细差异
             </div>
-          )}
-
-          {/* Configured Providers Summary */}
-          {status && status.configured_providers.length > 0 && (
-            <div style={{ marginBottom: 12 }}>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                已保存密钥的服务商：
-              </Text>
-              <Space wrap size={[6, 6]} style={{ marginLeft: 8 }}>
-                {status.available_providers
-                  .filter((p) => p.is_configured)
-                  .map((p) => (
-                    <Tag
-                      key={p.name}
-                      color={status.active_provider === p.name ? 'blue' : 'success'}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => handleProviderChange(p.name)}
-                    >
-                      {p.display_name}
-                      {p.model ? ` · ${p.model}` : ''}
-                    </Tag>
-                  ))}
-              </Space>
-            </div>
-          )}
-
-          <Divider style={{ margin: '12px 0 16px' }} />
-
-          <Form
-            form={form}
-            layout="vertical"
-            onValuesChange={() => {
-              testRequestSeqRef.current += 1;
-              setTestingConfig(false);
-              setTestFeedback(null);
-            }}
+          </div>
+          <button
+            type="button"
+            className={styles.closeBtn}
+            onClick={onClose}
+            aria-label="关闭设置弹窗"
           >
-            <Form.Item
-              name="provider"
-              label="选择模型服务商"
-              rules={[{ required: true, message: '请选择模型服务商' }]}
-              extra={selectedPreset?.description || undefined}
-            >
-              <Select
-                placeholder="选择模型服务商"
-                onChange={handleProviderChange}
-                options={groupedSelectOptions}
-                virtual={false}
-                listHeight={460}
-                data-testid="provider-select"
-              />
-            </Form.Item>
+            ✕
+          </button>
+        </div>
 
-            <Form.Item
-              name="api_key"
-              label={
-                <Space>
-                  <span>API 密钥</span>
-                  {selectedPreset?.docs_url && (
-                    <a
-                      href={selectedPreset.docs_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ fontSize: 12 }}
-                    >
-                      获取 Key <LinkOutlined />
-                    </a>
-                  )}
-                </Space>
-              }
-              rules={[{ required: true, message: '请输入 API 密钥' }]}
-            >
-              <Input.Password
-                placeholder="输入 API 密钥（如 sk-...）"
-                prefix={<ApiOutlined />}
-                data-testid="api-key-input"
-              />
-            </Form.Item>
+        {/* Scrollable Body (never clips Footer) */}
+        <div className={styles.body} data-testid="settings-modal-body">
+          {loading ? (
+            <div className={styles.loadingWrap}>
+              <Spin size="large" />
+            </div>
+          ) : (
+            <>
+              {/* Recommended group — strictly hidden when recommendedPresets.length === 0 */}
+              {recommendedPresets.length > 0 && (
+                <div>
+                  <div className={styles.groupTitle}>
+                    <span>推荐通道</span>
+                  </div>
+                  <div className={styles.providerGrid}>
+                    {recommendedPresets.map(renderProviderCard)}
+                  </div>
+                </div>
+              )}
 
-            <Form.Item
-              name="base_url"
-              label={isCustomProvider ? 'API 地址 (Base URL)' : 'API 地址 (Base URL，可选覆盖)'}
-              tooltip="OpenAI 兼容接口通常以 /v1 结尾；代理或聚合网关请填写完整地址"
-              rules={
-                isCustomProvider
-                  ? [{ required: true, message: '请填写自定义 API Base URL' }]
-                  : undefined
-              }
-            >
-              <Input
-                placeholder={selectedPreset?.base_url || '例如: https://api.example.com/v1'}
-                data-testid="base-url-input"
-              />
-            </Form.Item>
+              {/* Domestic Providers */}
+              <div>
+                <div className={styles.groupTitle}>
+                  <span>国内直连常用</span>
+                  <span className={styles.groupMeta}>低延迟 · 人民币结算</span>
+                </div>
+                <div className={styles.providerGrid}>
+                  {domesticPresets.map(renderProviderCard)}
+                </div>
+              </div>
 
-            <Form.Item
-              name="model"
-              label={
-                <Space>
-                  <span>模型名称</span>
-                  {modelsSource === 'openrouter' && (
-                    <Tag color="blue" style={{ fontSize: 11 }}>
-                      实时目录
-                    </Tag>
-                  )}
-                </Space>
-              }
-              rules={
-                isCustomProvider
-                  ? [{ required: true, message: '请填写模型 ID（如 vendor/vision-pro）' }]
-                  : undefined
-              }
-            >
-              <AutoComplete
-                placeholder={
-                  modelsLoading
-                    ? '加载模型列表...'
-                    : isCustomProvider
-                      ? '输入模型 ID，例如 vendor/vision-pro'
-                      : '选择或输入模型名称'
-                }
-                allowClear
-                onSelect={handleModelSelect}
-                options={models.map((m) => ({
-                  label: (
-                    <Space>
-                      <span>{m.name || m.id}</span>
-                      {m.vision && (
-                        <Tooltip title="支持视觉看图识别">
-                          <EyeOutlined style={{ color: '#1677ff' }} />
-                        </Tooltip>
+              {/* International & OpenAI-Compatible */}
+              <div>
+                <div className={styles.groupTitle}>
+                  <span>海外与 OpenAI 兼容聚合</span>
+                  <span className={styles.groupMeta}>兼容 Ollama / 自定义网关</span>
+                </div>
+                <div className={styles.providerGrid}>
+                  {intlPresets.map(renderProviderCard)}
+                </div>
+              </div>
+
+              {/* Zero-cost Local Offline OCR Card */}
+              <div>
+                <div className={styles.groupTitle}>
+                  <span>零成本离线方案</span>
+                </div>
+                <button
+                  type="button"
+                  className={`${styles.providerCard} ${styles.offlineCard} ${
+                    selectedProvider === OFFLINE_ID ? styles.providerCardSelected : ''
+                  }`}
+                  onClick={() => handleSelectCard(OFFLINE_ID)}
+                  data-testid="provider-card-ocr_only"
+                >
+                  <div className={styles.providerCardTop}>
+                    <span className={styles.providerName}>纯本地 OCR 模式（免费离线）</span>
+                    <div className={styles.cardBadges}>
+                      {activeProviderId === OFFLINE_ID && (
+                        <span className={`${styles.miniTag} ${styles.miniTagActive}`}>使用中</span>
                       )}
-                    </Space>
-                  ),
-                  value: m.id,
-                }))}
-                filterOption={(input, option) =>
-                  (option?.value as string)?.toLowerCase().includes(input.toLowerCase())
-                }
-                data-testid="model-input"
-              />
-            </Form.Item>
+                      <span className={`${styles.miniTag} ${styles.miniTagFree}`}>免费</span>
+                    </div>
+                  </div>
+                  <div className={styles.providerDesc}>
+                    零外网传输、零 API Key，PDF 矢量文本层 + 本地 OCR 直接提取，适合 NAS 完全离线运行
+                  </div>
+                </button>
+              </div>
 
-            <Form.Item
-              name="supports_vision"
-              label="启用视觉看图识别（Vision）"
-              valuePropName="checked"
-              extra="开启后直接将发票图像交由模型视觉解析并与 OCR 双源比对；纯文本模型（如 DeepSeek）建议关闭，多模态模型或聚合网关自定义模型（如 vendor/model）请按需开启。"
-            >
-              <Switch
-                checkedChildren="开启看图"
-                unCheckedChildren="仅文本/关闭"
-                data-testid="supports-vision-switch"
-              />
-            </Form.Item>
+              {/* Active Configuration Panel */}
+              <div className={styles.configPanel} data-testid="provider-config-panel">
+                {selectedProvider === OFFLINE_ID ? (
+                  <div className={styles.offlineInfo}>
+                    <div className={styles.offlineTitle}>纯本地 OCR 离线模式</div>
+                    <div className={styles.offlineText}>
+                      不向任何外部模型发送发票数据；直接读取数电 PDF 矢量文本层并对扫描件启用 PaddleOCR。点击下方「保存并启用」即可持久化该模式。
+                    </div>
+                  </div>
+                ) : (
+                  selectedPreset && (
+                    <>
+                      <div className={styles.configPanelHead}>
+                        <span className={styles.configPanelTitle}>
+                          {selectedPreset.name} 参数配置
+                        </span>
+                        <div className={styles.configPanelMeta}>
+                          {selectedPreset.docs_url && (
+                            <a
+                              href={selectedPreset.docs_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={styles.docsLink}
+                            >
+                              获取 API Key ↗
+                            </a>
+                          )}
+                        </div>
+                      </div>
 
-            <Form.Item
-              name="config_token"
-              label="管理员令牌 (可选)"
-              tooltip="如后端设置了 LLM_CONFIG_TOKEN，请在此输入"
-            >
-              <Input.Password placeholder="如未设置管理员令牌可留空" />
-            </Form.Item>
+                      <div className={styles.formGrid2}>
+                        <div>
+                          <label className={styles.formLabel}>
+                            <span>API 密钥</span>
+                            <span className={styles.requiredTag}>必填</span>
+                          </label>
+                          <input
+                            className={`mono ${styles.inputText}`}
+                            type="password"
+                            value={apiKey}
+                            onChange={(e) => {
+                              setApiKey(e.target.value);
+                              setTestFeedback({
+                                state: 'idle',
+                                message: '点击「测试连接」验证密钥与模型可用性',
+                              });
+                            }}
+                            placeholder={`粘贴 ${selectedPreset.name} API Key...`}
+                            data-testid="api-key-input"
+                          />
+                        </div>
 
-            {testFeedback && (
-              <Alert
-                type={testFeedback.success ? 'success' : 'error'}
-                showIcon
-                style={{ marginBottom: 16 }}
-                message={
-                  testFeedback.responseTimeMs != null
-                    ? `${testFeedback.message} (${testFeedback.responseTimeMs}ms)`
-                    : testFeedback.message
-                }
-              />
+                        <div>
+                          <label className={styles.formLabel}>
+                            <span>识别模型</span>
+                            <span className={styles.mutedLabel}>
+                              {selectedPreset.category === 'custom' ? '必填' : '推荐已预填'}
+                            </span>
+                          </label>
+                          <input
+                            className={`mono ${styles.inputText}`}
+                            type="text"
+                            value={model}
+                            onChange={(e) => setModel(e.target.value)}
+                            placeholder={selectedPreset.default_model || '例如 vendor/vision-pro'}
+                            data-testid="model-input"
+                          />
+                          {selectedPreset.models.length > 0 && (
+                            <div className={styles.modelChips}>
+                              {selectedPreset.models.slice(0, 4).map((m) => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  className={`mono ${styles.modelChip} ${
+                                    model === m.id ? styles.modelChipActive : ''
+                                  }`}
+                                  onClick={() => handlePickModelChip(m.id, m.vision)}
+                                >
+                                  {m.id}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className={styles.visionRow}>
+                        <div>
+                          <div className={styles.visionLabel}>启用视觉看图识别（Vision）</div>
+                          <div className={styles.visionSub}>
+                            开启后将发票图像送入多模态模型交叉核验；纯文本模型建议关闭
+                          </div>
+                        </div>
+                        <Switch
+                          checked={supportsVision}
+                          onChange={(checked) => setSupportsVision(checked)}
+                          checkedChildren="开启看图"
+                          unCheckedChildren="仅文本"
+                          data-testid="supports-vision-switch"
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        className={styles.advancedToggle}
+                        onClick={() => setShowAdvanced((prev) => !prev)}
+                        data-testid="toggle-advanced-btn"
+                      >
+                        {showAdvanced
+                          ? '▾ 收起高级选项'
+                          : '▸ 高级选项（自定义 Base URL / 管理员令牌 LLM_CONFIG_TOKEN）'}
+                      </button>
+
+                      {showAdvanced && (
+                        <div className={styles.formGrid2}>
+                          <div>
+                            <label className={styles.formLabel}>
+                              <span>自定义 API 地址 (Base URL)</span>
+                            </label>
+                            <input
+                              className={`mono ${styles.inputText}`}
+                              type="text"
+                              value={baseUrl}
+                              onChange={(e) => setBaseUrl(e.target.value)}
+                              placeholder={selectedPreset.base_url || 'https://api.example.com/v1'}
+                              data-testid="base-url-input"
+                            />
+                          </div>
+                          <div>
+                            <label className={styles.formLabel}>
+                              <span>管理员令牌 (可选)</span>
+                            </label>
+                            <input
+                              className={`mono ${styles.inputText}`}
+                              type="password"
+                              value={configToken}
+                              onChange={(e) => setConfigToken(e.target.value)}
+                              placeholder="LLM_CONFIG_TOKEN"
+                              data-testid="config-token-input"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Fixed Footer (always visible in viewport) */}
+        <div className={styles.footer} data-testid="settings-modal-footer">
+          <div className={styles.feedbackSlot} data-testid="test-result-slot">
+            {testFeedback.state === 'testing' && (
+              <span className={styles.fbInfo}>◌ {testFeedback.message}</span>
             )}
+            {testFeedback.state === 'success' && (
+              <span className={styles.fbSuccess}>
+                ✓ {testFeedback.message}
+                {testFeedback.responseTimeMs != null ? ` · ${testFeedback.responseTimeMs}ms` : ''}
+              </span>
+            )}
+            {testFeedback.state === 'error' && (
+              <span className={styles.fbError}>
+                ✕ {testFeedback.message}
+                {testFeedback.responseTimeMs != null ? ` · ${testFeedback.responseTimeMs}ms` : ''}
+              </span>
+            )}
+            {testFeedback.state === 'idle' && (
+              <span className={styles.fbMuted}>{testFeedback.message}</span>
+            )}
+          </div>
 
-            <Form.Item style={{ marginBottom: 0, marginTop: 20 }}>
-              <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
-                <Button onClick={onClose}>取消</Button>
-                <Button
-                  onClick={handleTestConfig}
-                  loading={testingConfig}
-                  data-testid="test-config-btn"
-                >
-                  测试连通性
-                </Button>
-                <Button
-                  type="primary"
-                  onClick={handleConfigure}
-                  loading={configuring}
-                  data-testid="save-config-btn"
-                >
-                  保存配置
-                </Button>
-              </Space>
-            </Form.Item>
-          </Form>
-        </>
-      )}
-    </Modal>
+          <div className={styles.footerActions}>
+            <button type="button" className={styles.btn} onClick={onClose}>
+              取消
+            </button>
+            {selectedProvider !== OFFLINE_ID && (
+              <button
+                type="button"
+                className={styles.btn}
+                onClick={() => void handleTestConnection()}
+                disabled={testFeedback.state === 'testing' || loading}
+                data-testid="test-config-btn"
+              >
+                {testFeedback.state === 'testing' ? '测试中...' : '测试连接'}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`${styles.btn} ${styles.btnPrimary}`}
+              onClick={() => void handleSave()}
+              disabled={saving || loading}
+              data-testid="save-config-btn"
+            >
+              {saving ? '保存中...' : '保存并启用'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
-
-export default LLMConfigModal;

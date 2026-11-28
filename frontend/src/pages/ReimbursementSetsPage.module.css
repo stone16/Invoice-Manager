@@ -1,61 +1,54 @@
 .pageContainer {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-xl);
+  gap: 14px;
+  min-width: 0;
 }
 
 .pageHeader {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
-  padding-bottom: var(--spacing-xl);
-  border-bottom: 1px solid var(--border);
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
 }
 
-.headerContent {
+.headerLeft {
   display: flex;
-  flex-direction: column;
-  gap: var(--spacing-sm);
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
 }
 
 .pageTitle {
-  font-family: var(--font-primary);
-  font-size: 32px;
-  font-weight: var(--font-weight-semibold);
-  color: var(--foreground);
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
   margin: 0;
-  line-height: var(--line-height-tight);
+  white-space: nowrap;
 }
 
-.pageSubtitle {
-  font-family: var(--font-secondary);
-  font-size: var(--font-size-base);
-  color: var(--muted-foreground);
-  margin: 0;
-}
-
-.primaryButton {
-  background-color: var(--black-primary);
-  color: var(--background);
-  border: none;
-}
-
-.primaryButton:hover {
-  background-color: #1a1a1a !important;
-  color: var(--background) !important;
+.headerMeta {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .workspace {
   display: grid;
-  grid-template-columns: 320px minmax(0, 1fr);
-  gap: var(--spacing-xl);
+  grid-template-columns: 288px minmax(0, 1fr);
+  gap: 16px;
   align-items: start;
 }
 
 .setListPanel {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-base);
-  background: var(--background);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 
@@ -63,11 +56,25 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-  font-weight: var(--font-weight-semibold);
-  font-size: var(--font-size-base);
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--bg-table-head);
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.panelCount {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.centerPad {
+  padding: 32px 16px;
+  text-align: center;
 }
 
 .setList {
@@ -76,13 +83,15 @@
 }
 
 .setCard {
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--border);
-  cursor: pointer;
-  transition: background-color var(--transition-fast);
-  text-align: left;
-  background: var(--background);
+  padding: 13px 14px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
   border-left: 3px solid transparent;
+  cursor: pointer;
+  text-align: left;
+  background: var(--bg-surface);
+  width: 100%;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .setCard:last-child {
@@ -90,140 +99,193 @@
 }
 
 .setCard:hover {
-  background: var(--surface);
+  background: var(--bg-hover);
 }
 
 .setCardActive {
-  background: var(--surface);
-  border-left-color: var(--black-primary);
+  background: var(--bg-subtle);
+  border-left-color: var(--brand-seal);
 }
 
 .setCardTitle {
-  font-size: var(--font-size-base);
-  font-weight: var(--font-weight-semibold);
-  color: var(--foreground);
-  margin-bottom: 6px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  margin-bottom: 6px;
+}
+
+.setName {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.countPill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .setCardMeta {
   display: flex;
   justify-content: space-between;
-  font-size: var(--font-size-xs);
-  color: var(--muted-foreground);
-  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 3px;
 }
 
 .setCardAmount {
-  font-weight: var(--font-weight-semibold);
-  color: var(--foreground);
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.setCardSeal {
+  color: var(--brand-seal-text);
+}
+
+.setCardTime {
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .detailPanel {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-lg);
+  gap: 14px;
+  min-width: 0;
 }
 
 .detailCard {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-base);
-  background: var(--background);
-  padding: var(--spacing-xl);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  padding: 16px 18px;
 }
 
 .detailHeader {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: var(--spacing-base);
+  gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: var(--spacing-lg);
+  margin-bottom: 14px;
 }
 
 .detailTitle {
-  margin: 0 0 6px 0;
-  font-size: var(--font-size-xl);
-  font-weight: var(--font-weight-semibold);
-  color: var(--foreground);
+  margin: 0 0 4px;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--text-primary);
 }
 
 .detailDesc {
   margin: 0;
-  color: var(--muted-foreground);
-  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 .summaryStrip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--spacing-md);
-  margin-bottom: var(--spacing-lg);
+  gap: 10px;
+  margin-bottom: 14px;
 }
 
 .summaryMetric {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-base);
-  padding: 12px 14px;
-  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  background: var(--bg-canvas);
 }
 
 .summaryLabel {
-  font-size: var(--font-size-xs);
-  color: var(--muted-foreground);
-  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 3px;
 }
 
 .summaryValue {
-  font-size: var(--font-size-lg);
-  font-weight: var(--font-weight-semibold);
-  color: var(--foreground);
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.valueSeal {
+  color: var(--brand-seal-text);
 }
 
 .exportBar {
   display: flex;
-  gap: var(--spacing-md);
+  gap: 10px;
   flex-wrap: wrap;
   align-items: center;
-  padding-top: var(--spacing-md);
-  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .issueList {
-  margin: 8px 0 0 0;
+  margin: 8px 0 0;
   padding-left: 18px;
 }
 
 .issueItem {
   margin-bottom: 6px;
   line-height: 1.5;
+  font-size: 12px;
 }
 
 .issueSuggestion {
-  color: var(--muted-foreground);
-  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  font-size: 12px;
   margin-left: 6px;
 }
 
 .tableContainer {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-base);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
   overflow: hidden;
-  background: var(--background);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.linkBtn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--brand-seal-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.linkBtn:hover {
+  text-decoration: underline;
+}
+
+.reimbMini {
+  font-size: 11px;
+  color: var(--brand-seal-text);
+  font-weight: 500;
 }
 
 .emptyPane {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-base);
-  background: var(--background);
-  padding: 64px 24px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  padding: 56px 24px;
   text-align: center;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 1120px) {
   .workspace {
     grid-template-columns: 1fr;
   }

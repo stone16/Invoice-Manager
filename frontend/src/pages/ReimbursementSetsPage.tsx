@@ -52,7 +52,7 @@ const formatCurrency = (val: number | string | null | undefined): string => {
   if (val == null || val === '') return '-';
   const num = Number(val);
   if (Number.isNaN(num)) return String(val);
-  return `¥${num.toFixed(2)}`;
+  return '¥' + num.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 
 function ReimbursementSetsPage() {
@@ -70,18 +70,15 @@ function ReimbursementSetsPage() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<'excel' | 'pdf' | 'zip' | null>(null);
 
-  // Race-condition guards for async detail fetch and membership mutations
   const selectedSetIdRef = useRef<number | null>(selectedSetId);
   const detailSeqRef = useRef(0);
   selectedSetIdRef.current = selectedSetId;
 
-  // Create / edit modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [editingSet, setEditingSet] = useState<ReimbursementSetSummary | null>(null);
   const [savingSet, setSavingSet] = useState(false);
   const [form] = Form.useForm();
 
-  // Export error modal state (409 / 413 / 422)
   const [exportError, setExportError] = useState<ReimbursementExportError | null>(null);
 
   const fetchDetail = useCallback(async (setId: number) => {
@@ -109,6 +106,7 @@ function ReimbursementSetsPage() {
       try {
         const data = await listReimbursementSets();
         setSets(data);
+        window.dispatchEvent(new Event('invoice:refresh-shell'));
         if (options?.preserveCurrent) {
           const currentId = selectedSetIdRef.current;
           if (currentId !== null && !data.some((s) => s.id === currentId)) {
@@ -161,7 +159,6 @@ function ReimbursementSetsPage() {
       setSearchParams({ setId: String(selectedSetId) }, { replace: true });
       void fetchDetail(selectedSetId);
     } else {
-      // Invalidate any in-flight detail fetch when deselected
       detailSeqRef.current += 1;
       setLoadingDetail(false);
     }
@@ -211,9 +208,7 @@ function ReimbursementSetsPage() {
         setDetail(created);
       }
     } catch (error) {
-      if (error && typeof error === 'object' && 'errorFields' in error) {
-        return;
-      }
+      if (error && typeof error === 'object' && 'errorFields' in error) return;
       message.error(extractApiErrorMessage(error, '保存报销集失败'));
     } finally {
       setSavingSet(false);
@@ -294,61 +289,72 @@ function ReimbursementSetsPage() {
     {
       title: '序号',
       key: 'seq',
-      width: 68,
+      width: 56,
       align: 'center',
-      render: (_val, _record, index) => index + 1,
+      render: (_val, _record, index) => <span className="mono">{index + 1}</span>,
     },
     {
-      title: '发票号码',
+      title: '完整 20 位发票号码',
       dataIndex: 'invoice_number',
       key: 'invoice_number',
-      width: 210,
+      width: 224,
       render: (val: string | null, record) => (
-        <Button
-          type="link"
-          style={{ padding: 0 }}
+        <button
+          type="button"
+          className={`mono ${styles.linkBtn}`}
           onClick={() => navigate(`/invoices/${record.invoice_id}`)}
         >
           {val || record.file_name}
-        </Button>
+        </button>
       ),
     },
     {
       title: '开票日期',
       dataIndex: 'issue_date',
       key: 'issue_date',
-      width: 120,
-      render: (val: string | null) => (
-        <span style={{ whiteSpace: 'nowrap' }}>{val || '-'}</span>
-      ),
+      width: 112,
+      render: (val: string | null) => <span className="mono">{val || '-'}</span>,
     },
     {
       title: '销售方',
       dataIndex: 'seller_name',
       key: 'seller_name',
-      width: 200,
       ellipsis: true,
       render: (val: string | null) => val || '-',
     },
     {
-      title: '价税合计',
+      title: '票面 / 实报',
       dataIndex: 'total_with_tax',
       key: 'total_with_tax',
-      width: 120,
+      width: 136,
       align: 'right',
-      render: (val) => formatCurrency(val),
+      render: (val, record) => {
+        const wt = Number(val ?? 0);
+        const reimb =
+          record.reimbursable_amount != null ? Number(record.reimbursable_amount) : wt;
+        const hasDiff = Math.abs(reimb - wt) > 0.01;
+        return (
+          <div className="tabular">
+            <div style={{ fontWeight: 600 }}>{formatCurrency(wt)}</div>
+            {hasDiff && (
+              <div className={styles.reimbMini}>实报 {formatCurrency(reimb)}</div>
+            )}
+          </div>
+        );
+      },
     },
     {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 90,
-      render: (status: string) => <Tag>{status}</Tag>,
+      width: 84,
+      render: (status: string) => <Tag style={{ marginRight: 0 }}>{status}</Tag>,
     },
     {
       title: '操作',
       key: 'actions',
-      width: 170,
+      width: 146,
+      align: 'right',
       render: (_, record, index) => (
         <Space size={4}>
           <Tooltip title="上移">
@@ -382,14 +388,18 @@ function ReimbursementSetsPage() {
     },
   ];
 
+  const faceTotal = Number(detail?.total_with_tax ?? 0);
+  const reimbTotal = Number(detail?.total_reimbursable ?? detail?.total_with_tax ?? 0);
+  const diffTotal = Math.max(0, faceTotal - reimbTotal);
+
   return (
     <div className={styles.pageContainer}>
-      <div className={styles.pageHeader}>
-        <div className={styles.headerContent}>
+      <header className={styles.pageHeader}>
+        <div className={styles.headerLeft}>
           <h1 className={styles.pageTitle}>报销集</h1>
-          <p className={styles.pageSubtitle}>
-            组合多张发票进行统一查重校验，一键导出 3-Sheet 报销单 Excel、合并 PDF 与完整 ZIP 资料包
-          </p>
+          <span className={styles.headerMeta}>
+            统一查重校验 · 3-Sheet 报销单 Excel · 合并 PDF · 完整 ZIP
+          </span>
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => void handleRefresh()}>
@@ -398,28 +408,29 @@ function ReimbursementSetsPage() {
           <Button
             type="primary"
             icon={<PlusOutlined />}
-            className={styles.primaryButton}
             onClick={openCreateModal}
+            data-testid="create-reimb-set-btn"
           >
             新建报销集
           </Button>
         </Space>
-      </div>
+      </header>
 
       <div className={styles.workspace}>
         {/* Left List */}
         <section className={styles.setListPanel}>
           <div className={styles.panelHeader}>
-            <span>已有报销集（{sets.length}）</span>
+            <span>已有报销集</span>
+            <span className={`mono ${styles.panelCount}`}>{sets.length}</span>
           </div>
           {loadingList ? (
-            <div style={{ padding: 32, textAlign: 'center' }}>
+            <div className={styles.centerPad}>
               <Spin />
             </div>
           ) : sets.length === 0 ? (
-            <div style={{ padding: 32 }}>
+            <div className={styles.centerPad}>
               <Empty description="暂无报销集" image={Empty.PRESENTED_IMAGE_SIMPLE}>
-                <Button type="primary" className={styles.primaryButton} onClick={openCreateModal}>
+                <Button type="primary" onClick={openCreateModal}>
                   新建第一个报销集
                 </Button>
               </Empty>
@@ -428,6 +439,9 @@ function ReimbursementSetsPage() {
             <div className={styles.setList}>
               {sets.map((item) => {
                 const active = item.id === selectedSetId;
+                const itemReimb = item.total_reimbursable ?? item.total_with_tax;
+                const hasCut =
+                  Math.abs(Number(itemReimb ?? 0) - Number(item.total_with_tax ?? 0)) > 0.01;
                 return (
                   <button
                     key={item.id}
@@ -436,17 +450,21 @@ function ReimbursementSetsPage() {
                     onClick={() => setSelectedSetId(item.id)}
                   >
                     <div className={styles.setCardTitle}>
-                      <span>{item.name}</span>
-                      <Tag>{item.item_count} 张</Tag>
+                      <span className={styles.setName}>{item.name}</span>
+                      <span className={`tabular ${styles.countPill}`}>{item.item_count} 张</span>
                     </div>
                     <div className={styles.setCardMeta}>
-                      <span>价税合计</span>
-                      <span className={styles.setCardAmount}>
-                        {formatCurrency(item.total_with_tax)}
+                      <span>{hasCut ? '核定实报' : '价税合计'}</span>
+                      <span
+                        className={`tabular ${styles.setCardAmount} ${
+                          hasCut ? styles.setCardSeal : ''
+                        }`}
+                      >
+                        {formatCurrency(itemReimb)}
                       </span>
                     </div>
-                    <div className={styles.setCardMeta}>
-                      <span>创建于 {dayjs(item.created_at).format('YYYY-MM-DD HH:mm')}</span>
+                    <div className={styles.setCardTime}>
+                      更新于 {dayjs(item.updated_at || item.created_at).format('YYYY-MM-DD HH:mm')}
                     </div>
                   </button>
                 );
@@ -463,7 +481,7 @@ function ReimbursementSetsPage() {
             </div>
           ) : !detail ? (
             <div className={styles.emptyPane}>
-              <Empty description="请选择左侧报销集，或在发票列表勾选发票批量创建报销集" />
+              <Empty description="请选择左侧报销集，或在发票工作台勾选发票批量创建报销集" />
             </div>
           ) : (
             <>
@@ -493,33 +511,46 @@ function ReimbursementSetsPage() {
                   </Space>
                 </div>
 
+                {/* Symmetric 4-Cell Summary Strip */}
                 <div className={styles.summaryStrip}>
                   <div className={styles.summaryMetric}>
                     <div className={styles.summaryLabel}>单据张数</div>
-                    <div className={styles.summaryValue}>{detail.item_count} 张</div>
+                    <div className={`tabular ${styles.summaryValue}`}>{detail.item_count} 张</div>
                   </div>
                   <div className={styles.summaryMetric}>
-                    <div className={styles.summaryLabel}>价税合计</div>
-                    <div className={styles.summaryValue}>
-                      {formatCurrency(detail.total_with_tax)}
+                    <div className={styles.summaryLabel}>票面价税合计</div>
+                    <div className={`tabular ${styles.summaryValue}`}>
+                      {formatCurrency(faceTotal)}
                     </div>
                   </div>
                   <div className={styles.summaryMetric}>
-                    <div className={styles.summaryLabel}>阻断错误</div>
+                    <div className={styles.summaryLabel}>核定实报合计</div>
                     <div
-                      className={styles.summaryValue}
-                      style={{ color: detail.error_count > 0 ? 'var(--error-dark)' : 'var(--success-dark)' }}
+                      className={`tabular ${styles.summaryValue} ${
+                        diffTotal > 0.01 ? styles.valueSeal : ''
+                      }`}
                     >
-                      {detail.error_count} 项
+                      {formatCurrency(reimbTotal)}
                     </div>
                   </div>
                   <div className={styles.summaryMetric}>
-                    <div className={styles.summaryLabel}>风险预警</div>
+                    <div className={styles.summaryLabel}>校验状态</div>
                     <div
-                      className={styles.summaryValue}
-                      style={{ color: detail.warning_count > 0 ? 'var(--warning-dark)' : 'var(--foreground)' }}
+                      className={`tabular ${styles.summaryValue}`}
+                      style={{
+                        color:
+                          detail.error_count > 0
+                            ? 'var(--status-danger-text)'
+                            : detail.warning_count > 0
+                              ? 'var(--status-warn-text)'
+                              : 'var(--status-success-text)',
+                      }}
                     >
-                      {detail.warning_count} 项
+                      {detail.error_count > 0
+                        ? `${detail.error_count} 阻断`
+                        : detail.warning_count > 0
+                          ? `${detail.warning_count} 预警`
+                          : '全部通过'}
                     </div>
                   </div>
                 </div>
@@ -527,11 +558,11 @@ function ReimbursementSetsPage() {
                 <div className={styles.exportBar}>
                   <Button
                     type="primary"
-                    className={styles.primaryButton}
                     icon={<FileExcelOutlined />}
                     loading={exportingFormat === 'excel'}
                     disabled={detail.item_count === 0}
                     onClick={() => handleExport('excel')}
+                    data-testid="export-set-excel-btn"
                   >
                     导出报销单 Excel
                   </Button>
@@ -540,6 +571,7 @@ function ReimbursementSetsPage() {
                     loading={exportingFormat === 'pdf'}
                     disabled={detail.item_count === 0}
                     onClick={() => handleExport('pdf')}
+                    data-testid="export-set-pdf-btn"
                   >
                     导出合并 PDF
                   </Button>
@@ -548,16 +580,16 @@ function ReimbursementSetsPage() {
                     loading={exportingFormat === 'zip'}
                     disabled={detail.item_count === 0}
                     onClick={() => handleExport('zip')}
+                    data-testid="export-set-zip-btn"
                   >
                     打包下载 ZIP
                   </Button>
                   <Button type="link" onClick={() => navigate('/')}>
-                    前往发票列表继续挑票
+                    前往工作台挑票 →
                   </Button>
                 </div>
               </div>
 
-              {/* Validation Summary Alerts */}
               {detail.item_count > 0 && errorIssues.length === 0 && warningIssues.length === 0 && (
                 <Alert
                   type="success"
@@ -608,15 +640,14 @@ function ReimbursementSetsPage() {
                 />
               )}
 
-              {/* Ordered Member Table */}
               <div className={styles.tableContainer}>
                 <Table
                   rowKey="invoice_id"
                   columns={columns}
                   dataSource={detail.items}
                   pagination={false}
-                  scroll={{ x: 960 }}
-                  locale={{ emptyText: '当前报销集暂无发票，请前往「发票列表」勾选发票后加入' }}
+                  size="small"
+                  locale={{ emptyText: '当前报销集暂无发票，请前往「发票工作台」勾选发票后加入' }}
                 />
               </div>
             </>
@@ -640,7 +671,7 @@ function ReimbursementSetsPage() {
             label="报销集名称"
             rules={[{ required: true, message: '请输入报销集名称' }]}
           >
-            <Input placeholder="例如：2026-05 差旅报销" maxLength={200} />
+            <Input placeholder="例如：2026-11 华东客户拜访" maxLength={200} />
           </Form.Item>
           <Form.Item name="description" label="备注说明（可选）">
             <Input.TextArea rows={3} placeholder="可填写项目名称、报销周期等说明" maxLength={2000} />
