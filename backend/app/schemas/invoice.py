@@ -48,6 +48,7 @@ class InvoiceResponse(InvoiceBase):
     file_type: str
     status: InvoiceStatus
     owner: Optional[str] = None
+    duplicate_warning: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -153,6 +154,7 @@ class UploadResponse(BaseModel):
     file_name: str
     status: str
     message: str
+    duplicate_warning: Optional[str] = None
 
 
 class ResolveDiffRequest(BaseModel):

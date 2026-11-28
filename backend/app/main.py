@@ -6,7 +6,7 @@ from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
 
 from app.config import get_settings
-from app.routers import health, invoices, settings as settings_router
+from app.routers import health, invoices, reimbursement_sets, settings as settings_router
 from app.rate_limit import limiter
 
 settings = get_settings()
@@ -40,12 +40,18 @@ app.add_middleware(
 # Include routers
 app.include_router(health.router, prefix="/api", tags=["Health"])
 app.include_router(invoices.router, prefix="/api/invoices", tags=["Invoices"])
+app.include_router(
+    reimbursement_sets.router,
+    prefix="/api/reimbursement-sets",
+    tags=["Reimbursement Sets"],
+)
 app.include_router(settings_router.router, prefix="/api/settings", tags=["Settings"])
 
 
 @app.on_event("startup")
 async def startup():
     from app.database import engine, Base
+    from app.models import reimbursement_set as _reimbursement_set  # noqa: F401
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 

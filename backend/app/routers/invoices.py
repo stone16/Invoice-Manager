@@ -16,6 +16,10 @@ from app.schemas.invoice import (
 )
 from app.config import get_settings
 from app.services.audit_service import log_audit_no_commit, get_client_info
+from app.services.reimbursement_service import (
+    compute_duplicate_warnings_for_invoices,
+    detect_upload_duplicate_warning,
+)
 from app.rate_limit import limiter
 
 settings = get_settings()
@@ -60,6 +64,8 @@ async def upload_invoices(
     results = []
     invoice_ids_to_process = []
     client_info = get_client_info(request)
+    batch_seen_hashes: dict[str, str] = {}
+    batch_seen_numbers: dict[str, str] = {}
 
     for file in files:
         # Validate file type
@@ -85,6 +91,16 @@ async def upload_invoices(
                 message=f"文件过大，最大支持 {settings.max_file_size // 1024 // 1024}MB"
             ))
             continue
+
+        # Non-blocking duplicate detection (20-digit invoice number or identical SHA-256)
+        duplicate_warning = await detect_upload_duplicate_warning(
+            db=db,
+            content=content,
+            file_type=ext,
+            batch_seen_hashes=batch_seen_hashes,
+            batch_seen_numbers=batch_seen_numbers,
+            current_file_name=file.filename or "unknown",
+        )
 
         # Create invoice record with UPLOADED status (not yet processed)
         invoice = Invoice(
@@ -113,7 +129,8 @@ async def upload_invoices(
             id=invoice.id,
             file_name=invoice.file_name,
             status="success",
-            message="上传成功，等待解析"
+            message="上传成功，等待解析",
+            duplicate_warning=duplicate_warning,
         ))
 
     await db.commit()
@@ -260,9 +277,16 @@ async def list_invoices(
 
     result = await db.execute(query)
     invoices = result.scalars().all()
+    dup_warnings = await compute_duplicate_warnings_for_invoices(db, invoices)
+
+    items = []
+    for inv in invoices:
+        resp = InvoiceResponse.model_validate(inv)
+        resp.duplicate_warning = dup_warnings.get(inv.id)
+        items.append(resp)
 
     return InvoiceListResponse(
-        items=[InvoiceResponse.model_validate(inv) for inv in invoices],
+        items=items,
         total=total,
         page=page,
         page_size=page_size
@@ -329,6 +353,8 @@ async def get_invoice(
     diff_result = await db.execute(diff_query)
     diffs = diff_result.scalars().all()
 
+    dup_warnings = await compute_duplicate_warnings_for_invoices(db, [invoice])
+
     # Build response dict from invoice to avoid lazy loading issues
     invoice_dict = {
         "id": invoice.id,
@@ -336,6 +362,7 @@ async def get_invoice(
         "file_type": invoice.file_type,
         "status": invoice.status,
         "owner": invoice.owner,
+        "duplicate_warning": dup_warnings.get(invoice.id),
         "invoice_number": invoice.invoice_number,
         "issue_date": invoice.issue_date,
         "buyer_name": invoice.buyer_name,

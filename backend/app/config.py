@@ -95,6 +95,10 @@ class Settings(BaseSettings):
     max_file_size: int = 10 * 1024 * 1024  # 10MB
     allowed_extensions: list[str] = ["pdf", "jpg", "jpeg", "png"]
 
+    # Reimbursement bundle export safety limits
+    reimbursement_export_max_items: int = 200
+    reimbursement_export_max_bytes: int = 200 * 1024 * 1024  # 200MB
+
     # Parallel processing settings
     # Separate pools for OCR and LLM to maximize throughput
     # OCR is CPU-bound (image processing), limit based on available cores
