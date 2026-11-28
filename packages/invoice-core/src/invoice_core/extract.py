@@ -32,9 +32,9 @@ class FieldExtractor:
         # Format is typically *类别*商品名称, we want to capture "类别*商品名称"
         # Example: *家具*办公椅 → captures "家具*办公椅"
         'item_name': r'\*([^*\n]+(?:\*[^*\n]+)*)',
-        'total_with_tax': r'(?:小写|价税合计)[）)（(]*\s*[¥￥]\s*([\d,.]+)',
-        'amount': r'(?:合\s*计|金\s*额)\s*[¥￥]?\s*([\d,.]+)',
-        'tax_amount': r'(?:税\s*额\s*[¥￥]?\s*([\d,.]+)|[¥￥]\s*[\d,.]+\s*[¥￥]\s*([\d,.]+))',
+        'total_with_tax': r'(?:小写|价税合计)[）)（(]*\s*((?:[-－−]\s*)?[¥￥]\s*(?:[-－−]\s*)?\d[\d,.]*)',
+        'amount': r'(?:合\s*计|金\s*额)\s*((?:[-－−]\s*)?[¥￥]?\s*(?:[-－−]\s*)?\d[\d,.]*)',
+        'tax_amount': r'(?:税\s*额\s*((?:[-－−]\s*)?[¥￥]?\s*(?:[-－−]\s*)?\d[\d,.]*)|(?:[-－−]\s*)?[¥￥]\s*(?:[-－−]\s*)?\d[\d,.]*\s*((?:[-－−]\s*)?[¥￥]\s*(?:[-－−]\s*)?\d[\d,.]*))',
         'tax_rate': r'(?:税率[/／征收率]*[：:]?\s*|金额\n)(\d+%?|免税)',
     }
 
@@ -44,8 +44,8 @@ class FieldExtractor:
         'issue_date': r'(?:Date|Invoice\s+Date)[:\s]+([A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})',
         'buyer_name': r'Bill\s*To[:\s]*\n(?:.*\n)*?([A-Za-z][A-Za-z0-9\s]+?)(?:\n\d|\n[A-Z][a-z])',
         'seller_name': r'INVOICE\n#[^\n]+\n([A-Za-z][A-Za-z\s]+)',
-        'total_with_tax': r'(?:Total|Balance\s+Due|Amount\s+Due)[:\s]*\$?\s*([\d,.]+)',
-        'amount': r'(?:Subtotal)[:\s]*\$?\s*([\d,.]+)',
+        'total_with_tax': r'(?:Total|Balance\s+Due|Amount\s+Due)[:\s]*((?:[-－−]\s*)?\$?\s*(?:[-－−]\s*)?\d[\d,.]*)',
+        'amount': r'(?:Subtotal)[:\s]*((?:[-－−]\s*)?\$?\s*(?:[-－−]\s*)?\d[\d,.]*)',
     }
 
     def _is_chinese_invoice(self, text: str) -> bool:
@@ -609,12 +609,14 @@ class FieldExtractor:
         return date_str
 
     def _parse_currency(self, currency_str: str) -> Optional[str]:
-        """Parse currency string, return as string to preserve precision."""
+        """Parse currency string, return as string to preserve precision and sign."""
         if not currency_str:
             return None
 
-        # Remove currency symbols and formatting
-        cleaned = re.sub(r'[$¥￥,\s]', '', currency_str)
+        # Normalize full-width/Unicode minus signs to ASCII '-'
+        normalized = currency_str.replace("－", "-").replace("−", "-")
+        # Remove currency symbols, thousand separators, and whitespace
+        cleaned = re.sub(r'[$¥￥,\s]', '', normalized)
 
         try:
             float(cleaned)

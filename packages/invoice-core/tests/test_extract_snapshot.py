@@ -168,8 +168,8 @@ def test_extract_cn_fallback_no_labels_snapshot():
     }
 
 
-def test_extract_cn_red_invoice_preserves_c1ca829_behavior():
-    """M2-0 is a pure move: negative amount handling remains untouched until M2-C."""
+def test_extract_cn_red_invoice_preserves_negative_amounts():
+    """M2-C: red-ink negative invoice amounts retain their leading minus sign."""
     text = (
         "电子发票（普通发票）\n"
         f"发票号码：{SYNTH_INV_NUM_1}\n"
@@ -188,9 +188,9 @@ def test_extract_cn_red_invoice_preserves_c1ca829_behavior():
         "seller_name": "示例卖方有限公司",
         "seller_tax_id": None,
         "item_name": None,
-        "total_with_tax": None,
-        "amount": None,
-        "tax_amount": None,
+        "total_with_tax": "-106.00",
+        "amount": "-100.00",
+        "tax_amount": "-6.00",
         "tax_rate": None,
     }
 
