@@ -44,6 +44,7 @@ class ReimbursementSetSummaryResponse(BaseModel):
     total_amount: Decimal = Decimal("0.00")
     total_tax: Decimal = Decimal("0.00")
     total_with_tax: Decimal = Decimal("0.00")
+    total_reimbursable: Decimal = Decimal("0.00")
     created_at: datetime
     updated_at: datetime
 
@@ -63,6 +64,8 @@ class ReimbursementSetItemResponse(BaseModel):
     amount: Optional[Decimal] = None
     tax_amount: Optional[Decimal] = None
     total_with_tax: Optional[Decimal] = None
+    reimbursable_amount: Optional[Decimal] = None
+    reimbursement_note: Optional[str] = None
     status: InvoiceStatus
 
 

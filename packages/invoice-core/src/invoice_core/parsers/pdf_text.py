@@ -60,6 +60,141 @@ def extract_pdf_text_layer(pdf_data: bytes) -> tuple[str, bool]:
         return "", False
 
 
+def _clamp01(value: float) -> float:
+    return round(max(0.0, min(1.0, value)), 4)
+
+
+def extract_pdf_field_bboxes(
+    pdf_data: bytes,
+    fields: dict[str, Optional[str]],
+) -> dict[str, list[float]]:
+    """Best-effort extraction of normalized [x0, y0, x1, y1] (0..1) bounding boxes on page 1.
+
+    Uses pdfplumber word coordinates when an embedded text layer is present.
+    Returns an empty dict when coordinates cannot be reliably extracted.
+    """
+    if not pdf_data or not fields:
+        return {}
+
+    target_keys = (
+        "invoice_number",
+        "issue_date",
+        "buyer_name",
+        "buyer_tax_id",
+        "seller_name",
+        "seller_tax_id",
+        "item_name",
+        "amount",
+        "tax_amount",
+        "total_with_tax",
+    )
+
+    try:
+        import pdfplumber
+
+        with pdfplumber.open(BytesIO(pdf_data)) as pdf:
+            if not pdf.pages:
+                return {}
+            page = pdf.pages[0]
+            width = float(page.width or 0)
+            height = float(page.height or 0)
+            if width <= 0 or height <= 0:
+                return {}
+
+            words = page.extract_words(keep_blank_chars=False, use_text_flow=False) or []
+            if not words:
+                return {}
+
+            # Group words into visual lines (tolerance ~4pt on top coordinate)
+            sorted_words = sorted(words, key=lambda w: (round(float(w["top"]) / 4), float(w["x0"])))
+            lines: list[dict] = []
+            for w in sorted_words:
+                top = float(w["top"])
+                bottom = float(w["bottom"])
+                x0 = float(w["x0"])
+                x1 = float(w["x1"])
+                txt = str(w.get("text") or "").strip()
+                if not txt:
+                    continue
+                if lines and abs(lines[-1]["top"] - top) <= 4.5 and x0 >= lines[-1]["x1"] - 6:
+                    # Only merge horizontally nearby words into the same segment (avoid spanning buyer+seller columns)
+                    if x0 - lines[-1]["x1"] <= width * 0.08:
+                        lines[-1]["text"] += txt
+                        lines[-1]["x1"] = max(lines[-1]["x1"], x1)
+                        lines[-1]["top"] = min(lines[-1]["top"], top)
+                        lines[-1]["bottom"] = max(lines[-1]["bottom"], bottom)
+                        continue
+                lines.append({"text": txt, "x0": x0, "top": top, "x1": x1, "bottom": bottom})
+
+            def _normalize_search(raw: str) -> str:
+                return re.sub(r"[\s¥￥,，:：]+", "", raw).lower()
+
+            def _candidates(key: str, raw_val: str) -> list[str]:
+                val = raw_val.strip()
+                if not val:
+                    return []
+                cands = [_normalize_search(val)]
+                if key == "issue_date" and re.match(r"^\d{4}-\d{2}-\d{2}$", val):
+                    y, m, d = val.split("-")
+                    cands.append(f"{y}年{m}月{d}日")
+                    cands.append(f"{y}年{int(m)}月{int(d)}日")
+                if key in ("amount", "tax_amount", "total_with_tax"):
+                    try:
+                        num = float(val.replace(",", "").replace("¥", "").replace("￥", ""))
+                        cands.append(f"{num:.2f}")
+                    except ValueError:
+                        pass
+                if key == "item_name" and len(cands[0]) > 10:
+                    cands.append(cands[0][:10])
+                return [c for c in dict.fromkeys(cands) if len(c) >= 2]
+
+            bboxes: dict[str, list[float]] = {}
+            for key in target_keys:
+                raw_val = fields.get(key)
+                if raw_val is None:
+                    continue
+                val_str = str(raw_val).strip()
+                if not val_str:
+                    continue
+                cands = _candidates(key, val_str)
+                if not cands:
+                    continue
+
+                matched_box = None
+                # Prefer exact/substring match in compact line segments first
+                for seg in lines:
+                    norm_seg = _normalize_search(seg["text"])
+                    if any(c in norm_seg for c in cands):
+                        # Disambiguate buyer vs seller if both halves contain similar label
+                        if key in ("buyer_name", "buyer_tax_id") and seg["x0"] > width * 0.55:
+                            continue
+                        if key in ("seller_name", "seller_tax_id") and seg["x1"] < width * 0.45:
+                            continue
+                        matched_box = seg
+                        break
+
+                if matched_box is None:
+                    # Fallback without side preference
+                    for seg in lines:
+                        norm_seg = _normalize_search(seg["text"])
+                        if any(c in norm_seg for c in cands):
+                            matched_box = seg
+                            break
+
+                if matched_box is not None:
+                    bboxes[key] = [
+                        _clamp01(matched_box["x0"] / width),
+                        _clamp01(matched_box["top"] / height),
+                        _clamp01(matched_box["x1"] / width),
+                        _clamp01(matched_box["bottom"] / height),
+                    ]
+
+            return bboxes
+    except Exception as e:
+        logger.debug("PDF field bbox extraction skipped: %s", e)
+        return {}
+
+
 def render_pdf_pages(
     pdf_data: bytes,
     dpi: int = 300,

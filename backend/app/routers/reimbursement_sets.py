@@ -98,6 +98,8 @@ def _snapshot_to_detail_response(snapshot: SetSnapshot) -> ReimbursementSetDetai
             amount=member.invoice.amount,
             tax_amount=member.invoice.tax_amount,
             total_with_tax=member.invoice.total_with_tax,
+            reimbursable_amount=member.invoice.reimbursable_amount,
+            reimbursement_note=member.invoice.reimbursement_note,
             status=member.invoice.status,
         )
         for member in snapshot.members
@@ -123,6 +125,7 @@ def _snapshot_to_detail_response(snapshot: SetSnapshot) -> ReimbursementSetDetai
         total_amount=snapshot.total_amount,
         total_tax=snapshot.total_tax,
         total_with_tax=snapshot.total_with_tax,
+        total_reimbursable=snapshot.total_reimbursable,
         created_at=rset.created_at,
         updated_at=rset.updated_at,
         items=items,
@@ -245,25 +248,30 @@ async def list_reimbursement_sets(db: AsyncSession = Depends(get_db)):
                 func.coalesce(func.sum(Invoice.amount), 0).label("total_amount"),
                 func.coalesce(func.sum(Invoice.tax_amount), 0).label("total_tax"),
                 func.coalesce(func.sum(Invoice.total_with_tax), 0).label("total_with_tax"),
+                func.coalesce(
+                    func.sum(func.coalesce(Invoice.reimbursable_amount, Invoice.total_with_tax)),
+                    0,
+                ).label("total_reimbursable"),
             )
             .join(Invoice, Invoice.id == ReimbursementSetItem.invoice_id)
             .group_by(ReimbursementSetItem.set_id)
         )
     ).all()
-    stats_map: Dict[int, tuple[int, Decimal, Decimal, Decimal]] = {
+    stats_map: Dict[int, tuple[int, Decimal, Decimal, Decimal, Decimal]] = {
         row.set_id: (
             int(row.item_count or 0),
             Decimal(str(row.total_amount or 0)),
             Decimal(str(row.total_tax or 0)),
             Decimal(str(row.total_with_tax or 0)),
+            Decimal(str(row.total_reimbursable or 0)),
         )
         for row in agg_rows
     }
 
     results: List[ReimbursementSetSummaryResponse] = []
     for rset in sets:
-        cnt, total_amt, total_tax, total_wt = stats_map.get(
-            rset.id, (0, Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
+        cnt, total_amt, total_tax, total_wt, total_reimb = stats_map.get(
+            rset.id, (0, Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
         )
         results.append(
             ReimbursementSetSummaryResponse(
@@ -274,6 +282,7 @@ async def list_reimbursement_sets(db: AsyncSession = Depends(get_db)):
                 total_amount=total_amt,
                 total_tax=total_tax,
                 total_with_tax=total_wt,
+                total_reimbursable=total_reimb,
                 created_at=rset.created_at,
                 updated_at=rset.updated_at,
             )
@@ -376,6 +385,7 @@ async def update_reimbursement_set(
         total_amount=snapshot.total_amount,
         total_tax=snapshot.total_tax,
         total_with_tax=snapshot.total_with_tax,
+        total_reimbursable=snapshot.total_reimbursable,
         created_at=rset.created_at,
         updated_at=rset.updated_at,
     )

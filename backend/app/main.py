@@ -50,10 +50,8 @@ app.include_router(settings_router.router, prefix="/api/settings", tags=["Settin
 
 @app.on_event("startup")
 async def startup():
-    from app.database import engine, Base
-    from app.models import reimbursement_set as _reimbursement_set  # noqa: F401
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    from app.database import init_db
+    await init_db()
 
 
 def mount_spa(target_app: FastAPI, static_dir: Path) -> None:

@@ -11,7 +11,7 @@ from app.models.invoice import Invoice, OcrResult, LlmResult, ParsingDiff, Invoi
 from app.services.ocr_service import get_ocr_service, get_field_extractor
 from app.services.llm_service import get_llm_service
 from app.config import get_settings
-from invoice_core.parsers.pdf_text import render_pdf_pages
+from invoice_core.parsers.pdf_text import extract_pdf_field_bboxes, render_pdf_pages
 from invoice_core.reconcile import (
     COMPARABLE_FIELDS,
     NUMERIC_FIELDS,
@@ -233,6 +233,20 @@ async def process_invoice(invoice_id: int, db: AsyncSession) -> bool:
 
         # Update invoice with final data
         _update_invoice_from_fields(invoice, final_fields)
+
+        # Extract normalized field bounding boxes for spatial proofreading on PDF invoices
+        if invoice.file_type == 'pdf' and invoice.file_data:
+            try:
+                bboxes = await loop.run_in_executor(
+                    _ocr_executor,
+                    extract_pdf_field_bboxes,
+                    invoice.file_data,
+                    final_fields,
+                )
+                if bboxes:
+                    invoice.field_bboxes = bboxes
+            except Exception as bbox_err:
+                logger.debug(f"Skipping bbox extraction for invoice {invoice_id}: {bbox_err}")
 
         # Set status based on whether review is needed
         # Check for conflicts in diffs

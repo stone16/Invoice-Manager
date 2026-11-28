@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Optional, List
+from typing import Dict, Optional, List
 from pydantic import BaseModel, Field
 from enum import Enum
 
@@ -31,6 +31,8 @@ class InvoiceBase(BaseModel):
     amount: Optional[Decimal] = Field(None, description="金额")
     tax_rate: Optional[str] = Field(None, description="税率")
     tax_amount: Optional[Decimal] = Field(None, description="税额")
+    reimbursable_amount: Optional[Decimal] = Field(None, description="核定实报金额")
+    reimbursement_note: Optional[str] = Field(None, description="实报核减说明")
 
 
 class InvoiceCreate(InvoiceBase):
@@ -40,6 +42,7 @@ class InvoiceCreate(InvoiceBase):
 class InvoiceUpdate(InvoiceBase):
     status: Optional[InvoiceStatus] = None
     owner: Optional[str] = None
+    field_bboxes: Optional[Dict[str, List[float]]] = None
 
 
 class InvoiceResponse(InvoiceBase):
@@ -48,6 +51,11 @@ class InvoiceResponse(InvoiceBase):
     file_type: str
     status: InvoiceStatus
     owner: Optional[str] = None
+    field_bboxes: Optional[Dict[str, List[float]]] = None
+    category: Optional[str] = None
+    reimbursement_set_id: Optional[int] = None
+    reimbursement_set_name: Optional[str] = None
+    unresolved_diff_count: int = 0
     duplicate_warning: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -142,11 +150,36 @@ class BatchDeleteRequest(BaseModel):
     invoice_ids: List[int] = Field(..., description="要删除的发票ID列表")
 
 
+class CategoryBreakdownItem(BaseModel):
+    category: str
+    count: int
+    amount: Decimal
+    total_with_tax: Decimal
+
+
+class TaxRateBreakdownItem(BaseModel):
+    tax_rate: str
+    count: int
+    tax_amount: Decimal
+
+
 class StatisticsResponse(BaseModel):
     count: int = Field(description="发票数量")
+    total_count: int = Field(0, description="筛选后总张数")
+    pending_count: int = Field(0, description="待校对/处理中张数")
+    confirmed_count: int = Field(0, description="已确认/待报销张数")
+    reimbursed_count: int = Field(0, description="已报销张数")
+    duplicate_count: int = Field(0, description="疑似重复张数")
     total_amount: Decimal = Field(description="金额合计")
     total_tax: Decimal = Field(description="税额合计")
     total_with_tax: Decimal = Field(description="价税合计")
+    total_reimbursable: Decimal = Field(Decimal("0.00"), description="核定实报合计")
+    status_breakdown: Dict[str, int] = Field(default_factory=dict, description="状态分布")
+    category_breakdown: List[CategoryBreakdownItem] = Field(default_factory=list, description="费用科目分布")
+    tax_rate_breakdown: List[TaxRateBreakdownItem] = Field(default_factory=list, description="税率结构分布")
+    buyers: List[str] = Field(default_factory=list, description="购买方抬头列表")
+    owners: List[str] = Field(default_factory=list, description="归属人列表")
+    global_counts: Dict[str, int] = Field(default_factory=dict, description="全局快捷状态计数")
 
 
 class UploadResponse(BaseModel):

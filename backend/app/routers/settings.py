@@ -346,6 +346,30 @@ async def configure_llm(
         raise HTTPException(status_code=500, detail="配置失败，请检查配置参数是否正确") from e
 
 
+@router.post("/llm/disable", response_model=LLMConfigResponse)
+async def disable_llm(
+    x_llm_config_token: Optional[str] = Header(default=None, alias="X-LLM-Config-Token"),
+    authorization: Optional[str] = Header(default=None),
+):
+    """Switch active recognition engine to pure local OCR offline mode and persist."""
+    _require_llm_config_token(
+        app_config.get_settings().llm_config_token,
+        x_llm_config_token,
+        authorization,
+    )
+    env_updates = {"LLM_PROVIDER": "ocr_only"}
+    for key, value in env_updates.items():
+        os.environ[key] = value
+    _update_env_file(env_updates)
+    app_config.clear_settings_cache()
+    reset_llm_service()
+    return LLMConfigResponse(
+        success=True,
+        message="已切换为纯本地 OCR 离线模式",
+        provider="ocr_only",
+    )
+
+
 @router.post("/llm/test")
 async def test_llm_connection():
     """Test the current saved LLM configuration with a simple request."""

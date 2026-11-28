@@ -3,7 +3,7 @@ from decimal import Decimal
 from enum import Enum
 from sqlalchemy import (
     Column, Integer, String, DateTime, Date, Numeric,
-    Text, LargeBinary, ForeignKey, Enum as SQLEnum
+    Text, LargeBinary, ForeignKey, Enum as SQLEnum, JSON
 )
 from sqlalchemy.orm import relationship
 
@@ -51,6 +51,11 @@ class Invoice(Base):
     amount = Column(Numeric(12, 2), nullable=True)  # 金额(不含税)
     tax_rate = Column(String(20), nullable=True)  # 税率
     tax_amount = Column(Numeric(12, 2), nullable=True)  # 税额
+
+    # Reimbursement adjustment & spatial proofreading bounding boxes (backward-compatible nullable)
+    reimbursable_amount = Column(Numeric(12, 2), nullable=True)  # 核定实报金额
+    reimbursement_note = Column(Text, nullable=True)  # 实报核减说明
+    field_bboxes = Column(JSON, nullable=True)  # 字段归一化坐标框 {field: [x0, y0, x1, y1]}
 
     # Status management
     status = Column(SQLEnum(InvoiceStatus), default=InvoiceStatus.PENDING, nullable=False)

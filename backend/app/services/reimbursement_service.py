@@ -52,6 +52,7 @@ class SetSnapshot:
     total_amount: Decimal
     total_tax: Decimal
     total_with_tax: Decimal
+    total_reimbursable: Decimal
     total_bytes: int
 
 
@@ -437,11 +438,16 @@ def _invoice_to_record(member: SetMemberRow) -> InvoiceRecord:
         tax_amount=Decimal(inv.tax_amount) if inv.tax_amount is not None else None,
         tax_rate=inv.tax_rate,
         total_with_tax=Decimal(inv.total_with_tax) if inv.total_with_tax is not None else None,
-        reimbursable_amount=Decimal(inv.total_with_tax) if inv.total_with_tax is not None else None,
+        reimbursable_amount=(
+            Decimal(inv.reimbursable_amount)
+            if inv.reimbursable_amount is not None
+            else (Decimal(inv.total_with_tax) if inv.total_with_tax is not None else None)
+        ),
         file_name=inv.file_name,
         file_format=(inv.file_type or "").upper(),
         file_sha256=member.file_sha256,
         raw_text=member.raw_text,
+        remarks=inv.reimbursement_note,
         invoice_id=inv.id,
         has_ocr_text=has_ocr_text,
     )
@@ -580,6 +586,7 @@ async def load_set_snapshot(
     total_amount = Decimal("0.00")
     total_tax = Decimal("0.00")
     total_with_tax = Decimal("0.00")
+    total_reimbursable = Decimal("0.00")
     total_bytes = 0
 
     for seq_idx, row in enumerate(rows, start=1):
@@ -608,9 +615,14 @@ async def load_set_snapshot(
         records.append(_invoice_to_record(member))
         total_amount += Decimal(invoice.amount) if invoice.amount is not None else Decimal("0.00")
         total_tax += Decimal(invoice.tax_amount) if invoice.tax_amount is not None else Decimal("0.00")
-        total_with_tax += (
-            Decimal(invoice.total_with_tax) if invoice.total_with_tax is not None else Decimal("0.00")
+        inv_total = Decimal(invoice.total_with_tax) if invoice.total_with_tax is not None else Decimal("0.00")
+        total_with_tax += inv_total
+        inv_reimb = (
+            Decimal(invoice.reimbursable_amount)
+            if invoice.reimbursable_amount is not None
+            else inv_total
         )
+        total_reimbursable += inv_reimb
         total_bytes += file_size
 
     member_invoice_ids = [m.invoice.id for m in members]
@@ -625,6 +637,7 @@ async def load_set_snapshot(
         total_amount=total_amount,
         total_tax=total_tax,
         total_with_tax=total_with_tax,
+        total_reimbursable=total_reimbursable,
         total_bytes=total_bytes,
     )
 

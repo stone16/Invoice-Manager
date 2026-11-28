@@ -178,7 +178,10 @@ class Settings(BaseSettings):
     def get_active_llm_provider(self) -> Optional[str]:
         """Get the canonical active LLM provider based on configuration."""
         if self.llm_provider:
-            return resolve_provider_id(self.llm_provider)
+            resolved = resolve_provider_id(self.llm_provider)
+            if resolved in ("ocr_only", "none", "off", "disabled"):
+                return None
+            return resolved
 
         # Auto-detect based on available API keys (preserve historical priority order first)
         priority_order = (
