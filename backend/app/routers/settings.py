@@ -2,6 +2,7 @@
 
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Optional, List
 from pydantic import BaseModel
@@ -16,22 +17,20 @@ def _update_env_file(updates: dict[str, str]) -> None:
     """Update .env file with new key-value pairs.
 
     Preserves existing entries and comments, updates existing keys,
-    and appends new keys at the end.
+    and appends new keys at the end. Writes atomically with 0o600 permissions.
     """
-    env_path = Path(app_config.get_env_file_path())
+    for key, value in updates.items():
+        if "\r" in key or "\n" in key or "\r" in value or "\n" in value:
+            raise ValueError("Environment entries must not contain newline characters")
+
+    env_path = Path(app_config.get_env_file_path()).expanduser()
     env_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Read existing content
     existing_lines = []
-    existing_keys = set()
     if env_path.exists():
         with open(env_path, "r", encoding="utf-8") as f:
             for line in f:
-                stripped = line.strip()
-                # Track existing keys (ignore comments and empty lines)
-                if stripped and not stripped.startswith("#") and "=" in stripped:
-                    key = stripped.split("=", 1)[0].strip()
-                    existing_keys.add(key)
                 existing_lines.append(line)
 
     # Update existing lines or mark keys as handled
@@ -53,11 +52,34 @@ def _update_env_file(updates: dict[str, str]) -> None:
     # Append new keys that weren't in the file
     for key, value in updates.items():
         if key not in updated_keys:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] = new_lines[-1] + "\n"
             new_lines.append(f"{key}={value}\n")
 
-    # Write back
-    with open(env_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
+    # Atomically write back with 0o600 permissions
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=env_path.parent,
+            prefix=".env.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.writelines(new_lines)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, env_path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
     logger.info(f"Updated .env file ({env_path}) with keys: {list(updates.keys())}")
 
@@ -186,6 +208,10 @@ async def configure_llm(
         x_llm_config_token,
         authorization,
     )
+
+    for value in (request.provider, request.api_key, request.model, request.base_url):
+        if value is not None and ("\r" in value or "\n" in value):
+            raise HTTPException(status_code=400, detail="配置项不能包含换行符")
 
     if provider not in PROVIDERS:
         raise HTTPException(

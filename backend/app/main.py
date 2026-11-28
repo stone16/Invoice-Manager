@@ -50,22 +50,35 @@ async def startup():
         await conn.run_sync(Base.metadata.create_all)
 
 
-STATIC_DIR = (Path(__file__).resolve().parent.parent / "static").resolve()
-
-if STATIC_DIR.is_dir():
-    assets_dir = STATIC_DIR / "assets"
+def mount_spa(target_app: FastAPI, static_dir: Path) -> None:
+    """Mount built SPA static assets and catch-all fallback on target_app."""
+    resolved_static_dir = static_dir.resolve()
+    assets_dir = resolved_static_dir / "assets"
     if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+        target_app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
-    @app.get("/{full_path:path}", include_in_schema=False)
+    @target_app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
         if full_path == "api" or full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not Found")
         if full_path:
-            candidate = (STATIC_DIR / full_path).resolve()
-            if STATIC_DIR in candidate.parents and candidate.is_file():
+            try:
+                candidate = (resolved_static_dir / full_path).resolve()
+                is_safe_file = (
+                    resolved_static_dir in candidate.parents
+                    and candidate.is_file()
+                )
+            except (ValueError, OSError):
+                raise HTTPException(status_code=404, detail="Not Found")
+            if is_safe_file:
                 return FileResponse(candidate)
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(resolved_static_dir / "index.html")
+
+
+STATIC_DIR = (Path(__file__).resolve().parent.parent / "static").resolve()
+
+if STATIC_DIR.is_dir():
+    mount_spa(app, STATIC_DIR)
 else:
     @app.get("/")
     async def root():
