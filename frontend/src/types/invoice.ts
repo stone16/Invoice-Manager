@@ -115,20 +115,47 @@ export interface UploadResponse {
 }
 
 // LLM Configuration Types
+export interface PresetModelInfo {
+  id: string;
+  name: string;
+  vision: boolean;
+}
+
+export interface ProviderPresetInfo {
+  id: string;
+  name: string;
+  category: 'recommended' | 'domestic' | 'global' | 'custom' | string;
+  protocol: 'openai_compatible' | 'anthropic' | string;
+  base_url: string;
+  docs_url: string;
+  default_model: string;
+  models: PresetModelInfo[];
+  supports_vision: boolean;
+  recommended: boolean;
+  description?: string;
+}
+
 export interface LLMProviderInfo {
   name: string;
   display_name: string;
   is_configured: boolean;
   model: string | null;
   base_url: string | null;
+  category?: string | null;
+  supports_vision?: boolean | null;
+  docs_url?: string | null;
 }
 
 export interface LLMStatusResponse {
   is_configured: boolean;
   active_provider: string | null;
   active_provider_display: string | null;
+  active_model?: string | null;
+  active_base_url?: string | null;
+  supports_vision?: boolean;
   configured_providers: string[];
   available_providers: LLMProviderInfo[];
+  presets?: ProviderPresetInfo[];
 }
 
 export interface LLMConfigRequest {
@@ -136,6 +163,15 @@ export interface LLMConfigRequest {
   api_key: string;
   model?: string;
   base_url?: string;
+  supports_vision?: boolean;
+}
+
+export interface LLMConfigTestRequest {
+  provider: string;
+  api_key: string;
+  model?: string;
+  base_url?: string;
+  supports_vision?: boolean;
 }
 
 export interface LLMConfigResponse {

@@ -237,6 +237,7 @@ docker compose up -d --build
 | API 文档 | `http://<IP>:15173/docs` | `http://localhost:18080/docs` | Swagger UI |
 | 后端直连 | （同源 `/api`） | `http://localhost:18080` | 开发调试用 REST API |
 
+<!-- recommended-provider -->
 ### 配置 LLM | Configure LLM
 
 系统支持 **6 种 LLM 提供商**，可在界面中实时切换：
