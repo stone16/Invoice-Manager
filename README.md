@@ -1,475 +1,157 @@
 <div align="center">
 
-# Invoice Manager 🧾
+# Invoice Manager
 
-### AI-Powered Chinese Invoice Recognition with Dual-Source Verification
-### AI驱动的中文发票识别系统 · OCR+LLM双源验证
+**开源自部署的中国数电发票 / 增值税电子发票识别、查重与报销单生成工作台**
 
-**v0.3.0** | Latest Release: 2026-01-24
+一款面向个人报销、小微企业财务与 NAS 玩家的开源发票管理工具：本地 PaddleOCR + AI 视觉大模型（Vision LLM）双引擎交叉核验，20 位全电票号防重，一键导出标准财务报销单 Excel、合并打印 PDF 与归档原件 ZIP。
 
-[![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.109-009688.svg)](https://fastapi.tiangolo.com/)
-[![React](https://img.shields.io/badge/React-18.2-61DAFB.svg)](https://reactjs.org/)
-[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)](https://www.docker.com/)
-[![PaddleOCR](https://img.shields.io/badge/PaddleOCR-2.7-0052CC.svg)](https://github.com/PaddlePaddle/PaddleOCR)
+[![Version](https://img.shields.io/badge/Release-v0.4.0-C2271D.svg)](https://github.com/stone16/Invoice-Manager/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-16A34A.svg)](LICENSE)
+[![GHCR Multi-Arch](https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2496ED.svg)](https://github.com/stone16/Invoice-Manager/pkgs/container/invoice-manager)
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB.svg)](https://www.python.org/)
+[![React 18](https://img.shields.io/badge/React-18-61DAFB.svg)](https://react.dev/)
 
-**[English](#-highlights) | [简体中文](#-亮点)**
+[核心功能](#核心功能一览) · [NAS Docker 3 步部署](#nas-3-步免构建部署) · [模型与离线模式](#4-国内主流模型直连与纯离线模式) · [本地测试与开发](#本地测试与端到端试跑) · [路线图](#路线图)
+
+</div>
 
 <br/>
 
-> 🎯 **不只是OCR，是让AI帮你双重检查每一张发票**
->
-> 传统OCR识别率只有70-80%，商业方案价格昂贵。Invoice Manager 使用 **OCR + LLM 双源验证**，
-> 让两个AI互相校验，准确率大幅提升，而且完全免费开源！
-
-</div>
-
----
-
-## ✨ Highlights
-
-- **🔍 Dual-Source Verification** - OCR + LLM double-check every field, conflicts auto-flagged for review
-- **🤖 Multi-LLM Support** - GPT-4o / Claude / Gemini / Qwen / DeepSeek / Zhipu GLM
-- **🇨🇳 Chinese Invoice Optimized** - PaddleOCR + custom prompts for VAT invoices (增值税发票)
-- **⚡ Parallel Processing** - OCR and LLM run simultaneously for faster results
-- **🐳 One-Click Deploy** - Docker Compose, ready in 3 minutes
-- **🔒 Privacy First** - Self-hosted, your data never leaves your server
-
-## ✨ 亮点
-
-- **🔍 双源验证** - OCR + LLM 双重识别，字段冲突自动标记待审核
-- **🤖 多模型支持** - 支持 GPT-4o / Claude / Gemini / 通义千问 / DeepSeek / 智谱GLM
-- **🇨🇳 中文发票优化** - PaddleOCR 深度优化 + 增值税发票专用提示词
-- **⚡ 并行处理** - OCR 和 LLM 同时运行，识别更快
-- **🐳 一键部署** - Docker Compose 启动，3分钟搞定
-- **🔒 数据安全** - 本地私有部署，数据不离开服务器
-
----
-
-## 📦 版本更新 | Changelog
-
-### v0.3.0 (2026-01-24) - UI 全面改版 | UI Redesign
-
-**🎨 全新设计系统 | New Design System**
-- 采用 Swiss Clean Web Dashboard 设计风格，专业简洁
-- 全新配色方案：朱红色品牌色 (#E42313) + 清爽白灰色调
-- 字体升级：Space Grotesk (标题) + Inter (正文)
-- 统一的圆角、边框、间距设计规范
-
-**🧩 新增组件 | New Components**
-- **Sidebar 侧边栏导航** - 替代顶部导航，提供更清晰的页面结构
-- **MetricCard 统计卡片** - 发票列表页顶部显示关键统计数据
-- **StatusTag 状态标签** - 统一的状态展示组件 (待审核/处理中/已确认等)
-- **ControlBar 控制栏** - 搜索、筛选、操作按钮的统一布局
-
-**📄 页面重构 | Page Redesign**
-- **发票列表页** - 全新布局，新增4个统计卡片展示发票数量、金额合计、税额合计、价税合计
-- **发票详情页** - 双栏布局 (数据卡片 + PDF预览)，**OCR vs LLM 差异可视化高亮** (红色背景标记不匹配字段)
-- **上传页面** - 简洁的拖拽上传区域，品牌化设计
-
-**✨ 关键 UX 改进 | Key UX Improvements**
-- **差异可视化** - OCR 与 LLM 识别结果对比表，不匹配字段自动红色高亮
-- **匹配计数器** - "X/Y 字段匹配" 直观显示识别一致性
-- **状态图标** - ✓/✗ 图标快速识别匹配状态
-- **更好的层级** - 卡片式设计，信息分组更清晰
-
-**⚙️ 后端增强 | Backend Improvements**
-- OpenRouter 模型支持 - 接入更多最新 AI 模型
-- 审计日志 - 记录关键操作
-- 速率限制 - 防止 API 滥用
-- OCR 服务优化 - 更好的中文发票识别
-- 改进的 LLM 提示词 - 更精准的发票信息提取
-
-**🎯 设计文件 | Design Files**
-- 新增 `docs/invoice-manager.pen` - 完整的 UI 设计稿 (Pencil 格式)
-- 新增 `docs/UI_REDESIGN.md` - 设计规范文档
-
----
-
-### v0.2.0 - 多LLM支持 + 双源验证
-
-- 支持 6 种 LLM 提供商 (OpenAI, Anthropic, Google, 阿里云, DeepSeek, 智谱)
-- OCR + LLM 双源验证机制
-- 冲突检测与人工复核流程
-
-### v0.1.0 - 基础版本
-
-- PaddleOCR 中文发票识别
-- 基础的发票管理 CRUD
-- Docker 一键部署
-
----
-
-## 🖼️ 截图预览 | Screenshots
-
-<div align="center">
-
-### 发票详情 & OCR vs LLM 比对 | Invoice Detail & Dual-Source Comparison
-
-![Invoice Detail](docs/images/invoice-detail.png)
-
-*左侧：发票基础信息和原始文件预览 | 下方：OCR与LLM识别结果对比，可一键选择或自定义*
-
-</div>
-
-**截图亮点 | Screenshot Highlights:**
-- 📋 **发票信息卡片** - 清晰展示所有提取字段
-- 📄 **原始文件预览** - PDF/图片内嵌预览，无需下载
-- ⚖️ **OCR vs LLM 比对表** - 并排显示两种识别结果
-- 🏷️ **状态标签** - 已解决/待确认，一目了然
-- 🖱️ **一键选择** - 点击"选择"采用该结果，或"自定义"手动输入
-
----
-
-### 列表页面
-
-![Invoice List](docs/images/invoice-list.png)
-
-### 上传页面
-
-![Invoice Upload](docs/images/invoice-upload.png)
-
-## 🎯 解决的问题 | Problem Solved
-
 <table>
-<tr>
-<td width="50%">
-
-### 😫 传统方式的痛点
-
-- ❌ 手动录入发票信息，费时费力
-- ❌ 单一OCR识别率不够高（70-80%）
-- ❌ 商业方案价格昂贵（按张收费）
-- ❌ 现有开源方案功能单一
-- ❌ 数据上传第三方，隐私风险
-
-</td>
-<td width="50%">
-
-### 😊 Invoice Manager 的解决方案
-
-- ✅ 自动识别，批量上传处理
-- ✅ 双源验证，准确率显著提升
-- ✅ 完全免费，MIT 开源协议
-- ✅ 全流程管理，从识别到报销
-- ✅ 本地部署，数据完全可控
-
-</td>
-</tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/workbench-light.png" alt="Invoice Manager 印鉴账本日间工作台" />
+      <br/>
+      <sub><b>暖纸日间 · 印鉴账本</b>（清晰票据台账与实时汇总）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/workbench-dark.png" alt="Invoice Manager 暗房审票夜间工作台" />
+      <br/>
+      <sub><b>暗房夜间 · 暗房审票</b>（低眩光夜间核对模式）</sub>
+    </td>
+  </tr>
 </table>
 
 ---
 
-## 🏗️ 核心架构 | Architecture
+## 为什么做 Invoice Manager？
 
-```
-                              ┌─────────────────┐
-                              │   发票上传       │
-                              │  Invoice Upload  │
-                              └────────┬────────┘
-                                       │
-                    ┌──────────────────┼──────────────────┐
-                    │                  │                  │
-                    ▼                  │                  ▼
-           ┌───────────────┐           │         ┌───────────────┐
-           │   PaddleOCR   │           │         │   LLM Vision  │
-           │   中文OCR识别  │           │         │  GPT-4/Claude │
-           └───────┬───────┘           │         └───────┬───────┘
-                   │                   │                 │
-                   │         ┌────────────────┐          │
-                   └────────►│  智能比对引擎  │◄─────────┘
-                             │ Diff Engine   │
-                             └───────┬───────┘
-                                     │
-                    ┌────────────────┼────────────────┐
-                    ▼                                 ▼
-           ┌───────────────┐                 ┌───────────────┐
-           │   ✅ 匹配      │                 │   ⚠️ 冲突     │
-           │  自动确认      │                 │  人工复核     │
-           │  CONFIRMED    │                 │  REVIEWING    │
-           └───────────────┘                 └───────────────┘
-```
+月底整理报销最耗时的，从来不是存文件，而是**反复核对票号、金额、税额，排查重复报销，再手动做表贴票**。
 
-**Why Dual-Source Verification Works | 为什么双源验证更准确**
-
-| 场景 | 单一OCR | 单一LLM | 双源验证 |
-|-----|--------|---------|---------|
-| 模糊字符 | ❌ 可能误识别 | ✅ 理解上下文 | ✅ 互相校验 |
-| 非标准格式 | ❌ 正则失效 | ✅ 智能解析 | ✅ 双重保障 |
-| 金额数字 | ✅ 精确识别 | ⚠️ 可能幻觉 | ✅ 数值比对 |
-| 处理成本 | 💰 低 | 💰💰 高 | 💰 按需调用 |
+- **不想把公司和个人发票传到陌生云端**：纯自部署（Self-Hosted），跑在自己的 NAS 或电脑上，所有票据和原件留在本地数据库。
+- **不想被单一 OCR 错字坑到重做**：数电 PDF 直接无损读取矢量文字层；图片与扫描件支持本地 **PaddleOCR** + **AI 视觉大模型（Vision LLM）** 双引擎交叉校对，有差异直接标红定位。
+- **不想为了整理几十张发票去买按张计费的商业软件**：MIT 开源协议，不填 API Key 也能纯离线运行。
 
 ---
 
-## 🚀 快速开始 | Quick Start
+## 核心功能一览
 
-### 方式一：普通用户 / NAS 免构建部署（推荐）
+### 1. 印鉴账本 & 暗房审票双主题工作台
 
-无需克隆代码，无需手工创建 `.env`，直接拉取单镜像即可启动（支持 x86_64 与 ARM64）：
+- **20 位全电发票号完整展示**：不省略、不截断，支持按票号、销方、项目快速检索，配合 `⌘K` / `Ctrl+K` 快捷命令面板直达常用操作。
+- **单 / 多主体清晰切换**：按购买方抬头自动汇总，当前筛选范围内的票据数量、不含税金额、可抵扣税额、价税合计与费用科目 / 税率占比一目了然。
+- **勾选即批量处理**：列表中勾选多张票据后，表头直接切换为批量操作栏，可一键修改状态、归入报销集、重新识别、导出或删除。
+- **开箱即试**：首次打开空工作台时，可一键载入 **5 张合成演示发票**（覆盖双引擎差异、同票号重复、核定实报核减等典型场景），无需准备真实发票即可体验全流程。
+
+---
+
+### 2. 本地 OCR + AI 视觉双引擎空间对照校对
+
+<p align="center">
+  <img src="docs/assets/detail-proofread.png" alt="本地 OCR 与 AI 视觉双引擎空间对照校对" width="960" />
+</p>
+
+- **左右分栏原件直看**：右侧直接内联渲染高清 PDF / 图片原件，支持放大缩小、旋转、护眼反色与原件下载，告别切窗口对照。
+- **字段 ↔ 票面双向联动**：鼠标悬停或点击左侧任意差异字段，右侧原件自动在对应位置高亮红框提示，一眼确认是 OCR 误认还是模型看偏。
+- **一键裁决与手动兜底**：OCR 与 AI 识别不一致时自动标黄提醒，支持逐项点选采纳、整张「全部采纳 AI」，或直接手动输入正确值兜底。
+- **票面金额与核定实报分开记**：保留发票原始价税合计的同时，单独记录「核定实报金额」与超标核减备注（如住宿超标自理部分），财务审核与个人对账都不混淆。
+
+---
+
+### 3. 报销集与全流程防重导出
+
+<p align="center">
+  <img src="docs/assets/reimbursement-sets.png" alt="报销集管理与财务单据一键导出" width="960" />
+</p>
+
+- **精确发票查重，防重复报销**：基于 20 位全电发票号精确查重——同一张发票把 PDF 和截图混在一起上传也能准确拦截；对同日同金额同销方给出疑似重复提醒。
+- **红字 / 负数发票自动保留负号**：识别冲红发票时保留负数金额与税额，确保月度或批次汇总金额准确。
+- **按批次组建报销集**：按月度或出差项目把发票归集整理，导出前统一检查重复与异常项。
+- **财务可直接收单的三件套导出**：
+  - **3-Sheet 标准财务报销单 Excel**：包含汇总封面（自动转换人民币大写金额 + 申请人 / 部门审批 / 财务复核三栏签字区）、发票明细表与科目汇总表；
+  - **多页合并打印 PDF**：自动按报销集顺序合成为一份连续 PDF，直接送打；
+  - **规范命名原件 ZIP**：按统一命名规则打包所有原始发票文件，方便归档留存。
+
+---
+
+<!-- recommended-provider -->
+### 4. 国内主流模型直连与纯离线模式
+
+<p align="center">
+  <img src="docs/assets/settings-providers.png" alt="国内主流大模型直连与纯本地 OCR 离线模式配置" width="960" />
+</p>
+
+在界面左侧「引擎与设置」中随时切换识别方案，配置保存在持久化卷 `/data/.env`，更新容器不丢失：
+
+| 分组 | 支持的服务商 | 说明 |
+|---|---|---|
+| **国内直连常用** | **通义千问 DashScope**、**DeepSeek**、**智谱 GLM**、**Kimi / Moonshot**、**火山方舟豆包**、**硅基流动 SiliconFlow** | 人民币结算、直连低延迟，预填推荐视觉 / 文本模型 |
+| **海外与聚合** | **OpenAI (GPT)**、**Anthropic Claude**、**Google Gemini**、**OpenRouter** | 原生与 OpenAI 兼容协议直连，无需额外配置中转 |
+| **自定义兼容** | **自定义 OpenAI 兼容端点** | 支持本地 **Ollama**、自建 vLLM 或企业内部统一网关 |
+| **零成本离线** | **纯本地 OCR 模式（免费离线）** | 不填任何 API Key，数电 PDF 矢量提取 + 本地 PaddleOCR 识别，数据完全不出本机 |
+
+> 配置后可先点击「测试连接」验证 Key 与模型可用性，再保存启用；如果部署在多人共享的局域网 NAS 上，可通过环境变量 `LLM_CONFIG_TOKEN` 为模型配置加一层访问口令。
+
+---
+
+## NAS 3 步免构建部署
+
+面向 NAS 与个人服务器用户的标准部署方案：**单镜像、2 个容器（`app` + `db`）、仅暴露 1 个端口 `15173`**，原生提供 `linux/amd64` 与 `linux/arm64` 双架构镜像，已适配 **群晖 Synology、绿联 UGOS Pro、威联通 QNAP、飞牛 fnOS**。
+
+### 命令行 3 步启动（Linux / macOS / Windows / SSH 连 NAS）
 
 ```bash
-# 下载编排文件并启动（NAS 用户可直接复制 deploy/docker-compose.yml 到 Docker 项目面板）
+# 1. 下载生产编排文件
 curl -fsSLO https://raw.githubusercontent.com/stone16/Invoice-Manager/main/deploy/docker-compose.yml
+
+# 2. 后台拉取并启动服务（无需手建 .env，无需克隆源码）
 docker compose up -d
+
+# 3. 确认服务健康（返回 {"status":"ok",...} 即就绪）
+curl -fsS http://127.0.0.1:15173/api/health
 ```
 
-- 浏览器访问：`http://<设备或NAS的IP>:15173`（部署在 NAS 上请勿使用 `localhost`）
-- API 文档：`http://<设备或NAS的IP>:15173/docs`
-- 详细 NAS（绿联 / 群晖 / 威联通 / 飞牛 fnOS）图文步骤与 FAQ 请查看 **[`deploy/README.md`](deploy/README.md)**。
+### NAS 图形界面部署
 
-### 方式二：开发者源码启动
+直接复制 [`deploy/docker-compose.yml`](deploy/docker-compose.yml) 粘贴到 NAS 的 Docker Compose / 项目面板中点击部署即可。完整的群晖、绿联、威联通、飞牛图文步骤、数据卷升级与 FAQ 请查看 **[`deploy/README.md`](deploy/README.md)**。
+
+> **访问提示**：浏览器打开 `http://<NAS的IP>:15173`（例如 `http://192.168.1.100:15173`）。部署在 NAS 或远程服务器上时，**请务必将 `<NAS的IP>` 替换为设备实际局域网 IP 或域名，不要使用 `localhost`**。
+
+### 开发者源码启动
 
 ```bash
-# 1. 克隆项目 | Clone
 git clone https://github.com/stone16/Invoice-Manager.git
 cd Invoice-Manager
-
-# 2. 启动服务（无需提前创建 backend/.env，LLM 可在界面「设置」中配置）
 docker compose up -d --build
 ```
 
-### 访问地址 | Access URLs
-
-| 服务 | 单镜像 / NAS 部署 | 开发者源码模式 | 说明 |
-|-----|-----------------|--------------|------|
-| 前端界面 | `http://<IP>:15173` | `http://localhost:15173` | 主操作界面 |
-| API 文档 | `http://<IP>:15173/docs` | `http://localhost:18080/docs` | Swagger UI |
-| 后端直连 | （同源 `/api`） | `http://localhost:18080` | 开发调试用 REST API |
-
-<!-- recommended-provider -->
-### 配置 LLM | Configure LLM
-
-系统支持 **6 种 LLM 提供商**，可在界面中实时切换：
-
-| Provider | Models | 获取 API Key |
-|----------|--------|-------------|
-| OpenAI | GPT-4o, GPT-4o-mini | [platform.openai.com](https://platform.openai.com/) |
-| Anthropic | Claude 3.5 Sonnet, Claude 3 Opus | [console.anthropic.com](https://console.anthropic.com/) |
-| Google | Gemini 1.5 Pro, Gemini 1.5 Flash | [aistudio.google.com](https://aistudio.google.com/) |
-| 阿里云 | 通义千问 Qwen-VL | [dashscope.console.aliyun.com](https://dashscope.console.aliyun.com/) |
-| DeepSeek | DeepSeek-VL | [platform.deepseek.com](https://platform.deepseek.com/) |
-| 智谱 | GLM-4V | [open.bigmodel.cn](https://open.bigmodel.cn/) |
-
-> 💡 **提示**: 即使不配置LLM，系统也能正常运行（仅使用OCR）。配置LLM后可获得双源验证能力。
+| 服务 | NAS / 单镜像部署 | 开发者源码模式 |
+|---|---|---|
+| Web 界面 | `http://<NAS的IP>:15173` | `http://localhost:15173` |
+| API 文档（Swagger） | `http://<NAS的IP>:15173/docs` | `http://localhost:18080/docs` |
+| 健康检查 | `http://<NAS的IP>:15173/api/health` | `http://localhost:18080/api/health` |
 
 ---
 
-## 📋 功能特性 | Features
+## 本地测试与端到端试跑
 
-### 发票处理 | Invoice Processing
-
-| 功能 | 描述 |
-|-----|------|
-| 📤 批量上传 | 支持 PDF、JPG、PNG，单次多文件上传 |
-| 🔍 OCR识别 | PaddleOCR 中文优化，300DPI 高清识别 |
-| 🤖 LLM解析 | Vision 模型直接理解发票图像 |
-| ⚖️ 智能比对 | 自动对比OCR和LLM结果，标记差异 |
-| ✏️ 人工复核 | 冲突字段可视化，一键选择正确值 |
-| 📊 统计报表 | 金额汇总、税额统计、状态分布 |
-
-### 提取字段 | Extracted Fields
-
-```
-├── 基础信息
-│   ├── 发票号码 (invoice_number)
-│   ├── 开票日期 (issue_date)
-│   └── 项目名称 (item_name)
-│
-├── 购买方信息
-│   ├── 购买方名称 (buyer_name)
-│   └── 购买方税号 (buyer_tax_id)
-│
-├── 销售方信息
-│   ├── 销售方名称 (seller_name)
-│   └── 销售方税号 (seller_tax_id)
-│
-└── 金额信息
-    ├── 金额 (amount)
-    ├── 税率 (tax_rate)
-    ├── 税额 (tax_amount)
-    └── 价税合计 (total_with_tax)
-```
-
-### 状态流转 | Status Workflow
-
-```
-UPLOADED → PROCESSING → REVIEWING → CONFIRMED → REIMBURSED
-  上传       识别中       待审核       已确认       已报销
-                            ↓
-                      NOT_REIMBURSED
-                         未报销
-```
-
----
-
-## 📡 API 接口 | API Reference
-
-### 核心接口 | Core Endpoints
-
-```bash
-# 上传发票 | Upload Invoice
-POST /api/invoices/upload
-Content-Type: multipart/form-data
-
-# 获取列表 | Get List (with pagination & filters)
-GET /api/invoices?status=REVIEWING&owner=张三&page=1&page_size=20
-
-# 获取详情 | Get Detail (includes OCR, LLM, Diff results)
-GET /api/invoices/{id}
-
-# 更新信息 | Update Invoice
-PUT /api/invoices/{id}
-{
-  "invoice_number": "12345678",
-  "total_with_tax": "1000.00",
-  "status": "CONFIRMED"
-}
-
-# 重新处理 | Reprocess
-POST /api/invoices/{id}/process?use_ocr=true&use_llm=true
-
-# 批量操作 | Batch Operations
-POST /api/invoices/batch-update
-POST /api/invoices/batch-delete
-POST /api/invoices/batch-reprocess
-
-# 统计数据 | Statistics
-GET /api/invoices/statistics
-
-# LLM配置 | LLM Configuration
-GET  /api/settings/llm/status
-POST /api/settings/llm/configure
-POST /api/settings/llm/test
-```
-
-完整 API 文档请访问 http://localhost:18080/docs
-
----
-
-## 🗺️ 路线图 | Roadmap
-
-- [x] **v0.1** - 基础OCR识别 + 发票管理
-- [x] **v0.2** - 多LLM支持 + 双源验证
-- [x] **v0.3** - UI全面改版 + OpenRouter模型支持 ✨ **当前版本**
-- [ ] **v0.4** - 报表导出 (Excel/PDF)
-- [ ] **v0.5** - 多用户权限管理
-- [ ] **v0.6** - 发票真伪验证 (对接税务API)
-- [ ] **v0.7** - 移动端适配
-- [ ] **v1.0** - 企业级功能 (审批流程、ERP集成)
-
-欢迎提 Issue 告诉我们你最需要的功能！
-
----
-
-## 🛠️ 技术栈 | Tech Stack
-
-<table>
-<tr>
-<td align="center" width="50%">
-
-**Backend**
-
-![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-316192?style=for-the-badge&logo=postgresql&logoColor=white)
-
-- FastAPI 0.109 (Async REST API)
-- SQLAlchemy 2.0 + asyncpg (Async ORM)
-- PaddleOCR 2.7 (Chinese OCR)
-- Multi-LLM SDK Integration
-
-</td>
-<td align="center" width="50%">
-
-**Frontend**
-
-![React](https://img.shields.io/badge/React-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)
-![TypeScript](https://img.shields.io/badge/TypeScript-007ACC?style=for-the-badge&logo=typescript&logoColor=white)
-![Ant Design](https://img.shields.io/badge/Ant%20Design-0170FE?style=for-the-badge&logo=antdesign&logoColor=white)
-
-- React 18.2 + TypeScript
-- Vite 5.0 (Build Tool)
-- Ant Design 5.13 (UI Components)
-- CSS Modules + CSS Variables
-- Space Grotesk + Inter (Typography)
-- Axios (HTTP Client)
-
-</td>
-</tr>
-</table>
-
----
-
-## 📁 项目结构 | Project Structure
-
-```
-invoice_manager/
-├── backend/                    # FastAPI 后端
-│   ├── app/
-│   │   ├── models/            # SQLAlchemy 数据模型
-│   │   │   └── invoice.py     # Invoice, OcrResult, LlmResult, ParsingDiff
-│   │   ├── routers/           # API 路由
-│   │   │   ├── invoices.py    # 发票 CRUD + 处理
-│   │   │   └── settings.py    # LLM 配置
-│   │   ├── services/          # 业务逻辑
-│   │   │   ├── ocr_service.py # PaddleOCR 识别
-│   │   │   ├── llm_service.py # 多 LLM 调用
-│   │   │   └── invoice_service.py # 核心处理流程
-│   │   ├── schemas/           # Pydantic 数据验证
-│   │   ├── config.py          # 配置管理
-│   │   └── main.py            # 应用入口
-│   └── requirements.txt
-│
-├── frontend/                   # React 前端
-│   ├── src/
-│   │   ├── pages/             # 页面组件
-│   │   │   ├── UploadPage.tsx # 上传页面
-│   │   │   ├── InvoiceListPage.tsx # 列表页面
-│   │   │   └── InvoiceDetailPage.tsx # 详情页面
-│   │   ├── components/        # 通用组件
-│   │   │   ├── layout/        # 布局组件
-│   │   │   │   ├── MainLayout.tsx # 主布局 (侧边栏+内容)
-│   │   │   │   └── Sidebar.tsx    # 侧边导航栏
-│   │   │   ├── dashboard/     # 仪表盘组件
-│   │   │   │   ├── MetricCard.tsx # 统计卡片
-│   │   │   │   └── ControlBar.tsx # 控制栏
-│   │   │   └── StatusTag/     # 状态标签组件
-│   │   ├── styles/            # 全局样式
-│   │   │   ├── variables.css  # CSS 变量 (设计规范)
-│   │   │   ├── global.css     # 全局样式
-│   │   │   └── antd-overrides.css # Ant Design 覆盖
-│   │   ├── services/          # API 调用
-│   │   └── types/             # TypeScript 类型
-│   ├── package.json
-│   └── Dockerfile
-│
-├── docs/                       # 文档
-│   ├── images/                # 截图
-│   ├── invoice-manager.pen    # UI 设计稿 (Pencil)
-│   └── UI_REDESIGN.md         # 设计规范文档
-│
-├── deploy/                     # NAS / 免构建单镜像部署
-│   ├── docker-compose.yml     # 2 容器生产编排
-│   └── README.md              # NAS 中文部署指南与 FAQ
-│
-├── Dockerfile                  # 多阶段构建（web → backend → app）
-├── docker-compose.yml          # 开发者源码编排
-└── README.md
-```
-
----
-
-## 🧪 本地测试与端到端试跑 | Testing & Local E2E
-
-仓库测试分为 **L1 / L2 / L3** 三层，以下命令均在**仓库根目录**执行；全部使用 **100% 合成占位发票数据**，不依赖任何真实发票或第三方 LLM API Key。
+仓库测试分为 **L1 / L2 / L3** 三层，以下命令均在**仓库根目录**执行；全部使用 **100% 合成占位发票数据**，不依赖任何真实发票或第三方大模型 API Key。
 
 ### 当前已可测范围
 
-- **已覆盖**：`packages/invoice-core` 纯 Python 内核单测（L1）、`backend` 配置/路由/兼容层单测（L2）、以及单张合成电子发票的本地脚本与 Docker 全链路 HTTP 闭环（健康检查 → 上传 → 解析 → 查询 → CSV/Excel 导出，L3）。
-- **后续补齐**：`invoice-cli` 整文件夹批量查重、报销单生成与 A4 拼版测试将在后续里程碑补齐。
-
----
+- **已覆盖**：`packages/invoice-core` 纯 Python 内核单测（L1）、`backend` 接口/配置/报销集/安全边界单测（L2）、以及合成数电发票的本地脚本与 Docker 全链路 HTTP 闭环（健康检查 → 上传 → 解析 → 查询 → CSV / Excel 导出，L3）。
+- **后续补齐**：`invoice-cli` 命令行整文件夹批量查重与归档测试将在下一里程碑补齐。
 
 ### L1：纯 Python 内核单测（零 Docker / 零 DB / 零 PaddleOCR）
 
@@ -481,9 +163,7 @@ python3 -m venv /tmp/im-l1-venv
 /tmp/im-l1-venv/bin/pytest packages/invoice-core/tests -v
 ```
 
-预期输出摘要：`28 passed`（包含字段提取快照、LLM JSON 归一化、OCR/LLM 对账、PDF 文字层提取、PDFium 8 线程并发渲染，以及 AST/运行时重依赖守卫）。
-
----
+预期输出摘要：`90 passed`（覆盖字段提取、红字负数票据解析、AI JSON 归一化、双引擎对账、PDF 文本提取与并发渲染、查重与异常风控、3-Sheet Excel 与合并 PDF 导出，以及核心包轻量依赖隔离校验）。
 
 ### L2：后端单测与兼容层验证
 
@@ -496,7 +176,7 @@ docker build --target backend -t invoice-manager:local-test .
 docker run --rm invoice-manager:local-test python -m pytest -v
 ```
 
-预期输出摘要：`29 passed`（覆盖配置持久化与安全边界、SPA 路由、`/api/health` 503 降级、LLM 响应解析及 `backend` 对 `invoice_core` 的兼容重导出）。如需在同一镜像内复验内核单测，可追加：
+预期输出摘要：`67 passed`（覆盖配置持久化与密钥安全边界、11 个模型预设与连通性校验、工作台汇总与演示数据接口、报销集与三件套导出、SPA 路由与健康检查降级）。如需在同一镜像内复验内核单测，可追加：
 
 ```bash
 docker run --rm invoice-manager:local-test python -m pytest /packages/invoice-core/tests -v
@@ -510,8 +190,6 @@ docker run --rm invoice-manager:local-test python -m pytest /packages/invoice-co
 cd backend && pytest tests -v
 ```
 
----
-
 ### L3：全合成假发票端到端试跑
 
 #### L3(a) 纯 Python 一行命令试跑（零 Docker）
@@ -522,27 +200,27 @@ cd backend && pytest tests -v
 /tmp/im-l1-venv/bin/python scripts/smoke_local_e2e.py
 ```
 
-脚本会在内存中生成一份标准电子普通发票文字层样例（带 ToUnicode 文字层与矢量边框，全部采用一眼可辨识的占位值，不含真实税号、发票号或抬头），自动校验文字层提取、`FieldExtractor` 全字段解析与 `render_pdf_pages` 首页 PNG 渲染。预期输出摘要：
+脚本会在内存中生成一份标准电子普通发票文字层样例（全部采用占位值，不含真实税号、发票号或抬头），自动校验文字层提取、全字段解析与首页 PNG 渲染。预期输出摘要：
 
 ```text
 [L3-core] PASS | pdf=3260B | text=266 chars | render=1190x1684 PNG (68215B)
 [L3-core] fields | invoice_number=00000000000000000001 | issue_date=2025-11-05 | buyer=示例买方科技有限公司 | seller=示例卖方服务有限公司 | amount=1000.00 | tax=60.00 | total=1060.00
 ```
 
-如需将合成 PDF 或渲染 PNG 落盘检查，可附加 `--output-pdf /tmp/sample-invoice.pdf --output-png /tmp/sample-page1.png`。注意：渲染出的 PNG 仅用于验证 PDFium 渲染管线——因合成 PDF 未内嵌中文字体，可视字形为 ASCII 占位符，而 PDF 文本层已通过 ToUnicode CMap 保存为正确的 UTF-16BE 中文（可被 `pdfplumber` 完整提取）。
+如需将合成 PDF 或渲染 PNG 落盘检查，可附加 `--output-pdf /tmp/sample-invoice.pdf --output-png /tmp/sample-page1.png`。
 
 #### L3(b) 本地 Docker 全链路 HTTP 闭环
 
-使用独立 Compose 项目名隔离数据卷与网络，向真实 `db` + `backend` 服务跑通「健康检查 → 上传合成 PDF → 轮询解析结果 → 列表/详情查询 → CSV & Excel 内容校验 → 自动清理记录」（注意：`docker-compose.yml` 固定了 `container_name` `invoice_db` / `invoice_backend`，若本机已有同名容器运行，请先停止或按下方排障提示用 override 文件避免冲突）：
+使用独立 Compose 项目名隔离数据卷与网络，向真实 `db` + `backend` 服务跑通「健康检查 → 上传合成 PDF → 轮询解析结果 → 列表/详情查询 → CSV & Excel 内容校验 → 自动清理记录」：
 
 ```bash
 # 1. 启动后端与 PostgreSQL（独立数据卷与网络）
 docker compose -p invoice-e2e-smoke up -d --build backend
 
-# 2. 等待健康检查返回 200（自动重试，规避容器刚启动时的瞬时连接重置）
+# 2. 等待健康检查返回 200
 curl --retry 15 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:18080/api/health
 
-# 3. 跑通 HTTP 端到端闭环（验证后自动删除测试记录并校验 404；如需保留可加 --keep-record）
+# 3. 跑通 HTTP 端到端闭环（验证后自动删除测试记录；如需保留可加 --keep-record）
 /tmp/im-l1-venv/bin/python scripts/smoke_local_e2e.py --api-url http://127.0.0.1:18080
 
 # 4. 清理测试容器、临时卷、本次构建镜像与临时 venv
@@ -561,125 +239,71 @@ docker image rm invoice-manager:local-test
 [L3-api ] PASS | url=http://127.0.0.1:18080 | id=1 | status=已确认 | list_total=1 | csv=460B | excel=5540B | cleaned_up=True
 ```
 
----
-
 ### 排障提示
 
 - **Python 版本与 venv 隔离**：L1 支持 Python 3.10+，建议始终在仓库外临时目录（如 `/tmp/im-l1-venv`）建虚拟环境；L2 因 `backend/requirements.txt` 锁定了 `paddlepaddle==2.6.2`（macOS ARM64 / Python 3.12+ 宿主机通常无对应 wheel），建议优先使用 Docker 容器方式运行。
-- **首次启动等待健康检查**：PostgreSQL 初始化与 `uvicorn` 建表需要数秒；若启动后立刻 `curl /api/health` 出现空响应或连接拒绝，等待 3–10 秒重试或运行 `docker compose -p invoice-e2e-smoke ps` 确认状态为 `healthy`。
-- **端口或容器名冲突**：`docker-compose.yml` 默认占用 `5435`（DB）、`18080`（Backend）、`15173`（Frontend）并带有固定 `container_name`。如宿主机端口已被占用，可创建临时 override 文件重置 `container_name` 并映射空闲端口（例如 `127.0.0.1:18180:18080`），再通过 `docker compose -p invoice-e2e-smoke -f docker-compose.yml -f /tmp/override.yml up -d --build backend` 启动，并对应调整 `--api-url`。
-- **纯文字层 PDF 与 OCR 模式差异**：`smoke_local_e2e.py` 生成的合成数电 PDF 带完整文字层，后端会直接通过 `pdfplumber` 快速解析，**不会触发 PaddleOCR 模型下载，也无需配置 LLM Key**；若测试扫描件 PDF 或 JPG/PNG 图片，首次会下载 PaddleOCR 中文模型并走图像识别路径（详见 [`deploy/README.md`](deploy/README.md)）。
+- **首次启动等待健康检查**：PostgreSQL 初始化与 `uvicorn` 建表需要数秒；若启动后立刻访问 `/api/health` 出现连接重置，等待 3–10 秒重试或运行 `docker compose -p invoice-e2e-smoke ps` 确认状态为 `healthy`。
+- **端口或容器名冲突**：`docker-compose.yml` 默认占用 `5435`（DB）、`18080`（Backend）、`15173`（Frontend）并带有固定 `container_name`。若宿主机端口已被占用，可创建临时 override 文件覆盖容器名与端口后启动，并对应调整 `--api-url`。
+- **数电 PDF 与图片识别差异**：`smoke_local_e2e.py` 生成的合成数电 PDF 带完整文字层，后端直接通过 `pdfplumber` 快速解析，**不会触发 PaddleOCR 模型下载，也无需配置 LLM Key**；若上传扫描件 PDF 或 JPG/PNG 图片，首次会自动下载 PaddleOCR 中文模型（详见 [`deploy/README.md`](deploy/README.md)）。
 
 ---
 
-## 🤝 参与贡献 | Contributing
+## 目录结构
 
-我们欢迎所有形式的贡献！无论是：
-
-- 🐛 **报告 Bug** - 发现问题请提 Issue
-- 💡 **功能建议** - 告诉我们你想要什么功能
-- 📝 **完善文档** - 帮助改进文档
-- 🔧 **提交代码** - Fork & PR
-
-### 本地开发 | Local Development
-
-```bash
-# 后端 | Backend
-cd backend
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
-pip install -r requirements.txt -e ../packages/invoice-core
-uvicorn app.main:app --reload
-
-# 前端 | Frontend
-cd frontend
-npm install
-npm run dev
-
-# 数据库 | Database (需要先启动 PostgreSQL)
-docker-compose up -d db
+```text
+Invoice-Manager/
+├── packages/invoice-core/     # 纯 Python 发票内核（PDF 文本提取、解析、对账、风控查重、Excel/PDF 导出）
+├── backend/                   # FastAPI 异步后端（PostgreSQL、PaddleOCR、多模型适配、报销集与 REST API）
+├── frontend/                  # React 18 + TypeScript 前端（印鉴账本 / 暗房审票双主题工作台）
+├── deploy/                    # NAS / 单镜像生产部署编排（docker-compose.yml 与中文部署指南）
+├── docs/assets/               # 新版实跑截图与 GitHub Social Preview 名片图
+├── scripts/                   # 合成发票本地端到端试跑脚本（smoke_local_e2e.py）
+├── Dockerfile                 # 多阶段单镜像构建（web → backend → app）
+└── docker-compose.yml         # 开发者本地源码编排
 ```
 
-### 代码规范 | Code Style
-
-- Python: Black + isort + flake8
-- TypeScript: ESLint + Prettier
-- Commit: [Conventional Commits](https://www.conventionalcommits.org/)
-
 ---
 
-## 💬 常见问题 | FAQ
+## 常见问题
 
 <details>
-<summary><b>Q: 不配置LLM可以使用吗？</b></summary>
+<summary><b>Q：不配置大模型 API Key 能正常使用吗？</b></summary>
 
-A: 可以！系统会仅使用 PaddleOCR 进行识别。但配置LLM后可以获得双源验证能力，准确率会显著提升。
+可以。默认就是**纯本地 OCR 模式**——数电 PDF 直接提取矢量文字层，图片和扫描件用本地 PaddleOCR 识别，无需联网调用任何外部大模型。需要更稳的模糊票面识别与双引擎交叉校验时，再在「引擎与设置」中填入国内或海外模型 Key 即可。
 </details>
 
 <details>
-<summary><b>Q: 支持哪些发票类型？</b></summary>
+<summary><b>Q：支持哪些格式与发票类型？</b></summary>
 
-A: 主要针对中国增值税发票（普通发票、专用发票）优化。其他格式的发票也可识别，但字段提取可能不完整。
+支持 **PDF、JPG、PNG** 批量上传，重点针对中国**数电发票（全电发票）、增值税电子普通发票、增值税电子专用发票**优化，自动识别红字/负数发票并保留负号。
 </details>
 
 <details>
-<summary><b>Q: OCR 识别不准怎么办？</b></summary>
+<summary><b>Q：数据存在哪里？隐私安全吗？</b></summary>
 
-A: 1) 确保上传的图片清晰、方向正确；2) 配置LLM进行双源验证；3) 使用人工复核功能修正。
+全部票据记录、原始文件和配置都保存在你自己的 Docker 卷（PostgreSQL 与本地持久卷 `/data`）中。纯离线模式下数据完全不出本机；开启 AI 视觉模型后，仅在识别时将对应发票发往你所选的模型服务商。
 </details>
 
 <details>
-<summary><b>Q: 如何选择 LLM 提供商？</b></summary>
+<summary><b>Q：老旧 x86 NAS（如 J4125 / N5105）可以运行吗？</b></summary>
 
-A:
-- **国内用户**: 推荐通义千问或DeepSeek，速度快、价格低
-- **准确率优先**: 推荐 GPT-4o 或 Claude 3.5 Sonnet
-- **成本优先**: 推荐 GPT-4o-mini 或 Gemini 1.5 Flash
-</details>
-
-<details>
-<summary><b>Q: 数据安全吗？</b></summary>
-
-A: 系统完全本地部署，发票数据存储在你自己的服务器上。如果使用LLM，发票图片会发送到LLM提供商，请根据实际情况选择。
+可以部署并正常解析**数电 PDF 发票**（直接读取矢量文字层，不依赖 CPU AVX 指令集）。如果老旧无 AVX 的 x86 设备需要识别手机拍照或扫描件图片，详情与限制请参考 [`deploy/README.md`](deploy/README.md) 中的常见问题章节。ARM64 NAS（如群晖 / 绿联 ARM 机型、树莓派、Apple Silicon）不受此限制。
 </details>
 
 ---
 
-## 📜 License
+## 路线图
 
-[MIT License](LICENSE) - 可自由使用、修改、商用，但请保留版权声明。
-
----
-
-## 🙏 致谢 | Acknowledgments
-
-- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) - 强大的中文OCR引擎
-- [FastAPI](https://fastapi.tiangolo.com/) - 现代Python Web框架
-- [Ant Design](https://ant.design/) - 企业级UI组件库
+- [x] **v0.1 – v0.3**：PaddleOCR 识别、基础双源比对、Docker 化与早期界面迭代
+- [x] **v0.4.0**（当前版本）：单镜像多架构 NAS 3 步部署、11 个国内外模型预设 + 纯离线模式、印鉴账本 / 暗房审票双主题工作台、原件 ↔ 字段空间联动校对、20 位票号精确防重、报销集与 3-Sheet Excel / 合并 PDF / 规范命名 ZIP 一键导出
+- [ ] **下一阶段**：OFD / 数电 XML / ZIP 压缩包批量导入
+- [ ] **下一阶段**：命令行批量工具（`invoice-cli`），支持整文件夹一键解析、查重与报销打包
+- [ ] **规划中**：多用户权限与角色管理、审批流与更多票据类型适配
 
 ---
 
-<div align="center">
+## 开源协议
 
-**如果这个项目对你有帮助，请给一个 ⭐ Star！**
+本项目基于 [MIT License](LICENSE) 开源，可自由使用、修改与商业部署，请保留原始版权声明。
 
-**If this project helps you, please give it a ⭐ Star!**
-
-<br/>
-
-Made with ❤️ for the open source community
-
-[Report Bug](../../issues) · [Request Feature](../../issues) · [Discussions](../../discussions)
-
-</div>
-
----
-
-<!-- SEO Keywords / 搜索关键词 -->
-<!--
-发票识别 发票OCR 中文发票 增值税发票 电子发票 发票管理系统 费用报销 财务自动化 票据识别
-Invoice OCR Chinese Invoice VAT Invoice Invoice Recognition Document AI Receipt OCR
-Expense Management Financial Automation PaddleOCR GPT-4 Claude LLM Invoice
-开源发票 免费发票识别 Python发票 FastAPI React 发票数据提取 批量发票处理
-Invoice Parser Invoice Scanner Invoice Extractor AI Invoice Processing
--->
+欢迎通过 [Issues](../../issues) 反馈问题或提出需求；如果这个项目帮你在月底少加了一小时班，欢迎点一颗 ⭐ Star！
