@@ -4,6 +4,8 @@
 
 **开源自部署的中国数电发票 / 增值税电子发票识别、查重与报销单生成工作台**
 
+*Self-hosted Chinese VAT / e-invoice workbench with local PaddleOCR + Vision LLM proofreading, deduplication, and reimbursement export for Docker & NAS.*
+
 一款面向个人报销、小微企业财务与 NAS 玩家的开源发票管理工具：本地 PaddleOCR + AI 视觉大模型（Vision LLM）双引擎交叉核验，20 位全电票号防重，一键导出标准财务报销单 Excel、合并打印 PDF 与归档原件 ZIP。
 
 [![Version](https://img.shields.io/badge/Release-v0.4.0-C2271D.svg)](https://github.com/stone16/Invoice-Manager/releases)
@@ -79,7 +81,7 @@
 - **红字 / 负数发票自动保留负号**：识别冲红发票时保留负数金额与税额，确保月度或批次汇总金额准确。
 - **按批次组建报销集**：按月度或出差项目把发票归集整理，导出前统一检查重复与异常项。
 - **财务可直接收单的三件套导出**：
-  - **3-Sheet 标准财务报销单 Excel**：包含汇总封面（自动转换人民币大写金额 + 申请人 / 部门审批 / 财务复核三栏签字区）、发票明细表与科目汇总表；
+  - **3-Sheet 标准财务报销单 Excel**：包含 **`汇总`**（按科目汇总、自动转换人民币大写金额 + 底部 **`填报人 / 财会审核 / 终审`** 三栏签字区）、**`明细`** 与 **`问题清单`**；
   - **多页合并打印 PDF**：自动按报销集顺序合成为一份连续 PDF，直接送打；
   - **规范命名原件 ZIP**：按统一命名规则打包所有原始发票文件，方便归档留存。
 
@@ -97,9 +99,8 @@
 | 分组 | 支持的服务商 | 说明 |
 |---|---|---|
 | **国内直连常用** | **通义千问 DashScope**、**DeepSeek**、**智谱 GLM**、**Kimi / Moonshot**、**火山方舟豆包**、**硅基流动 SiliconFlow** | 人民币结算、直连低延迟，预填推荐视觉 / 文本模型 |
-| **海外与聚合** | **OpenAI (GPT)**、**Anthropic Claude**、**Google Gemini**、**OpenRouter** | 原生与 OpenAI 兼容协议直连，无需额外配置中转 |
-| **自定义兼容** | **自定义 OpenAI 兼容端点** | 支持本地 **Ollama**、自建 vLLM 或企业内部统一网关 |
-| **零成本离线** | **纯本地 OCR 模式（免费离线）** | 不填任何 API Key，数电 PDF 矢量提取 + 本地 PaddleOCR 识别，数据完全不出本机 |
+| **海外与 OpenAI 兼容聚合** | **OpenAI (GPT)**、**OpenRouter**、**Google Gemini**、**Anthropic Claude**、**自定义 OpenAI 兼容 / 聚合服务** | 原生与 OpenAI 兼容端点直连，同时兼容本地 **Ollama**、自建 vLLM 或企业内部网关 |
+| **零成本离线方案** | **纯本地 OCR 模式（免费离线）** | 不填任何 API Key，数电 PDF 矢量提取 + 本地 PaddleOCR 识别，数据完全不出本机 |
 
 > 配置后可先点击「测试连接」验证 Key 与模型可用性，再保存启用；如果部署在多人共享的局域网 NAS 上，可通过环境变量 `LLM_CONFIG_TOKEN` 为模型配置加一层访问口令。
 
@@ -211,7 +212,7 @@ cd backend && pytest tests -v
 
 #### L3(b) 本地 Docker 全链路 HTTP 闭环
 
-使用独立 Compose 项目名隔离数据卷与网络，向真实 `db` + `backend` 服务跑通「健康检查 → 上传合成 PDF → 轮询解析结果 → 列表/详情查询 → CSV & Excel 内容校验 → 自动清理记录」：
+使用独立 Compose 项目名隔离数据卷与网络，向真实 `db` + `backend` 服务跑通「健康检查 → 上传合成 PDF → 轮询解析结果 → 列表/详情查询 → CSV & Excel 内容校验 → 自动清理记录」（注意：`docker-compose.yml` 固定了 `container_name` `invoice_db` / `invoice_backend`，若本机已有正在运行的开发栈或同名容器，请先停止，或按下方排障提示通过 override 文件重置容器名与端口避免冲突）：
 
 ```bash
 # 1. 启动后端与 PostgreSQL（独立数据卷与网络）
@@ -243,7 +244,7 @@ docker image rm invoice-manager:local-test
 
 - **Python 版本与 venv 隔离**：L1 支持 Python 3.10+，建议始终在仓库外临时目录（如 `/tmp/im-l1-venv`）建虚拟环境；L2 因 `backend/requirements.txt` 锁定了 `paddlepaddle==2.6.2`（macOS ARM64 / Python 3.12+ 宿主机通常无对应 wheel），建议优先使用 Docker 容器方式运行。
 - **首次启动等待健康检查**：PostgreSQL 初始化与 `uvicorn` 建表需要数秒；若启动后立刻访问 `/api/health` 出现连接重置，等待 3–10 秒重试或运行 `docker compose -p invoice-e2e-smoke ps` 确认状态为 `healthy`。
-- **端口或容器名冲突**：`docker-compose.yml` 默认占用 `5435`（DB）、`18080`（Backend）、`15173`（Frontend）并带有固定 `container_name`。若宿主机端口已被占用，可创建临时 override 文件覆盖容器名与端口后启动，并对应调整 `--api-url`。
+- **端口或容器名冲突**：`docker-compose.yml` 默认占用 `5435`（DB）、`18080`（Backend）、`15173`（Frontend）并带有固定 `container_name`（`invoice_db` / `invoice_backend`）。若宿主机端口已被占用或已有开发栈运行，可先停止现有栈，或创建临时 override 文件覆盖容器名与端口后启动，并同步调整 `curl` 健康检查 URL 与 `--api-url`。
 - **数电 PDF 与图片识别差异**：`smoke_local_e2e.py` 生成的合成数电 PDF 带完整文字层，后端直接通过 `pdfplumber` 快速解析，**不会触发 PaddleOCR 模型下载，也无需配置 LLM Key**；若上传扫描件 PDF 或 JPG/PNG 图片，首次会自动下载 PaddleOCR 中文模型（详见 [`deploy/README.md`](deploy/README.md)）。
 
 ---
