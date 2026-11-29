@@ -141,6 +141,38 @@ def _validate_no_newlines(*values: Optional[str]) -> None:
             raise HTTPException(status_code=400, detail="配置项不能包含换行符")
 
 
+def _normalize_base_url(url: Optional[str]) -> str:
+    return (url or "").strip().rstrip("/")
+
+
+def _resolve_api_key_for_request(
+    provider: str,
+    requested_api_key: Optional[str],
+    effective_base_url: str,
+) -> str:
+    """Resolve API key, refusing to reuse a stored key when the request targets a different base_url."""
+    api_key = (requested_api_key or "").strip()
+    if api_key:
+        return api_key
+
+    existing_key, _saved_model, saved_base_url = app_config.get_settings().get_provider_credentials(
+        provider
+    )
+    existing_key = (existing_key or "").strip()
+    if not existing_key:
+        raise HTTPException(status_code=400, detail="API密钥不能为空")
+
+    preset = PRESET_BY_ID[provider]
+    saved_effective_url = _normalize_base_url(saved_base_url or preset.base_url)
+    target_effective_url = _normalize_base_url(effective_base_url or preset.base_url)
+    if not saved_effective_url or target_effective_url != saved_effective_url:
+        raise HTTPException(
+            status_code=400,
+            detail="修改 API 地址时必须重新填写 API 密钥",
+        )
+    return existing_key
+
+
 router = APIRouter()
 
 
@@ -291,18 +323,13 @@ async def configure_llm(
             detail=f"不支持的LLM提供商: {request.provider}。支持的提供商: {', '.join(PROVIDERS.keys())}",
         )
 
-    api_key = (request.api_key or "").strip()
-    if not api_key:
-        existing_key, _, _ = app_config.get_settings().get_provider_credentials(provider)
-        api_key = (existing_key or "").strip()
-    if not api_key:
-        raise HTTPException(status_code=400, detail="API密钥不能为空")
-
     preset = PRESET_BY_ID[provider]
     base_url = request.base_url.strip() if request.base_url is not None else ""
     effective_base_url = base_url or preset.base_url
     if provider == "openai_compatible" and not effective_base_url:
         raise HTTPException(status_code=400, detail="自定义服务必须填写 API 地址 (Base URL)")
+
+    api_key = _resolve_api_key_for_request(provider, request.api_key, effective_base_url)
 
     model = (request.model or "").strip() or preset.default_model
     if not model:
@@ -544,19 +571,15 @@ async def test_llm_config(
             detail=f"不支持的LLM提供商: {request.provider}。支持的提供商: {', '.join(PROVIDERS.keys())}",
         )
 
-    api_key = (request.api_key or "").strip()
-    if not api_key:
-        existing_key, _, _ = app_config.get_settings().get_provider_credentials(provider)
-        api_key = (existing_key or "").strip()
-    if not api_key:
-        raise HTTPException(status_code=400, detail="API密钥不能为空")
-
     preset = PRESET_BY_ID[provider]
     model = (request.model or "").strip() or preset.default_model
     base_url = (request.base_url or "").strip() or preset.base_url
 
     if provider == "openai_compatible" and not base_url:
         raise HTTPException(status_code=400, detail="自定义服务必须填写 API 地址 (Base URL)")
+
+    api_key = _resolve_api_key_for_request(provider, request.api_key, base_url)
+
     if not model:
         raise HTTPException(status_code=400, detail="请填写要测试的模型名称")
 

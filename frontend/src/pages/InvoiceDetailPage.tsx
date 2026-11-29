@@ -128,6 +128,7 @@ export default function InvoiceDetailPage() {
   activeInvoiceIdRef.current = invoiceId;
   const fetchSeqRef = useRef(0);
   const pendingSavesRef = useRef<Set<Promise<boolean>>>(new Set());
+  const failedFieldsRef = useRef<Set<string>>(new Set());
   const navTimerRef = useRef<number | null>(null);
 
   const syncDraftFromInvoice = (data: InvoiceDetail) => {
@@ -182,6 +183,7 @@ export default function InvoiceDetailPage() {
     setStampDropping(false);
     setEditingAmountField(null);
     setCustomDiffValues({});
+    failedFieldsRef.current.clear();
     if (navTimerRef.current !== null) {
       window.clearTimeout(navTimerRef.current);
       navTimerRef.current = null;
@@ -238,6 +240,7 @@ export default function InvoiceDetailPage() {
           const trimmed = rawValue.trim();
           const parsed = trimmed === '' ? null : Number(trimmed);
           if (parsed !== null && (!Number.isFinite(parsed) || Math.abs(parsed) >= 1e10)) {
+            failedFieldsRef.current.add(field);
             message.warning(`请输入合法的${ZONE_LABELS[field] || '金额'}`);
             return false;
           }
@@ -252,6 +255,7 @@ export default function InvoiceDetailPage() {
                 ? Number(currentVal)
                 : null;
           if (parsed === prevNum) {
+            failedFieldsRef.current.delete(field);
             if (parsed !== null && activeInvoiceIdRef.current === targetId) {
               setDraft((prev) => ({ ...prev, [field]: parsed.toFixed(2) }));
             }
@@ -261,6 +265,7 @@ export default function InvoiceDetailPage() {
           try {
             const updated = await patchInvoice(targetId, { [field]: parsed });
             if (activeInvoiceIdRef.current !== targetId) return true;
+            failedFieldsRef.current.delete(field);
             setInvoice((prev) => (prev && prev.id === targetId ? { ...prev, ...updated } : prev));
             setDraft((prev) => {
               const next: Record<string, string> = {
@@ -279,6 +284,7 @@ export default function InvoiceDetailPage() {
             return true;
           } catch (err) {
             if (activeInvoiceIdRef.current === targetId) {
+              failedFieldsRef.current.add(field);
               message.error(extractApiErrorMessage(err, '保存金额失败'));
             }
             return false;
@@ -290,7 +296,10 @@ export default function InvoiceDetailPage() {
         }
 
         const currentStr = currentVal == null ? '' : String(currentVal);
-        if (rawValue === currentStr) return true;
+        if (rawValue === currentStr) {
+          failedFieldsRef.current.delete(field);
+          return true;
+        }
         setSavingField(field);
         try {
           const payload: Record<string, unknown> = {
@@ -298,12 +307,14 @@ export default function InvoiceDetailPage() {
           };
           const updated = await patchInvoice(targetId, payload);
           if (activeInvoiceIdRef.current !== targetId) return true;
+          failedFieldsRef.current.delete(field);
           setInvoice((prev) => (prev && prev.id === targetId ? { ...prev, ...updated } : prev));
           message.success(`${ZONE_LABELS[field] || '字段'}已保存`);
           window.dispatchEvent(new Event('invoice:refresh-shell'));
           return true;
         } catch (err) {
           if (activeInvoiceIdRef.current === targetId) {
+            failedFieldsRef.current.add(field);
             message.error(extractApiErrorMessage(err, '保存字段失败'));
           }
           return false;
@@ -405,8 +416,9 @@ export default function InvoiceDetailPage() {
         document.activeElement.blur();
         await Promise.resolve();
       }
-      if (pendingSavesRef.current.size > 0) {
-        const results = await Promise.all(Array.from(pendingSavesRef.current));
+      while (pendingSavesRef.current.size > 0) {
+        const snapshot = Array.from(pendingSavesRef.current);
+        const results = await Promise.all(snapshot);
         if (activeInvoiceIdRef.current !== targetId) return;
         if (results.some((ok) => !ok)) {
           message.warning('存在未保存成功的字段，请修正后再确认');
@@ -414,6 +426,13 @@ export default function InvoiceDetailPage() {
         }
       }
       if (activeInvoiceIdRef.current !== targetId) return;
+      if (failedFieldsRef.current.size > 0) {
+        const labels = Array.from(failedFieldsRef.current)
+          .map((k) => ZONE_LABELS[k] || k)
+          .join('、');
+        message.warning(`存在保存失败的字段（${labels}），请修正并重新保存后再确认`);
+        return;
+      }
 
       await confirmInvoice(targetId);
       if (activeInvoiceIdRef.current !== targetId) return;

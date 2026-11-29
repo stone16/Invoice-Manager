@@ -7,7 +7,6 @@ import {
   listReimbursementSets,
   addItemsToReimbursementSet,
   patchInvoice,
-  reprocessInvoice,
   seedDemoInvoices,
   extractApiErrorMessage,
 } from '../services/api';
@@ -49,6 +48,7 @@ export default function UploadPage() {
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pollTimersRef = useRef<Map<string, number>>(new Map());
+  const uploadingUidsRef = useRef<Set<string>>(new Set());
   const isMountedRef = useRef(true);
 
   const [queue, setQueue] = useState<QueueItem[]>([]);
@@ -180,21 +180,46 @@ export default function UploadPage() {
 
   const uploadItemBatch = useCallback(
     async (items: QueueItem[]) => {
-      const uploadable = items.filter((it) => Boolean(it.file));
+      const uploadable = items.filter(
+        (it) => Boolean(it.file) && !it.invoiceId && !uploadingUidsRef.current.has(it.uid)
+      );
       if (!uploadable.length) return;
+
+      // Reserve all items synchronously before awaiting the first chunk to prevent duplicate re-triggering
+      const reservedUids = new Set(uploadable.map((it) => it.uid));
+      reservedUids.forEach((uid) => uploadingUidsRef.current.add(uid));
+      setQueue((prev) =>
+        prev.map((it) =>
+          reservedUids.has(it.uid)
+            ? {
+                ...it,
+                stage: 1,
+                state: 'running',
+                summary:
+                  uploadable.length > UPLOAD_BATCH_SIZE
+                    ? '已进入批量上传队列，等待分批上传...'
+                    : uploadable.length > 1
+                      ? `正在批量上传原件（本批 ${uploadable.length} 个文件）...`
+                      : '正在上传原件至本地票据库...',
+              }
+            : it
+        )
+      );
 
       for (let offset = 0; offset < uploadable.length; offset += UPLOAD_BATCH_SIZE) {
         const chunk = uploadable.slice(offset, offset + UPLOAD_BATCH_SIZE);
-        chunk.forEach((it) => {
-          updateItem(it.uid, {
-            stage: 1,
-            state: 'running',
-            summary:
-              chunk.length > 1
-                ? `正在批量上传原件（本批 ${chunk.length} 个文件）...`
-                : '正在上传原件至本地票据库...',
+        if (offset > 0) {
+          chunk.forEach((it) => {
+            updateItem(it.uid, {
+              stage: 1,
+              state: 'running',
+              summary:
+                chunk.length > 1
+                  ? `正在批量上传原件（本批 ${chunk.length} 个文件）...`
+                  : '正在上传原件至本地票据库...',
+            });
           });
-        });
+        }
 
         try {
           const responses = await uploadInvoices(chunk.map((it) => it.file!));
@@ -247,6 +272,8 @@ export default function UploadPage() {
               summary: errMsg,
             });
           });
+        } finally {
+          chunk.forEach((item) => uploadingUidsRef.current.delete(item.uid));
         }
       }
     },
@@ -255,26 +282,18 @@ export default function UploadPage() {
 
   const uploadSingleItem = useCallback(
     async (item: QueueItem) => {
-      if (!item.file) {
-        if (item.invoiceId) {
-          updateItem(item.uid, {
-            stage: 2,
-            state: 'running',
-            summary: '正在重新触发 OCR / AI 解析...',
-          });
-          try {
-            await reprocessInvoice(item.invoiceId);
-            startPollingInvoice(item.uid, item.invoiceId, item.duplicateWarning);
-          } catch (err) {
-            updateItem(item.uid, {
-              state: 'error',
-              summary: extractApiErrorMessage(err, '重新解析失败'),
-            });
-          }
-        }
+      // If already uploaded and assigned an invoiceId (e.g., polling failed), resume polling instead of re-uploading a duplicate
+      if (item.invoiceId) {
+        updateItem(item.uid, {
+          stage: Math.max(2, item.stage) as 1 | 2 | 3 | 4,
+          state: 'running',
+          summary: '正在重新查询解析状态...',
+        });
+        startPollingInvoice(item.uid, item.invoiceId, item.duplicateWarning);
         return;
       }
 
+      if (!item.file) return;
       await uploadItemBatch([item]);
     },
     [updateItem, startPollingInvoice, uploadItemBatch]

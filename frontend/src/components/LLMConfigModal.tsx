@@ -415,11 +415,12 @@ export default function LLMConfigModal({
                       不向任何外部模型发送发票数据；直接读取数电 PDF 矢量文本层并对扫描件启用 PaddleOCR。点击下方「保存并启用」即可持久化该模式。
                     </div>
                     <div className={styles.offlineTokenBox}>
-                      <label className={styles.formLabel}>
+                      <label htmlFor="offline-config-token-input" className={styles.formLabel}>
                         <span>管理员令牌（可选，LLM_CONFIG_TOKEN）</span>
                         <span className={styles.mutedLabel}>服务端开启令牌保护时填写</span>
                       </label>
                       <input
+                        id="offline-config-token-input"
                         className={`mono ${styles.inputText}`}
                         type="password"
                         value={configToken}

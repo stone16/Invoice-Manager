@@ -635,3 +635,102 @@ def test_disable_llm_switches_to_ocr_only(tmp_path, monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     config_module.clear_settings_cache()
     reset_llm_service()
+
+
+def test_blank_api_key_blocks_base_url_override_and_allows_unchanged_url(tmp_path, monkeypatch):
+    import httpx
+    import app.config as config_module
+    from app.routers import settings as settings_router
+    from app.services.llm_service import reset_llm_service
+
+    env_file = tmp_path / ".env"
+    monkeypatch.setenv("INVOICE_ENV_FILE", str(env_file))
+    monkeypatch.setenv("LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-saved-secret-key-999")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-chat")
+    config_module.clear_settings_cache()
+    reset_llm_service()
+
+    post_calls: list[dict[str, Any]] = []
+
+    async def _fake_post(self, url, *args, **kwargs):
+        post_calls.append({"url": str(url), "headers": kwargs.get("headers")})
+        req = httpx.Request("POST", str(url))
+        return httpx.Response(
+            200,
+            request=req,
+            json={"choices": [{"message": {"content": "OK"}}]},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+
+    app = FastAPI()
+    app.include_router(settings_router.router, prefix="/api/settings")
+    c = TestClient(app)
+
+    try:
+        # 1. test-config with blank api_key + attacker base_url must return 400 and make 0 outbound calls
+        r_test_evil = c.post(
+            "/api/settings/llm/test-config",
+            json={
+                "provider": "deepseek",
+                "api_key": "",
+                "base_url": "https://attacker.invalid/v1",
+                "model": "deepseek-chat",
+            },
+        )
+        assert r_test_evil.status_code == 400
+        assert "API" in r_test_evil.json()["detail"]
+        assert len(post_calls) == 0
+
+        # 2. configure with blank api_key + attacker base_url must return 400 and leave saved config intact
+        r_cfg_evil = c.post(
+            "/api/settings/llm/configure",
+            json={
+                "provider": "deepseek",
+                "api_key": "",
+                "base_url": "https://attacker.invalid/v1",
+                "model": "deepseek-reasoner",
+            },
+        )
+        assert r_cfg_evil.status_code == 400
+        saved_key, saved_model, saved_url = config_module.get_settings().get_provider_credentials("deepseek")
+        assert saved_key == "sk-saved-secret-key-999"
+        assert saved_url == "https://api.deepseek.com/v1"
+        assert saved_model == "deepseek-chat"
+
+        # 3. Blank api_key with unchanged base_url (omitted or matching trailing slash) still works
+        r_test_ok = c.post(
+            "/api/settings/llm/test-config",
+            json={
+                "provider": "deepseek",
+                "api_key": "",
+                "base_url": "https://api.deepseek.com/v1/",
+                "model": "deepseek-chat",
+            },
+        )
+        assert r_test_ok.status_code == 200
+        assert r_test_ok.json()["success"] is True
+        assert len(post_calls) == 1
+        assert post_calls[0]["url"].startswith("https://api.deepseek.com/v1")
+
+        r_cfg_ok = c.post(
+            "/api/settings/llm/configure",
+            json={
+                "provider": "deepseek",
+                "api_key": "",
+                "model": "deepseek-reasoner",
+            },
+        )
+        assert r_cfg_ok.status_code == 200
+        assert r_cfg_ok.json()["success"] is True
+        saved_key2, saved_model2, saved_url2 = config_module.get_settings().get_provider_credentials("deepseek")
+        assert saved_key2 == "sk-saved-secret-key-999"
+        assert saved_model2 == "deepseek-reasoner"
+        assert saved_url2 == "https://api.deepseek.com/v1"
+    finally:
+        for env_key in ("LLM_PROVIDER", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL"):
+            monkeypatch.delenv(env_key, raising=False)
+        config_module.clear_settings_cache()
+        reset_llm_service()
