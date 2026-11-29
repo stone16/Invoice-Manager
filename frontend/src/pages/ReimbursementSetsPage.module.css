@@ -259,7 +259,7 @@
   border: none;
   background: transparent;
   padding: 0;
-  color: var(--brand-seal-text);
+  color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -267,6 +267,22 @@
 }
 
 .linkBtn:hover {
+  text-decoration: underline;
+}
+
+.backToWorkbenchBtn {
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.backToWorkbenchBtn:hover {
+  color: var(--text-primary);
   text-decoration: underline;
 }
 

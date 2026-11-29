@@ -345,6 +345,34 @@
   word-break: break-all;
 }
 
+.customDiffRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.customDiffInput {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.customDiffInput:focus {
+  border-color: var(--action-primary);
+  background: var(--bg-surface);
+}
+
+.customDiffInput::placeholder {
+  color: var(--text-muted);
+}
+
 /* Amount Summary & Reimbursable Split */
 .amountGrid {
   display: grid;
@@ -368,8 +396,55 @@
   box-shadow: 0 0 0 2px var(--brand-seal-glow);
 }
 
+.amountBoxLabelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
 .amountBoxLabel {
   font-size: 12px;
+  color: var(--text-muted);
+}
+
+.amountEditHint {
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.amountBox:hover .amountEditHint,
+.amountBox.zoneActive .amountEditHint {
+  opacity: 0.9;
+}
+
+.amountInlineWrap {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 3px;
+}
+
+.amountInlineInput {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--brand-seal);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 650;
+  outline: none;
+  box-shadow: 0 0 0 2px var(--brand-seal-glow);
+}
+
+.amountMissing {
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text-muted);
 }
 
@@ -554,8 +629,12 @@
 }
 
 .setLinkBtn {
-  color: var(--brand-seal-text);
-  font-weight: 500;
+  color: var(--text-primary);
+  font-weight: 550;
+}
+
+.setLinkBtn:hover {
+  text-decoration: underline;
 }
 
 .setLinkMuted {
@@ -755,18 +834,24 @@
 .hotspotTag {
   display: none;
   position: absolute;
-  top: -22px;
-  left: 0;
-  background: #C2271D;
+  top: calc(100% + 5px);
+  right: 0;
+  background: rgba(194, 39, 29, 0.9);
+  backdrop-filter: blur(4px);
   color: #FFFFFF;
   font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
+  padding: 2px 8px;
+  border-radius: 99px;
   white-space: nowrap;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
   pointer-events: none;
+}
+
+.hotspotTagAbove {
+  top: auto;
+  bottom: calc(100% + 5px);
 }
 
 .hotspotLit .hotspotTag {

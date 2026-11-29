@@ -38,21 +38,29 @@ const ZONE_LABELS: Record<string, string> = {
 
 // Standard Chinese e-invoice fallback normalized bounding boxes [x0, y0, x1, y1]
 const STANDARD_EINVOICE_BBOXES: FieldBBoxes = {
-  invoice_number: [0.64, 0.06, 0.95, 0.12],
-  issue_date: [0.64, 0.12, 0.92, 0.17],
-  buyer_name: [0.06, 0.22, 0.48, 0.29],
-  buyer_tax_id: [0.06, 0.29, 0.48, 0.36],
-  seller_name: [0.52, 0.22, 0.94, 0.29],
-  seller_tax_id: [0.52, 0.29, 0.94, 0.36],
-  item_name: [0.06, 0.44, 0.48, 0.59],
-  amount: [0.56, 0.44, 0.72, 0.56],
-  tax_amount: [0.80, 0.44, 0.94, 0.56],
-  total_with_tax: [0.52, 0.70, 0.84, 0.78],
+  invoice_number: [0.676, 0.068, 0.946, 0.104],
+  issue_date: [0.676, 0.102, 0.900, 0.138],
+  buyer_name: [0.062, 0.256, 0.484, 0.296],
+  buyer_tax_id: [0.062, 0.298, 0.484, 0.340],
+  seller_name: [0.510, 0.256, 0.936, 0.296],
+  seller_tax_id: [0.510, 0.298, 0.936, 0.340],
+  item_name: [0.062, 0.464, 0.520, 0.510],
+  amount: [0.546, 0.464, 0.700, 0.510],
+  tax_amount: [0.796, 0.464, 0.936, 0.510],
+  total_with_tax: [0.546, 0.706, 0.742, 0.752],
 };
 
+const MONETARY_FIELDS = new Set([
+  'reimbursable_amount',
+  'total_with_tax',
+  'amount',
+  'tax_amount',
+]);
+
 function fmtPlain(val: number | string | null | undefined): string {
-  const n = Number(val ?? 0);
-  if (Number.isNaN(n)) return '¥0.00';
+  if (val == null || val === '') return '待补录';
+  const n = Number(val);
+  if (Number.isNaN(n)) return '待补录';
   return '¥' + n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
@@ -96,6 +104,8 @@ export default function InvoiceDetailPage() {
   // Inline editable local form state
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [savingField, setSavingField] = useState<string | null>(null);
+  const [editingAmountField, setEditingAmountField] = useState<string | null>(null);
+  const [customDiffValues, setCustomDiffValues] = useState<Record<number, string>>({});
 
   // Spatial proofreading & document viewer controls
   const [activeZone, setActiveZone] = useState<string | null>(null);
@@ -114,11 +124,19 @@ export default function InvoiceDetailPage() {
   const fieldInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const invoiceId = id ? Number(id) : NaN;
+  const activeInvoiceIdRef = useRef<number>(invoiceId);
+  activeInvoiceIdRef.current = invoiceId;
+  const fetchSeqRef = useRef(0);
+  const pendingSavesRef = useRef<Set<Promise<boolean>>>(new Set());
+  const navTimerRef = useRef<number | null>(null);
 
   const syncDraftFromInvoice = (data: InvoiceDetail) => {
-    const wt = data.total_with_tax != null ? Number(data.total_with_tax) : 0;
-    const reimb =
-      data.reimbursable_amount != null ? Number(data.reimbursable_amount) : wt;
+    const reimbStr =
+      data.reimbursable_amount != null
+        ? Number(data.reimbursable_amount).toFixed(2)
+        : data.total_with_tax != null
+          ? Number(data.total_with_tax).toFixed(2)
+          : '';
     setDraft({
       invoice_number: data.invoice_number || '',
       issue_date: data.issue_date || '',
@@ -128,23 +146,32 @@ export default function InvoiceDetailPage() {
       buyer_tax_id: data.buyer_tax_id || '',
       item_name: data.item_name || '',
       owner: data.owner || '',
-      reimbursable_amount: reimb ? reimb.toFixed(2) : '',
+      total_with_tax: data.total_with_tax != null ? Number(data.total_with_tax).toFixed(2) : '',
+      amount: data.amount != null ? Number(data.amount).toFixed(2) : '',
+      tax_amount: data.tax_amount != null ? Number(data.tax_amount).toFixed(2) : '',
+      reimbursable_amount: reimbStr,
       reimbursement_note: data.reimbursement_note || '',
     });
   };
 
   const fetchInvoice = useCallback(async () => {
     if (!Number.isFinite(invoiceId)) return;
+    const targetId = invoiceId;
+    const reqSeq = ++fetchSeqRef.current;
     setLoading(true);
     try {
-      const data = await getInvoice(invoiceId);
+      const data = await getInvoice(targetId);
+      if (reqSeq !== fetchSeqRef.current || activeInvoiceIdRef.current !== targetId) return;
       setInvoice(data);
       syncDraftFromInvoice(data);
     } catch (error) {
+      if (reqSeq !== fetchSeqRef.current || activeInvoiceIdRef.current !== targetId) return;
       message.error('获取发票详情失败');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (reqSeq === fetchSeqRef.current && activeInvoiceIdRef.current === targetId) {
+        setLoading(false);
+      }
     }
   }, [invoiceId]);
 
@@ -153,19 +180,37 @@ export default function InvoiceDetailPage() {
     setRotation(0);
     setActiveZone(null);
     setStampDropping(false);
+    setEditingAmountField(null);
+    setCustomDiffValues({});
+    if (navTimerRef.current !== null) {
+      window.clearTimeout(navTimerRef.current);
+      navTimerRef.current = null;
+    }
     void fetchInvoice();
+    return () => {
+      if (navTimerRef.current !== null) {
+        window.clearTimeout(navTimerRef.current);
+        navTimerRef.current = null;
+      }
+    };
   }, [fetchInvoice]);
 
   // Load sibling invoice queue for Prev/Next navigation
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
       try {
         const resp = await listInvoices({ page: 1, page_size: 100 });
-        setSiblingIds(resp.items.map((item) => item.id));
+        if (!cancelled) {
+          setSiblingIds(resp.items.map((item) => item.id));
+        }
       } catch {
         // Non-blocking
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [invoiceId]);
 
   const currentIndex = useMemo(
@@ -183,54 +228,98 @@ export default function InvoiceDetailPage() {
   );
 
   const saveFieldPatch = useCallback(
-    async (field: string, rawValue: string) => {
-      if (!invoice) return;
+    (field: string, rawValue: string): Promise<boolean> => {
+      if (!invoice) return Promise.resolve(true);
+      const targetId = invoice.id;
       const currentVal = (invoice as unknown as Record<string, unknown>)[field];
-      const currentStr = currentVal == null ? '' : String(currentVal);
-      if (field === 'reimbursable_amount') {
-        const parsed = rawValue.trim() === '' ? null : Number(rawValue);
-        if (parsed !== null && Number.isNaN(parsed)) {
-          message.warning('请输入合法的实报金额');
-          return;
+
+      const run = async (): Promise<boolean> => {
+        if (MONETARY_FIELDS.has(field)) {
+          const trimmed = rawValue.trim();
+          const parsed = trimmed === '' ? null : Number(trimmed);
+          if (parsed !== null && (!Number.isFinite(parsed) || Math.abs(parsed) >= 1e10)) {
+            message.warning(`请输入合法的${ZONE_LABELS[field] || '金额'}`);
+            return false;
+          }
+          const prevNum =
+            field === 'reimbursable_amount'
+              ? invoice.reimbursable_amount != null
+                ? Number(invoice.reimbursable_amount)
+                : invoice.total_with_tax != null
+                  ? Number(invoice.total_with_tax)
+                  : null
+              : currentVal != null
+                ? Number(currentVal)
+                : null;
+          if (parsed === prevNum) {
+            if (parsed !== null && activeInvoiceIdRef.current === targetId) {
+              setDraft((prev) => ({ ...prev, [field]: parsed.toFixed(2) }));
+            }
+            return true;
+          }
+          setSavingField(field);
+          try {
+            const updated = await patchInvoice(targetId, { [field]: parsed });
+            if (activeInvoiceIdRef.current !== targetId) return true;
+            setInvoice((prev) => (prev && prev.id === targetId ? { ...prev, ...updated } : prev));
+            setDraft((prev) => {
+              const next: Record<string, string> = {
+                ...prev,
+                [field]: parsed !== null ? parsed.toFixed(2) : '',
+              };
+              if (field === 'total_with_tax' && updated.reimbursable_amount == null) {
+                next.reimbursable_amount = parsed !== null ? parsed.toFixed(2) : '';
+              }
+              return next;
+            });
+            message.success(
+              `${field === 'reimbursable_amount' ? '核定实报金额' : ZONE_LABELS[field] || '金额'}已保存`
+            );
+            window.dispatchEvent(new Event('invoice:refresh-shell'));
+            return true;
+          } catch (err) {
+            if (activeInvoiceIdRef.current === targetId) {
+              message.error(extractApiErrorMessage(err, '保存金额失败'));
+            }
+            return false;
+          } finally {
+            if (activeInvoiceIdRef.current === targetId) {
+              setSavingField(null);
+            }
+          }
         }
-        const prevReimb =
-          invoice.reimbursable_amount != null
-            ? Number(invoice.reimbursable_amount)
-            : invoice.total_with_tax != null
-              ? Number(invoice.total_with_tax)
-              : null;
-        if (parsed === prevReimb) return;
+
+        const currentStr = currentVal == null ? '' : String(currentVal);
+        if (rawValue === currentStr) return true;
         setSavingField(field);
         try {
-          const updated = await patchInvoice(invoice.id, {
-            reimbursable_amount: parsed,
-          });
-          setInvoice((prev) => (prev ? { ...prev, ...updated } : prev));
-          message.success('核定实报金额已保存');
+          const payload: Record<string, unknown> = {
+            [field]: rawValue.trim() === '' ? null : rawValue.trim(),
+          };
+          const updated = await patchInvoice(targetId, payload);
+          if (activeInvoiceIdRef.current !== targetId) return true;
+          setInvoice((prev) => (prev && prev.id === targetId ? { ...prev, ...updated } : prev));
+          message.success(`${ZONE_LABELS[field] || '字段'}已保存`);
           window.dispatchEvent(new Event('invoice:refresh-shell'));
+          return true;
         } catch (err) {
-          message.error(extractApiErrorMessage(err, '保存实报金额失败'));
+          if (activeInvoiceIdRef.current === targetId) {
+            message.error(extractApiErrorMessage(err, '保存字段失败'));
+          }
+          return false;
         } finally {
-          setSavingField(null);
+          if (activeInvoiceIdRef.current === targetId) {
+            setSavingField(null);
+          }
         }
-        return;
-      }
+      };
 
-      if (rawValue === currentStr) return;
-      setSavingField(field);
-      try {
-        const payload: Record<string, unknown> = {
-          [field]: rawValue.trim() === '' ? null : rawValue.trim(),
-        };
-        const updated = await patchInvoice(invoice.id, payload);
-        setInvoice((prev) => (prev ? { ...prev, ...updated } : prev));
-        message.success(`${ZONE_LABELS[field] || '字段'}已保存`);
-        window.dispatchEvent(new Event('invoice:refresh-shell'));
-      } catch (err) {
-        message.error(extractApiErrorMessage(err, '保存字段失败'));
-      } finally {
-        setSavingField(null);
-      }
+      const promise = run();
+      pendingSavesRef.current.add(promise);
+      void promise.finally(() => {
+        pendingSavesRef.current.delete(promise);
+      });
+      return promise;
     },
     [invoice]
   );
@@ -242,66 +331,128 @@ export default function InvoiceDetailPage() {
     });
   };
 
-  const handleResolveOneDiff = async (diffId: number, source: 'ocr' | 'llm') => {
+  const handleResolveOneDiff = async (
+    diffId: number,
+    source: 'ocr' | 'llm' | 'custom',
+    customValue?: string
+  ) => {
     if (!invoice) return;
+    if (source === 'custom' && !(customValue || '').trim()) {
+      message.warning('请输入要采纳的自定义值');
+      return;
+    }
+    const targetId = invoice.id;
     setResolvingDiffId(diffId);
     try {
-      const res = await resolveDiff(invoice.id, diffId, source);
+      const res = await resolveDiff(
+        targetId,
+        diffId,
+        source,
+        source === 'custom' ? customValue?.trim() : undefined
+      );
+      if (activeInvoiceIdRef.current !== targetId) return;
       if (res.all_resolved) {
         triggerStampAnimation();
         message.success('差异全部裁决完成 · 已加盖「双引擎已核验」印鉴');
       } else {
-        message.success(`已采纳 ${source.toUpperCase()} 值：${res.final_value}`);
+        const label = source === 'custom' ? '手动输入' : source.toUpperCase();
+        message.success(`已采纳 ${label} 值：${res.final_value}`);
       }
       await fetchInvoice();
       window.dispatchEvent(new Event('invoice:refresh-shell'));
     } catch (err) {
-      message.error(extractApiErrorMessage(err, '解决差异失败'));
+      if (activeInvoiceIdRef.current === targetId) {
+        message.error(extractApiErrorMessage(err, '解决差异失败'));
+      }
     } finally {
-      setResolvingDiffId(null);
+      if (activeInvoiceIdRef.current === targetId) {
+        setResolvingDiffId(null);
+      }
     }
   };
 
   const handleAcceptAllAI = async () => {
     if (!invoice) return;
+    const targetId = invoice.id;
     const unresolved = (invoice.parsing_diffs || []).filter((d) => !d.resolved);
-    for (const d of unresolved) {
-      await resolveDiff(invoice.id, d.id, d.llm_value ? 'llm' : 'ocr');
+    try {
+      for (const d of unresolved) {
+        await resolveDiff(targetId, d.id, d.llm_value ? 'llm' : 'ocr');
+      }
+      if (activeInvoiceIdRef.current !== targetId) return;
+      triggerStampAnimation();
+      message.success('已全部采纳 AI 视觉校对结果 · 自动加盖核验印鉴');
+      await fetchInvoice();
+      window.dispatchEvent(new Event('invoice:refresh-shell'));
+    } catch (err) {
+      if (activeInvoiceIdRef.current === targetId) {
+        message.error(extractApiErrorMessage(err, '批量采纳失败'));
+      }
     }
-    triggerStampAnimation();
-    message.success('已全部采纳 AI 视觉校对结果 · 自动加盖核验印鉴');
-    await fetchInvoice();
-    window.dispatchEvent(new Event('invoice:refresh-shell'));
   };
 
   const handleConfirmAndNext = useCallback(async () => {
     if (!invoice || confirming) return;
+    if (invoice.status === InvoiceStatus.REIMBURSED) {
+      message.warning('已报销发票不可再次确认');
+      return;
+    }
+    const targetId = invoice.id;
     setConfirming(true);
     try {
-      await confirmInvoice(invoice.id);
+      // Flush active input blur so in-progress field edits register into pendingSavesRef
+      if (document.activeElement instanceof HTMLInputElement) {
+        document.activeElement.blur();
+        await Promise.resolve();
+      }
+      if (pendingSavesRef.current.size > 0) {
+        const results = await Promise.all(Array.from(pendingSavesRef.current));
+        if (activeInvoiceIdRef.current !== targetId) return;
+        if (results.some((ok) => !ok)) {
+          message.warning('存在未保存成功的字段，请修正后再确认');
+          return;
+        }
+      }
+      if (activeInvoiceIdRef.current !== targetId) return;
+
+      await confirmInvoice(targetId);
+      if (activeInvoiceIdRef.current !== targetId) return;
       triggerStampAnimation();
       message.success('已核验确认 · 加盖印鉴');
       await fetchInvoice();
       window.dispatchEvent(new Event('invoice:refresh-shell'));
-      if (siblingIds.length > 1) {
-        window.setTimeout(() => stepInvoice(1), 540);
+      if (siblingIds.length > 1 && activeInvoiceIdRef.current === targetId) {
+        navTimerRef.current = window.setTimeout(() => {
+          navTimerRef.current = null;
+          if (activeInvoiceIdRef.current === targetId) {
+            stepInvoice(1);
+          }
+        }, 540);
       }
     } catch (err) {
-      message.error(extractApiErrorMessage(err, '确认发票失败'));
+      if (activeInvoiceIdRef.current === targetId) {
+        message.error(extractApiErrorMessage(err, '确认发票失败'));
+      }
     } finally {
-      setConfirming(false);
+      if (activeInvoiceIdRef.current === targetId) {
+        setConfirming(false);
+      }
     }
   }, [invoice, confirming, fetchInvoice, siblingIds.length, stepInvoice]);
 
   const handleStatusTransition = async (nextStatus: InvoiceStatus, label: string) => {
     if (!invoice) return;
+    const targetId = invoice.id;
     try {
-      const updated = await patchInvoice(invoice.id, { status: nextStatus });
-      setInvoice((prev) => (prev ? { ...prev, ...updated } : prev));
+      const updated = await patchInvoice(targetId, { status: nextStatus });
+      if (activeInvoiceIdRef.current !== targetId) return;
+      setInvoice((prev) => (prev && prev.id === targetId ? { ...prev, ...updated } : prev));
       message.success(`已更新状态为「${label}」`);
       window.dispatchEvent(new Event('invoice:refresh-shell'));
     } catch (err) {
-      message.error(extractApiErrorMessage(err, '状态更新失败'));
+      if (activeInvoiceIdRef.current === targetId) {
+        message.error(extractApiErrorMessage(err, '状态更新失败'));
+      }
     }
   };
 
@@ -367,6 +518,15 @@ export default function InvoiceDetailPage() {
     }
   };
 
+  const isPendingReviewForShortcut = Boolean(
+    invoice &&
+      !invoice.duplicate_warning &&
+      (invoice.status === InvoiceStatus.UPLOADED ||
+        invoice.status === InvoiceStatus.PROCESSING ||
+        invoice.status === InvoiceStatus.PENDING ||
+        invoice.status === InvoiceStatus.REVIEWING)
+  );
+
   // Keyboard shortcuts: J / K / Alt+Arrow for prev/next, Cmd+Enter for confirm & next
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -377,6 +537,7 @@ export default function InvoiceDetailPage() {
         target?.isContentEditable;
 
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        if (!isPendingReviewForShortcut || setModalOpen) return;
         e.preventDefault();
         void handleConfirmAndNext();
         return;
@@ -394,10 +555,22 @@ export default function InvoiceDetailPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [stepInvoice, handleConfirmAndNext]);
+  }, [stepInvoice, handleConfirmAndNext, isPendingReviewForShortcut, setModalOpen]);
 
   const handleFocusFromPreview = (zoneKey: string) => {
     setActiveZone(zoneKey);
+    if (zoneKey === 'total_with_tax' || zoneKey === 'amount' || zoneKey === 'tax_amount') {
+      setEditingAmountField(zoneKey);
+      window.setTimeout(() => {
+        const input = fieldInputRefs.current[zoneKey];
+        if (input) {
+          input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          input.focus();
+          input.select();
+        }
+      }, 20);
+      return;
+    }
     const input = fieldInputRefs.current[zoneKey];
     if (input) {
       input.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -442,7 +615,6 @@ export default function InvoiceDetailPage() {
     invoice.status === InvoiceStatus.PENDING ||
     invoice.status === InvoiceStatus.REVIEWING;
 
-  const wtParts = splitCurrency(invoice.total_with_tax);
   const inlineUrl = getInvoiceFileUrl(invoice.id, { inline: true });
   const downloadUrl = getInvoiceFileUrl(invoice.id, { download: true });
 
@@ -645,6 +817,49 @@ export default function InvoiceDetailPage() {
                       </span>
                     </button>
                   </div>
+                  <div className={styles.customDiffRow}>
+                    <input
+                      type="text"
+                      className={`mono ${styles.customDiffInput}`}
+                      value={customDiffValues[diff.id] ?? ''}
+                      onChange={(e) =>
+                        setCustomDiffValues((prev) => ({
+                          ...prev,
+                          [diff.id]: e.target.value,
+                        }))
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleResolveOneDiff(
+                            diff.id,
+                            'custom',
+                            customDiffValues[diff.id] ?? ''
+                          );
+                        }
+                      }}
+                      placeholder="若双引擎均有误，可手动输入正确值..."
+                      data-testid={`diff-custom-input-${diff.id}`}
+                    />
+                    <button
+                      type="button"
+                      className={`${styles.btn} ${styles.btnSm}`}
+                      disabled={
+                        resolvingDiffId === diff.id ||
+                        !(customDiffValues[diff.id] || '').trim()
+                      }
+                      onClick={() =>
+                        void handleResolveOneDiff(
+                          diff.id,
+                          'custom',
+                          customDiffValues[diff.id] ?? ''
+                        )
+                      }
+                      data-testid={`diff-custom-submit-${diff.id}`}
+                    >
+                      采纳手填
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -654,50 +869,121 @@ export default function InvoiceDetailPage() {
           <div className={styles.detailCard}>
             <div className={styles.detailCardHead}>
               <span>金额与报销核定</span>
-              <span className={styles.headHint}>悬停联动右图</span>
+              <span className={styles.headHint}>点击金额可原地修改 · 悬停联动右图</span>
             </div>
             <div className={styles.detailCardBody}>
               <div className={styles.amountGrid}>
-                <div
-                  className={`${styles.amountBox} ${
-                    activeZone === 'total_with_tax' ? styles.zoneActive : ''
-                  }`}
-                  onMouseEnter={() => setActiveZone('total_with_tax')}
-                  onMouseLeave={() => setActiveZone(null)}
-                >
-                  <div className={styles.amountBoxLabel}>价税合计</div>
-                  <div className={`tabular ${styles.amountBoxValLg}`}>
-                    <span className={styles.cur}>¥</span>
-                    {wtParts.intPart}
-                    <span className={styles.dec}>.{wtParts.decPart}</span>
-                  </div>
-                </div>
-                <div
-                  className={`${styles.amountBox} ${
-                    activeZone === 'amount' ? styles.zoneActive : ''
-                  }`}
-                  onMouseEnter={() => setActiveZone('amount')}
-                  onMouseLeave={() => setActiveZone(null)}
-                >
-                  <div className={styles.amountBoxLabel}>不含税额</div>
-                  <div className={`tabular ${styles.amountBoxVal}`}>
-                    {fmtPlain(invoice.amount)}
-                  </div>
-                </div>
-                <div
-                  className={`${styles.amountBox} ${
-                    activeZone === 'tax_amount' ? styles.zoneActive : ''
-                  }`}
-                  onMouseEnter={() => setActiveZone('tax_amount')}
-                  onMouseLeave={() => setActiveZone(null)}
-                >
-                  <div className={styles.amountBoxLabel}>
-                    税额{invoice.tax_rate ? ` (${invoice.tax_rate})` : ''}
-                  </div>
-                  <div className={`tabular ${styles.amountBoxVal}`}>
-                    {fmtPlain(invoice.tax_amount)}
-                  </div>
-                </div>
+                {(
+                  [
+                    {
+                      key: 'total_with_tax',
+                      label: '价税合计',
+                      large: true,
+                      raw: invoice.total_with_tax,
+                    },
+                    {
+                      key: 'amount',
+                      label: '不含税额',
+                      large: false,
+                      raw: invoice.amount,
+                    },
+                    {
+                      key: 'tax_amount',
+                      label: `税额${invoice.tax_rate ? ` (${invoice.tax_rate})` : ''}`,
+                      large: false,
+                      raw: invoice.tax_amount,
+                    },
+                  ] as const
+                ).map((item) => {
+                  const isEditing = editingAmountField === item.key;
+                  const parts =
+                    item.raw != null && !Number.isNaN(Number(item.raw))
+                      ? splitCurrency(item.raw)
+                      : null;
+                  return (
+                    <div
+                      key={item.key}
+                      className={`${styles.amountBox} ${
+                        activeZone === item.key ? styles.zoneActive : ''
+                      }`}
+                      onMouseEnter={() => setActiveZone(item.key)}
+                      onMouseLeave={() => setActiveZone(null)}
+                      onClick={() => {
+                        if (!isEditing) {
+                          setEditingAmountField(item.key);
+                          window.setTimeout(() => {
+                            const el = fieldInputRefs.current[item.key];
+                            el?.focus();
+                            el?.select();
+                          }, 10);
+                        }
+                      }}
+                      data-testid={`amount-box-${item.key}`}
+                    >
+                      <div className={styles.amountBoxLabelRow}>
+                        <span className={styles.amountBoxLabel}>{item.label}</span>
+                        <span className={styles.amountEditHint}>点击编辑</span>
+                      </div>
+                      {isEditing ? (
+                        <div className={styles.amountInlineWrap}>
+                          <span className={styles.cur}>¥</span>
+                          <input
+                            ref={(el) => {
+                              fieldInputRefs.current[item.key] = el;
+                            }}
+                            className={`mono ${styles.amountInlineInput}`}
+                            type="number"
+                            step="0.01"
+                            value={draft[item.key] ?? ''}
+                            onChange={(e) =>
+                              setDraft((prev) => ({ ...prev, [item.key]: e.target.value }))
+                            }
+                            onFocus={() => setActiveZone(item.key)}
+                            onBlur={(e) => {
+                              setEditingAmountField(null);
+                              setActiveZone(null);
+                              void saveFieldPatch(item.key, e.target.value);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.currentTarget.blur();
+                              } else if (e.key === 'Escape') {
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  [item.key]:
+                                    item.raw != null ? Number(item.raw).toFixed(2) : '',
+                                }));
+                                setEditingAmountField(null);
+                              }
+                            }}
+                            placeholder="0.00"
+                            data-testid={`amount-input-${item.key}`}
+                          />
+                        </div>
+                      ) : item.large ? (
+                        <div className={`tabular ${styles.amountBoxValLg}`}>
+                          {parts ? (
+                            <>
+                              <span className={styles.cur}>¥</span>
+                              {parts.intPart}
+                              <span className={styles.dec}>.{parts.decPart}</span>
+                            </>
+                          ) : (
+                            <span className={styles.amountMissing}>待补录</span>
+                          )}
+                        </div>
+                      ) : (
+                        <div className={`tabular ${styles.amountBoxVal}`}>
+                          {item.raw != null ? (
+                            fmtPlain(item.raw)
+                          ) : (
+                            <span className={styles.amountMissing}>待补录</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               {/* Approved Reimbursable Amount (Persisted via PATCH) */}
@@ -1044,6 +1330,7 @@ export default function InvoiceDetailPage() {
                     const [x0, y0, x1, y1] = box;
                     const isLit = activeZone === zoneKey;
                     const label = ZONE_LABELS[zoneKey] || zoneKey;
+                    const placeTagAbove = y1 > 0.82;
                     return (
                       <button
                         key={zoneKey}
@@ -1053,7 +1340,7 @@ export default function InvoiceDetailPage() {
                           left: `${(x0 * 100).toFixed(2)}%`,
                           top: `${(y0 * 100).toFixed(2)}%`,
                           width: `${Math.max(4, (x1 - x0) * 100).toFixed(2)}%`,
-                          height: `${Math.max(3, (y1 - y0) * 100).toFixed(2)}%`,
+                          height: `${Math.max(3.6, (y1 - y0) * 100).toFixed(2)}%`,
                         }}
                         onMouseEnter={() => setActiveZone(zoneKey)}
                         onMouseLeave={() => setActiveZone(null)}
@@ -1061,7 +1348,13 @@ export default function InvoiceDetailPage() {
                         title={`点击定位并编辑「${label}」`}
                         data-testid={`spatial-zone-${zoneKey}`}
                       >
-                        <span className={styles.hotspotTag}>票面定位 · {label}</span>
+                        <span
+                          className={`${styles.hotspotTag} ${
+                            placeTagAbove ? styles.hotspotTagAbove : ''
+                          }`}
+                        >
+                          票面定位 · {label}
+                        </span>
                       </button>
                     );
                   })}

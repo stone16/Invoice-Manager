@@ -19,6 +19,12 @@
   box-shadow: var(--shadow-modal);
   overflow: hidden;
   animation: cmdPop 150ms var(--ease-spring);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.modal:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-modal), 0 0 0 3px rgba(128, 128, 128, 0.14);
 }
 
 @keyframes cmdPop {
@@ -38,6 +44,11 @@
   gap: 10px;
   padding: 14px 16px;
   border-bottom: 1px solid var(--border-default);
+  transition: background-color 140ms ease;
+}
+
+.inputRow:focus-within {
+  background: var(--bg-hover);
 }
 
 .searchIcon {
@@ -52,6 +63,12 @@
   outline: none;
   font-size: 14px;
   color: var(--text-primary);
+}
+
+.input:focus,
+.input:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 .input::placeholder {

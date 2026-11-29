@@ -163,10 +163,14 @@ export default function LLMConfigModal({
     setTestFeedback({ state: 'idle', message: '已切换推荐模型，点击「测试连接」验证' });
   };
 
+  const isSelectedConfigured = Boolean(
+    selectedProvider !== OFFLINE_ID && status?.configured_providers.includes(selectedProvider)
+  );
+
   const handleTestConnection = async () => {
     if (selectedProvider === OFFLINE_ID) return;
     const trimmedKey = apiKey.trim();
-    if (!trimmedKey) {
+    if (!trimmedKey && !isSelectedConfigured) {
       setTestFeedback({ state: 'error', message: '请先输入 API 密钥' });
       return;
     }
@@ -217,7 +221,7 @@ export default function LLMConfigModal({
       }
 
       const trimmedKey = apiKey.trim();
-      if (!trimmedKey) {
+      if (!trimmedKey && !isSelectedConfigured) {
         setTestFeedback({ state: 'error', message: '保存前请输入 API 密钥' });
         setSaving(false);
         return;
@@ -282,7 +286,10 @@ export default function LLMConfigModal({
           <div className={styles.cardBadges}>
             {isActive && <span className={`${styles.miniTag} ${styles.miniTagActive}`}>使用中</span>}
             {!isActive && isConfigured && (
-              <span className={`${styles.miniTag} ${styles.miniTagSaved}`}>已配置</span>
+              <span className={`${styles.miniTag} ${styles.miniTagSaved}`}>
+                <span className={styles.savedDot} />
+                已配置
+              </span>
             )}
             {p.supports_vision && (
               <span className={`${styles.miniTag} ${styles.miniTagVision}`}>视觉</span>
@@ -407,6 +414,20 @@ export default function LLMConfigModal({
                     <div className={styles.offlineText}>
                       不向任何外部模型发送发票数据；直接读取数电 PDF 矢量文本层并对扫描件启用 PaddleOCR。点击下方「保存并启用」即可持久化该模式。
                     </div>
+                    <div className={styles.offlineTokenBox}>
+                      <label className={styles.formLabel}>
+                        <span>管理员令牌（可选，LLM_CONFIG_TOKEN）</span>
+                        <span className={styles.mutedLabel}>服务端开启令牌保护时填写</span>
+                      </label>
+                      <input
+                        className={`mono ${styles.inputText}`}
+                        type="password"
+                        value={configToken}
+                        onChange={(e) => setConfigToken(e.target.value)}
+                        placeholder="未配置 LLM_CONFIG_TOKEN 时可留空"
+                        data-testid="offline-config-token-input"
+                      />
+                    </div>
                   </div>
                 ) : (
                   selectedPreset && (
@@ -433,7 +454,11 @@ export default function LLMConfigModal({
                         <div>
                           <label className={styles.formLabel}>
                             <span>API 密钥</span>
-                            <span className={styles.requiredTag}>必填</span>
+                            {isSelectedConfigured ? (
+                              <span className={styles.mutedLabel}>已保存 · 留空保持不变</span>
+                            ) : (
+                              <span className={styles.requiredTag}>必填</span>
+                            )}
                           </label>
                           <input
                             className={`mono ${styles.inputText}`}
@@ -446,7 +471,11 @@ export default function LLMConfigModal({
                                 message: '点击「测试连接」验证密钥与模型可用性',
                               });
                             }}
-                            placeholder={`粘贴 ${selectedPreset.name} API Key...`}
+                            placeholder={
+                              isSelectedConfigured
+                                ? '已保存，留空保持不变'
+                                : `粘贴 ${selectedPreset.name} API Key...`
+                            }
                             data-testid="api-key-input"
                           />
                         </div>

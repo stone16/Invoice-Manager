@@ -31,6 +31,7 @@ interface QueueItem {
 }
 
 const STEP_LABELS = ['上传原件', '本地 OCR', 'AI 双重比对', '查重入库'] as const;
+const UPLOAD_BATCH_SIZE = 20;
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -48,6 +49,7 @@ export default function UploadPage() {
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pollTimersRef = useRef<Map<string, number>>(new Map());
+  const isMountedRef = useRef(true);
 
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [dragOver, setDragOver] = useState(false);
@@ -58,32 +60,44 @@ export default function UploadPage() {
   const [seedingDemo, setSeedingDemo] = useState(false);
 
   useEffect(() => {
+    isMountedRef.current = true;
     void (async () => {
       try {
         const sets = await listReimbursementSets();
-        setReimbSets(sets);
+        if (isMountedRef.current) {
+          setReimbSets(sets);
+        }
       } catch {
         // Non-blocking
       }
     })();
 
     return () => {
+      isMountedRef.current = false;
       pollTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
       pollTimersRef.current.clear();
     };
   }, []);
 
   const updateItem = useCallback((uid: string, patch: Partial<QueueItem>) => {
+    if (!isMountedRef.current) return;
     setQueue((prev) => prev.map((it) => (it.uid === uid ? { ...it, ...patch } : it)));
   }, []);
 
   const startPollingInvoice = useCallback(
     (uid: string, invoiceId: number, initialDupWarn?: string | null) => {
+      if (!isMountedRef.current) return;
+      const prevTimer = pollTimersRef.current.get(uid);
+      if (prevTimer) {
+        window.clearTimeout(prevTimer);
+      }
       let attempts = 0;
       const poll = async () => {
+        if (!isMountedRef.current) return;
         attempts += 1;
         try {
           const detail = await getInvoice(invoiceId);
+          if (!isMountedRef.current) return;
           const dupWarn = detail.duplicate_warning || initialDupWarn;
 
           if (detail.status === InvoiceStatus.UPLOADED) {
@@ -140,9 +154,11 @@ export default function UploadPage() {
             return;
           }
 
+          if (!isMountedRef.current) return;
           const timer = window.setTimeout(() => void poll(), 900);
           pollTimersRef.current.set(uid, timer);
         } catch {
+          if (!isMountedRef.current) return;
           if (attempts >= 5) {
             updateItem(uid, {
               state: 'error',
@@ -160,6 +176,81 @@ export default function UploadPage() {
       pollTimersRef.current.set(uid, timer);
     },
     [updateItem]
+  );
+
+  const uploadItemBatch = useCallback(
+    async (items: QueueItem[]) => {
+      const uploadable = items.filter((it) => Boolean(it.file));
+      if (!uploadable.length) return;
+
+      for (let offset = 0; offset < uploadable.length; offset += UPLOAD_BATCH_SIZE) {
+        const chunk = uploadable.slice(offset, offset + UPLOAD_BATCH_SIZE);
+        chunk.forEach((it) => {
+          updateItem(it.uid, {
+            stage: 1,
+            state: 'running',
+            summary:
+              chunk.length > 1
+                ? `正在批量上传原件（本批 ${chunk.length} 个文件）...`
+                : '正在上传原件至本地票据库...',
+          });
+        });
+
+        try {
+          const responses = await uploadInvoices(chunk.map((it) => it.file!));
+          if (!isMountedRef.current) return;
+          const setsToAttach = new Map<number, number[]>();
+
+          chunk.forEach((item, idx) => {
+            const res = responses[idx];
+            if (!res || res.status !== 'success' || !res.id) {
+              updateItem(item.uid, {
+                stage: 1,
+                state: 'error',
+                summary: res?.message || '上传失败，请检查文件格式与大小',
+              });
+              return;
+            }
+
+            if (item.ownerPreset && item.ownerPreset.trim()) {
+              void patchInvoice(res.id, { owner: item.ownerPreset.trim() }).catch(() => {});
+            }
+            if (item.setPresetId) {
+              const bucket = setsToAttach.get(item.setPresetId) || [];
+              bucket.push(res.id);
+              setsToAttach.set(item.setPresetId, bucket);
+            }
+
+            updateItem(item.uid, {
+              invoiceId: res.id,
+              stage: 2,
+              state: 'running',
+              duplicateWarning: res.duplicate_warning,
+              summary: res.duplicate_warning
+                ? `上传完成（${res.duplicate_warning}），正在解析字段...`
+                : '上传完成，正在执行本地 OCR 与文本层提取...',
+            });
+
+            startPollingInvoice(item.uid, res.id, res.duplicate_warning);
+          });
+
+          setsToAttach.forEach((invIds, setId) => {
+            void addItemsToReimbursementSet(setId, invIds).catch(() => {});
+          });
+        } catch (err) {
+          if (!isMountedRef.current) return;
+          const errMsg = extractApiErrorMessage(err, '上传失败，请点击单文件重试');
+          chunk.forEach((item) => {
+            updateItem(item.uid, {
+              stage: 1,
+              state: 'error',
+              summary: errMsg,
+            });
+          });
+        }
+      }
+    },
+    [updateItem, startPollingInvoice]
   );
 
   const uploadSingleItem = useCallback(
@@ -184,52 +275,9 @@ export default function UploadPage() {
         return;
       }
 
-      updateItem(item.uid, {
-        stage: 1,
-        state: 'running',
-        summary: '正在上传原件至本地票据库...',
-      });
-
-      try {
-        const responses = await uploadInvoices([item.file]);
-        const res = responses[0];
-        if (!res || res.status !== 'success' || !res.id) {
-          updateItem(item.uid, {
-            stage: 1,
-            state: 'error',
-            summary: res?.message || '上传失败，请检查文件格式与大小',
-          });
-          return;
-        }
-
-        // Apply optional owner / reimbursement set preset asynchronously
-        if (item.ownerPreset && item.ownerPreset.trim()) {
-          void patchInvoice(res.id, { owner: item.ownerPreset.trim() }).catch(() => {});
-        }
-        if (item.setPresetId) {
-          void addItemsToReimbursementSet(item.setPresetId, [res.id]).catch(() => {});
-        }
-
-        updateItem(item.uid, {
-          invoiceId: res.id,
-          stage: 2,
-          state: 'running',
-          duplicateWarning: res.duplicate_warning,
-          summary: res.duplicate_warning
-            ? `上传完成（${res.duplicate_warning}），正在解析字段...`
-            : '上传完成，正在执行本地 OCR 与文本层提取...',
-        });
-
-        startPollingInvoice(item.uid, res.id, res.duplicate_warning);
-      } catch (err) {
-        updateItem(item.uid, {
-          stage: 1,
-          state: 'error',
-          summary: extractApiErrorMessage(err, '上传失败，请点击单文件重试'),
-        });
-      }
+      await uploadItemBatch([item]);
     },
-    [updateItem, startPollingInvoice]
+    [updateItem, startPollingInvoice, uploadItemBatch]
   );
 
   const enqueueFiles = useCallback(
@@ -268,19 +316,17 @@ export default function UploadPage() {
       setQueue((prev) => [...validItems, ...prev]);
 
       if (!manualStageMode) {
-        validItems.forEach((it) => {
-          void uploadSingleItem(it);
-        });
+        void uploadItemBatch(validItems);
       }
     },
-    [manualStageMode, defaultOwner, defaultSetId, uploadSingleItem]
+    [manualStageMode, defaultOwner, defaultSetId, uploadItemBatch]
   );
 
   const handleStartStaged = () => {
     const staged = queue.filter((q) => q.state === 'staged');
-    staged.forEach((it) => {
-      void uploadSingleItem(it);
-    });
+    if (staged.length > 0) {
+      void uploadItemBatch(staged);
+    }
   };
 
   const handleRemoveItem = (uid: string) => {

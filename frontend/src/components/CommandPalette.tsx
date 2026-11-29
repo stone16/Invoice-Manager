@@ -210,6 +210,7 @@ export default function CommandPalette({
           entries.length ? (prev - 1 + entries.length) % entries.length : 0
         );
       } else if (e.key === 'Enter') {
+        if (e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         entries[activeIdx]?.run();
       }

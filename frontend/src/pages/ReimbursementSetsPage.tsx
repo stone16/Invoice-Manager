@@ -289,7 +289,7 @@ function ReimbursementSetsPage() {
     {
       title: '序号',
       key: 'seq',
-      width: 56,
+      width: 52,
       align: 'center',
       render: (_val, _record, index) => <span className="mono">{index + 1}</span>,
     },
@@ -297,7 +297,7 @@ function ReimbursementSetsPage() {
       title: '完整 20 位发票号码',
       dataIndex: 'invoice_number',
       key: 'invoice_number',
-      width: 224,
+      width: 214,
       render: (val: string | null, record) => (
         <button
           type="button"
@@ -312,21 +312,21 @@ function ReimbursementSetsPage() {
       title: '开票日期',
       dataIndex: 'issue_date',
       key: 'issue_date',
-      width: 112,
+      width: 104,
       render: (val: string | null) => <span className="mono">{val || '-'}</span>,
     },
     {
       title: '销售方',
       dataIndex: 'seller_name',
       key: 'seller_name',
-      ellipsis: true,
+      ellipsis: { showTitle: true },
       render: (val: string | null) => val || '-',
     },
     {
       title: '票面 / 实报',
       dataIndex: 'total_with_tax',
       key: 'total_with_tax',
-      width: 136,
+      width: 118,
       align: 'right',
       render: (val, record) => {
         const wt = Number(val ?? 0);
@@ -347,13 +347,13 @@ function ReimbursementSetsPage() {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 84,
+      width: 72,
       render: (status: string) => <Tag style={{ marginRight: 0 }}>{status}</Tag>,
     },
     {
       title: '操作',
       key: 'actions',
-      width: 146,
+      width: 118,
       align: 'right',
       render: (_, record, index) => (
         <Space size={4}>
@@ -379,7 +379,7 @@ function ReimbursementSetsPage() {
             okText="移出"
             cancelText="取消"
           >
-            <Button size="small" danger type="link">
+            <Button size="small" danger type="link" style={{ paddingInline: 4 }}>
               移出
             </Button>
           </Popconfirm>
@@ -584,9 +584,13 @@ function ReimbursementSetsPage() {
                   >
                     打包下载 ZIP
                   </Button>
-                  <Button type="link" onClick={() => navigate('/')}>
+                  <button
+                    type="button"
+                    className={styles.backToWorkbenchBtn}
+                    onClick={() => navigate('/')}
+                  >
                     前往工作台挑票 →
-                  </Button>
+                  </button>
                 </div>
               </div>
 
@@ -645,6 +649,7 @@ function ReimbursementSetsPage() {
                   rowKey="invoice_id"
                   columns={columns}
                   dataSource={detail.items}
+                  tableLayout="fixed"
                   pagination={false}
                   size="small"
                   locale={{ emptyText: '当前报销集暂无发票，请前往「发票工作台」勾选发票后加入' }}

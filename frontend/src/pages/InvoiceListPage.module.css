@@ -390,13 +390,15 @@
 }
 
 .batchBtnSeal {
-  background: var(--brand-seal);
-  border-color: var(--brand-seal);
-  color: #FFFFFF;
+  background: var(--bg-surface);
+  border-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .batchBtnSeal:hover {
-  background: var(--brand-seal-hover);
+  background: var(--bg-subtle);
+  border-color: var(--bg-subtle);
 }
 
 .batchBtnDanger {
@@ -493,9 +495,10 @@
 }
 
 .typeChipSpecial {
-  border-color: var(--brand-seal-border);
-  background: var(--brand-seal-soft);
-  color: var(--brand-seal-text);
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 500;
 }
 
 .cellMain {
@@ -522,6 +525,12 @@
   font-size: 14px;
   font-weight: 650;
   color: var(--text-primary);
+}
+
+.amountMissing {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
 }
 
 .amountCur {

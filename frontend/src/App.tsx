@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, useParams } from 'react-router-dom';
 import UploadPage from './pages/UploadPage';
 import InvoiceListPage from './pages/InvoiceListPage';
 import InvoiceDetailPage from './pages/InvoiceDetailPage';
@@ -14,6 +14,11 @@ import {
   listReimbursementSets,
 } from './services/api';
 import type { LLMStatusResponse } from './types/invoice';
+
+function InvoiceDetailRoute() {
+  const { id } = useParams<{ id: string }>();
+  return <InvoiceDetailPage key={id || 'none'} />;
+}
 
 function AppContent() {
   const [llmConfigOpen, setLlmConfigOpen] = useState(false);
@@ -90,7 +95,7 @@ function AppContent() {
         <Route path="/" element={<InvoiceListPage />} />
         <Route path="/upload" element={<UploadPage />} />
         <Route path="/reimbursement-sets" element={<ReimbursementSetsPage />} />
-        <Route path="/invoices/:id" element={<InvoiceDetailPage />} />
+        <Route path="/invoices/:id" element={<InvoiceDetailRoute />} />
       </Routes>
 
       <LLMConfigModal

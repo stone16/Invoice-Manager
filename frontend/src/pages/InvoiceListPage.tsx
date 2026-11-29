@@ -109,6 +109,7 @@ export default function InvoiceListPage() {
   // Drag overlay state
   const [dragActive, setDragActive] = useState(false);
   const dragDepthRef = useRef(0);
+  const requestSeqRef = useRef(0);
   const [seedingDemo, setSeedingDemo] = useState(false);
 
   // Batch reimbursement set modals
@@ -155,6 +156,8 @@ export default function InvoiceListPage() {
   }, [debouncedQuery, ownerFilter, activeTab]);
 
   const fetchWorkbench = useCallback(async () => {
+    const reqSeq = ++requestSeqRef.current;
+    const isLatest = () => reqSeq === requestSeqRef.current;
     setLoading(true);
     try {
       const filters = buildFilterParams();
@@ -162,15 +165,19 @@ export default function InvoiceListPage() {
         listInvoices({ page, page_size: pageSize, ...filters }),
         getFilteredStatistics(filters),
       ]);
+      if (!isLatest()) return;
       setInvoices(listResp.items);
       setTotal(listResp.total);
       setStats(statsResp);
       window.dispatchEvent(new Event('invoice:refresh-shell'));
     } catch (error) {
+      if (!isLatest()) return;
       message.error('获取发票台账失败');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (isLatest()) {
+        setLoading(false);
+      }
     }
   }, [page, pageSize, buildFilterParams]);
 
@@ -804,11 +811,16 @@ export default function InvoiceListPage() {
                     const checked = selectedIds.includes(inv.id);
                     const statusInfo = getStatusDisplay(inv);
                     const typeChip = inferTypeChip(inv);
-                    const wt = Number(inv.total_with_tax ?? 0);
+                    const hasTotal = inv.total_with_tax != null && !Number.isNaN(Number(inv.total_with_tax));
+                    const wt = hasTotal ? Number(inv.total_with_tax) : 0;
                     const reimb =
                       inv.reimbursable_amount != null ? Number(inv.reimbursable_amount) : wt;
-                    const hasReimbDiff = Math.abs(reimb - wt) > 0.01;
-                    const wtParts = splitCurrency(wt);
+                    const hasReimbDiff =
+                      hasTotal &&
+                      inv.reimbursable_amount != null &&
+                      Math.abs(reimb - wt) > 0.01;
+                    const wtParts = hasTotal ? splitCurrency(wt) : null;
+                    const hasTax = inv.tax_amount != null && !Number.isNaN(Number(inv.tax_amount));
                     const isCatHit = Boolean(
                       highlightCategory && inv.category === highlightCategory
                     );
@@ -858,18 +870,22 @@ export default function InvoiceListPage() {
                           </td>
                         )}
                         <td className={styles.numCol}>
-                          <div className={`tabular ${styles.amountMain}`}>
-                            <span className={styles.amountCur}>¥</span>
-                            {wtParts.intPart}
-                            <span className={styles.amountDec}>.{wtParts.decPart}</span>
-                          </div>
+                          {wtParts ? (
+                            <div className={`tabular ${styles.amountMain}`}>
+                              <span className={styles.amountCur}>¥</span>
+                              {wtParts.intPart}
+                              <span className={styles.amountDec}>.{wtParts.decPart}</span>
+                            </div>
+                          ) : (
+                            <div className={styles.amountMissing}>待补录</div>
+                          )}
                           {hasReimbDiff ? (
                             <div className={`tabular ${styles.amountReimbBadge}`}>
                               实报 {fmtPlain(reimb)}
                             </div>
                           ) : (
                             <div className={`tabular ${styles.cellSub}`}>
-                              税额 {fmtPlain(inv.tax_amount)}
+                              税额 {hasTax ? fmtPlain(inv.tax_amount) : '–'}
                               {inv.tax_rate ? ` (${inv.tax_rate})` : ''}
                             </div>
                           )}
