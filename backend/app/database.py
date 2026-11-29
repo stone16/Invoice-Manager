@@ -21,17 +21,24 @@ _INVOICE_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("reimbursable_amount", "NUMERIC(12, 2)", "NUMERIC(12, 2)"),
     ("reimbursement_note", "TEXT", "TEXT"),
     ("field_bboxes", "JSON", "JSON"),
+    ("demo_fixture_id", "VARCHAR(64)", "VARCHAR(64)"),
 )
 
 
 def _ensure_invoice_columns_sync(sync_conn) -> None:
-    """Idempotently add backward-compatible nullable columns to existing invoices tables."""
+    """Idempotently add backward-compatible nullable columns and indexes to existing invoices tables."""
     dialect = getattr(getattr(sync_conn, "dialect", None), "name", "")
     if dialect == "postgresql":
         for col_name, pg_type, _sqlite_type in _INVOICE_MIGRATION_COLUMNS:
             sync_conn.execute(
                 text(f"ALTER TABLE invoices ADD COLUMN IF NOT EXISTS {col_name} {pg_type}")
             )
+        sync_conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_invoices_demo_fixture_id "
+                "ON invoices (demo_fixture_id)"
+            )
+        )
     elif dialect == "sqlite":
         rows = sync_conn.execute(text("PRAGMA table_info(invoices)")).fetchall()
         existing = {row[1] for row in rows}
@@ -40,6 +47,12 @@ def _ensure_invoice_columns_sync(sync_conn) -> None:
                 sync_conn.execute(
                     text(f"ALTER TABLE invoices ADD COLUMN {col_name} {sqlite_type}")
                 )
+        sync_conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_invoices_demo_fixture_id "
+                "ON invoices (demo_fixture_id)"
+            )
+        )
 
 
 async def init_db(target_engine=None) -> None:

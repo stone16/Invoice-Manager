@@ -182,11 +182,13 @@ def extract_pdf_field_bboxes(
                             break
 
                 if matched_box is not None:
+                    pad_x = 0.005
+                    pad_y = 0.006
                     bboxes[key] = [
-                        _clamp01(matched_box["x0"] / width),
-                        _clamp01(matched_box["top"] / height),
-                        _clamp01(matched_box["x1"] / width),
-                        _clamp01(matched_box["bottom"] / height),
+                        _clamp01(matched_box["x0"] / width - pad_x),
+                        _clamp01(matched_box["top"] / height - pad_y),
+                        _clamp01(matched_box["x1"] / width + pad_x),
+                        _clamp01(matched_box["bottom"] / height + pad_y),
                     ]
 
             return bboxes

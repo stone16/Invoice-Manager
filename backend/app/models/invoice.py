@@ -56,6 +56,7 @@ class Invoice(Base):
     reimbursable_amount = Column(Numeric(12, 2), nullable=True)  # 核定实报金额
     reimbursement_note = Column(Text, nullable=True)  # 实报核减说明
     field_bboxes = Column(JSON, nullable=True)  # 字段归一化坐标框 {field: [x0, y0, x1, y1]}
+    demo_fixture_id = Column(String(64), nullable=True, unique=True)  # 合成演示种子唯一来源标识
 
     # Status management
     status = Column(SQLEnum(InvoiceStatus), default=InvoiceStatus.PENDING, nullable=False)

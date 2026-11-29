@@ -1,11 +1,14 @@
 from typing import Dict, Optional, List, Sequence
 from io import BytesIO
 from datetime import date
+import logging
 import re
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query, BackgroundTasks, Request
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
+from sqlalchemy.orm import defer
+from sqlalchemy import select, func, or_, text
 from decimal import Decimal
 
 from app.database import get_db
@@ -20,12 +23,20 @@ from app.config import get_settings
 from app.services.audit_service import log_audit_no_commit, get_client_info
 from app.services.reimbursement_service import (
     compute_duplicate_warnings_for_invoices,
+    count_global_duplicate_invoices,
     detect_upload_duplicate_warning,
+    is_postgresql,
 )
 from app.rate_limit import limiter
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 router = APIRouter()
+
+
+def _select_invoice_meta():
+    """Select Invoice ORM rows while deferring the heavy binary file_data column."""
+    return select(Invoice).options(defer(Invoice.file_data))
 
 
 def _parse_invoice_ids(invoice_ids: Optional[str]) -> Optional[List[int]]:
@@ -258,12 +269,18 @@ _CATEGORY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("办公", re.compile(r"办公|文具|耗材|外设|纸品|电子产品|电脑|器材", re.I)),
 )
 
-_DEMO_SEED_NUMBERS = (
-    "26310000008800000101",
-    "26310000008800000102",
-    "26310000008800000103",
-    "26310000008800000105",
+_DEMO_FIXTURE_IDS: tuple[str, ...] = (
+    "demo-yunsan-cloud",
+    "demo-jincheng-hotel-1",
+    "demo-qingsong-db",
+    "demo-jincheng-hotel-2",
+    "demo-chenguang-office",
 )
+_DEMO_SEED_LOCK_KEY = 726310001
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def classify_invoice_category(item_name: Optional[str], seller_name: Optional[str] = None) -> str:
@@ -303,13 +320,13 @@ def _apply_invoice_filters(
     if buyer_name:
         query = query.where(Invoice.buyer_name == buyer_name)
     if q and q.strip():
-        kw = f"%{q.strip()}%"
+        kw = f"%{_escape_like(q.strip())}%"
         query = query.where(
             or_(
-                Invoice.invoice_number.ilike(kw),
-                Invoice.seller_name.ilike(kw),
-                Invoice.buyer_name.ilike(kw),
-                Invoice.item_name.ilike(kw),
+                Invoice.invoice_number.ilike(kw, escape="\\"),
+                Invoice.seller_name.ilike(kw, escape="\\"),
+                Invoice.buyer_name.ilike(kw, escape="\\"),
+                Invoice.item_name.ilike(kw, escape="\\"),
             )
         )
     if start_date:
@@ -465,16 +482,16 @@ def _build_demo_pdf(
 
 
 _DEMO_FIELD_BBOXES = {
-    "invoice_number": [0.68, 0.07, 0.94, 0.11],
-    "issue_date": [0.68, 0.11, 0.90, 0.15],
-    "buyer_name": [0.06, 0.25, 0.48, 0.31],
-    "buyer_tax_id": [0.06, 0.31, 0.48, 0.36],
-    "seller_name": [0.52, 0.25, 0.94, 0.31],
-    "seller_tax_id": [0.52, 0.31, 0.94, 0.36],
-    "item_name": [0.06, 0.46, 0.54, 0.56],
-    "amount": [0.55, 0.46, 0.70, 0.54],
-    "tax_amount": [0.80, 0.46, 0.93, 0.54],
-    "total_with_tax": [0.54, 0.71, 0.78, 0.77],
+    "invoice_number": [0.676, 0.068, 0.946, 0.104],
+    "issue_date": [0.676, 0.102, 0.900, 0.138],
+    "buyer_name": [0.062, 0.256, 0.484, 0.296],
+    "buyer_tax_id": [0.062, 0.298, 0.484, 0.340],
+    "seller_name": [0.510, 0.256, 0.936, 0.296],
+    "seller_tax_id": [0.510, 0.298, 0.936, 0.340],
+    "item_name": [0.062, 0.464, 0.520, 0.510],
+    "amount": [0.546, 0.464, 0.700, 0.510],
+    "tax_amount": [0.796, 0.464, 0.936, 0.510],
+    "total_with_tax": [0.546, 0.706, 0.742, 0.752],
 }
 
 
@@ -483,10 +500,15 @@ async def seed_demo_invoices(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    """Idempotently seed 5 clearly synthetic demo invoices for instant empty-state onboarding."""
+    """Idempotently seed 5 clearly synthetic demo invoices with concurrency-safe provenance IDs."""
+    if is_postgresql(db):
+        await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _DEMO_SEED_LOCK_KEY})
+
     existing = (
         await db.execute(
-            select(Invoice).where(Invoice.invoice_number.in_(_DEMO_SEED_NUMBERS))
+            _select_invoice_meta()
+            .where(Invoice.demo_fixture_id.in_(_DEMO_FIXTURE_IDS))
+            .order_by(Invoice.id.asc())
         )
     ).scalars().all()
     if existing:
@@ -499,6 +521,7 @@ async def seed_demo_invoices(
 
     specs = [
         {
+            "fixture_id": "demo-yunsan-cloud",
             "file_name": "demo_20261124_yunsan_cloud.pdf",
             "invoice_number": "26310000008800000101",
             "issue_date": date(2026, 11, 24),
@@ -525,6 +548,7 @@ async def seed_demo_invoices(
             ],
         },
         {
+            "fixture_id": "demo-jincheng-hotel-1",
             "file_name": "demo_20261122_jincheng_hotel.pdf",
             "invoice_number": "26310000008800000102",
             "issue_date": date(2026, 11, 22),
@@ -548,6 +572,7 @@ async def seed_demo_invoices(
             "diffs": [],
         },
         {
+            "fixture_id": "demo-qingsong-db",
             "file_name": "demo_20261120_qingsong_db.pdf",
             "invoice_number": "26310000008800000103",
             "issue_date": date(2026, 11, 20),
@@ -571,6 +596,7 @@ async def seed_demo_invoices(
             "diffs": [],
         },
         {
+            "fixture_id": "demo-jincheng-hotel-2",
             "file_name": "demo_20261122_jincheng_hotel_dup.pdf",
             "invoice_number": "26310000008800000102",
             "issue_date": date(2026, 11, 22),
@@ -594,6 +620,7 @@ async def seed_demo_invoices(
             "diffs": [],
         },
         {
+            "fixture_id": "demo-chenguang-office",
             "file_name": "demo_20261028_chenguang_office.pdf",
             "invoice_number": "26310000008800000105",
             "issue_date": date(2026, 10, 28),
@@ -619,79 +646,97 @@ async def seed_demo_invoices(
     ]
 
     created_ids: List[int] = []
-    for spec in specs:
-        pdf_bytes = _build_demo_pdf(
-            invoice_number=spec["invoice_number"],
-            issue_date=spec["issue_date"].isoformat(),
-            seller_name=spec["seller_name"],
-            buyer_name=spec["buyer_name"],
-            total_with_tax=f"{spec['total_with_tax']:.2f}",
-            amount=f"{spec['amount']:.2f}",
-            tax_amount=f"{spec['tax_amount']:.2f}",
-            tax_rate=spec["tax_rate"],
-        )
-        inv = Invoice(
-            file_name=spec["file_name"],
-            file_type="pdf",
-            file_data=pdf_bytes,
-            invoice_number=spec["invoice_number"],
-            issue_date=spec["issue_date"],
-            buyer_name=spec["buyer_name"],
-            buyer_tax_id=spec["buyer_tax_id"],
-            seller_name=spec["seller_name"],
-            seller_tax_id=spec["seller_tax_id"],
-            item_name=spec["item_name"],
-            specification=spec["specification"],
-            unit=spec["unit"],
-            quantity=spec["quantity"],
-            unit_price=spec["unit_price"],
-            amount=spec["amount"],
-            tax_rate=spec["tax_rate"],
-            tax_amount=spec["tax_amount"],
-            total_with_tax=spec["total_with_tax"],
-            reimbursable_amount=spec["reimbursable_amount"],
-            reimbursement_note=spec["reimbursement_note"],
-            field_bboxes=dict(_DEMO_FIELD_BBOXES),
-            status=spec["status"],
-            owner=spec["owner"],
-        )
-        db.add(inv)
-        await db.flush()
-        created_ids.append(inv.id)
+    try:
+        for spec in specs:
+            pdf_bytes = _build_demo_pdf(
+                invoice_number=spec["invoice_number"],
+                issue_date=spec["issue_date"].isoformat(),
+                seller_name=spec["seller_name"],
+                buyer_name=spec["buyer_name"],
+                total_with_tax=f"{spec['total_with_tax']:.2f}",
+                amount=f"{spec['amount']:.2f}",
+                tax_amount=f"{spec['tax_amount']:.2f}",
+                tax_rate=spec["tax_rate"],
+            )
+            inv = Invoice(
+                file_name=spec["file_name"],
+                file_type="pdf",
+                file_data=pdf_bytes,
+                invoice_number=spec["invoice_number"],
+                issue_date=spec["issue_date"],
+                buyer_name=spec["buyer_name"],
+                buyer_tax_id=spec["buyer_tax_id"],
+                seller_name=spec["seller_name"],
+                seller_tax_id=spec["seller_tax_id"],
+                item_name=spec["item_name"],
+                specification=spec["specification"],
+                unit=spec["unit"],
+                quantity=spec["quantity"],
+                unit_price=spec["unit_price"],
+                amount=spec["amount"],
+                tax_rate=spec["tax_rate"],
+                tax_amount=spec["tax_amount"],
+                total_with_tax=spec["total_with_tax"],
+                reimbursable_amount=spec["reimbursable_amount"],
+                reimbursement_note=spec["reimbursement_note"],
+                field_bboxes=dict(_DEMO_FIELD_BBOXES),
+                demo_fixture_id=spec["fixture_id"],
+                status=spec["status"],
+                owner=spec["owner"],
+            )
+            db.add(inv)
+            await db.flush()
+            created_ids.append(inv.id)
 
-        if spec["diffs"]:
-            db.add(
-                OcrResult(
-                    invoice_id=inv.id,
-                    invoice_number=spec["invoice_number"],
-                    buyer_tax_id="91310115MA1K4B23SX",
-                    tax_amount="192.40",
-                    total_with_tax=f"{spec['total_with_tax']:.2f}",
-                )
-            )
-            db.add(
-                LlmResult(
-                    invoice_id=inv.id,
-                    invoice_number=spec["invoice_number"],
-                    buyer_tax_id=spec["buyer_tax_id"],
-                    tax_amount=f"{spec['tax_amount']:.2f}",
-                    total_with_tax=f"{spec['total_with_tax']:.2f}",
-                )
-            )
-            for fname, ocr_val, llm_val in spec["diffs"]:
+            if spec["diffs"]:
                 db.add(
-                    ParsingDiff(
+                    OcrResult(
                         invoice_id=inv.id,
-                        field_name=fname,
-                        ocr_value=ocr_val,
-                        llm_value=llm_val,
-                        final_value=llm_val,
-                        source="llm",
-                        resolved=0,
+                        invoice_number=spec["invoice_number"],
+                        buyer_tax_id="91310115MA1K4B23SX",
+                        tax_amount="192.40",
+                        total_with_tax=f"{spec['total_with_tax']:.2f}",
                     )
                 )
+                db.add(
+                    LlmResult(
+                        invoice_id=inv.id,
+                        invoice_number=spec["invoice_number"],
+                        buyer_tax_id=spec["buyer_tax_id"],
+                        tax_amount=f"{spec['tax_amount']:.2f}",
+                        total_with_tax=f"{spec['total_with_tax']:.2f}",
+                    )
+                )
+                for fname, ocr_val, llm_val in spec["diffs"]:
+                    db.add(
+                        ParsingDiff(
+                            invoice_id=inv.id,
+                            field_name=fname,
+                            ocr_value=ocr_val,
+                            llm_value=llm_val,
+                            final_value=llm_val,
+                            source="llm",
+                            resolved=0,
+                        )
+                    )
 
-    await db.commit()
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        committed = (
+            await db.execute(
+                _select_invoice_meta()
+                .where(Invoice.demo_fixture_id.in_(_DEMO_FIXTURE_IDS))
+                .order_by(Invoice.id.asc())
+            )
+        ).scalars().all()
+        return {
+            "seeded": False,
+            "count": len(committed),
+            "invoice_ids": [inv.id for inv in committed],
+            "message": f"演示发票已存在（共 {len(committed)} 张）",
+        }
+
     return {
         "seeded": True,
         "count": len(created_ids),
@@ -701,15 +746,32 @@ async def seed_demo_invoices(
 
 
 @router.delete("/demo-seed")
-async def clear_demo_invoices(db: AsyncSession = Depends(get_db)):
-    """Remove previously seeded synthetic demo invoices."""
+async def clear_demo_invoices(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove only previously seeded synthetic demo invoices identified by demo_fixture_id."""
     existing = (
         await db.execute(
-            select(Invoice).where(Invoice.invoice_number.in_(_DEMO_SEED_NUMBERS))
+            _select_invoice_meta().where(Invoice.demo_fixture_id.in_(_DEMO_FIXTURE_IDS))
         )
     ).scalars().all()
+    client_info = get_client_info(request)
     count = len(existing)
     for inv in existing:
+        await log_audit_no_commit(
+            db=db,
+            entity_type="invoice",
+            entity_id=inv.id,
+            action="delete",
+            old_value={
+                "file_name": inv.file_name,
+                "invoice_number": inv.invoice_number,
+                "demo_fixture_id": inv.demo_fixture_id,
+            },
+            ip_address=client_info.get("ip_address"),
+            user_agent=client_info.get("user_agent"),
+        )
         await db.delete(inv)
     await db.commit()
     return {"deleted_count": count, "message": f"已清理 {count} 张演示发票"}
@@ -737,7 +799,7 @@ async def list_invoices(
     eff_end = end_date or date_to
 
     query = _apply_invoice_filters(
-        select(Invoice),
+        _select_invoice_meta(),
         q=q,
         status=status,
         status_group=status_group,
@@ -761,8 +823,17 @@ async def list_invoices(
         start_idx = (page - 1) * page_size
         invoices = filtered[start_idx : start_idx + page_size]
     else:
-        count_query = select(func.count()).select_from(query.subquery())
-        total = await db.scalar(count_query) or 0
+        count_stmt = _apply_invoice_filters(
+            select(func.count(Invoice.id)),
+            q=q,
+            status=status,
+            status_group=status_group,
+            owner=owner,
+            buyer_name=buyer_name,
+            start_date=eff_start,
+            end_date=eff_end,
+        )
+        total = await db.scalar(count_stmt) or 0
         result = await db.execute(
             query.order_by(Invoice.created_at.desc())
             .offset((page - 1) * page_size)
@@ -812,7 +883,7 @@ async def get_statistics(
     eff_end = end_date or date_to
 
     query = _apply_invoice_filters(
-        select(Invoice),
+        _select_invoice_meta(),
         q=q,
         status=status,
         status_group=status_group,
@@ -862,13 +933,11 @@ async def get_statistics(
     buyers_sorted = [b for b, _ in sorted(buyer_freq.items(), key=lambda x: (-x[1], x[0]))]
     owners_sorted = sorted(owner_set)
 
-    # Global duplicate count (fast when unfiltered, reuse dup_warnings if same size)
+    # Global duplicate count without loading file_data blobs into Python
     if len(invoices) == len(all_meta_rows):
         global_dup_count = sum(1 for inv in invoices if inv.id in dup_warnings)
     else:
-        all_invs = (await db.execute(select(Invoice))).scalars().all()
-        all_dups = await compute_duplicate_warnings_for_invoices(db, all_invs)
-        global_dup_count = len(all_dups)
+        global_dup_count = await count_global_duplicate_invoices(db)
 
     count = len(invoices)
     total_amount = Decimal("0.00")
@@ -960,7 +1029,7 @@ async def get_invoice(
     db: AsyncSession = Depends(get_db)
 ):
     """获取发票详情"""
-    query = select(Invoice).where(Invoice.id == invoice_id)
+    query = _select_invoice_meta().where(Invoice.id == invoice_id)
     result = await db.execute(query)
     invoice = result.scalar_one_or_none()
 
@@ -1070,7 +1139,7 @@ async def _do_update_invoice(
     request: Request,
     db: AsyncSession,
 ) -> InvoiceResponse:
-    query = select(Invoice).where(Invoice.id == invoice_id)
+    query = _select_invoice_meta().where(Invoice.id == invoice_id)
     result = await db.execute(query)
     invoice = result.scalar_one_or_none()
 
@@ -1115,8 +1184,15 @@ async def _do_update_invoice(
     await db.commit()
     await db.refresh(invoice)
 
-    dup_warnings = await compute_duplicate_warnings_for_invoices(db, [invoice])
-    set_map, diff_map = await _load_invoice_enrichments(db, [invoice])
+    dup_warnings: Dict[int, str] = {}
+    set_map: Dict[int, tuple[int, str]] = {}
+    diff_map: Dict[int, int] = {}
+    try:
+        dup_warnings = await compute_duplicate_warnings_for_invoices(db, [invoice])
+        set_map, diff_map = await _load_invoice_enrichments(db, [invoice])
+    except Exception as exc:
+        logger.warning("Post-commit invoice enrichment failed for invoice %s: %s", invoice.id, exc)
+
     resp = InvoiceResponse.model_validate(invoice)
     resp.duplicate_warning = dup_warnings.get(invoice.id)
     resp.category = classify_invoice_category(invoice.item_name, invoice.seller_name)
@@ -1479,12 +1555,18 @@ async def confirm_invoice(
 ):
     """确认发票，标记所有差异为已解决。"""
     # Get invoice
-    invoice_query = select(Invoice).where(Invoice.id == invoice_id)
+    invoice_query = _select_invoice_meta().where(Invoice.id == invoice_id)
     invoice_result = await db.execute(invoice_query)
     invoice = invoice_result.scalar_one_or_none()
 
     if not invoice:
         raise HTTPException(status_code=404, detail="发票不存在")
+
+    if invoice.status == InvoiceStatus.REIMBURSED:
+        raise HTTPException(
+            status_code=400,
+            detail="已报销发票不可再次确认，如需修改请先撤回至待校对状态。",
+        )
 
     critical_fields = [
         "invoice_number",
@@ -1572,7 +1654,7 @@ async def export_invoices_csv(
     from urllib.parse import quote
 
     query = _apply_invoice_filters(
-        select(Invoice),
+        _select_invoice_meta(),
         q=q,
         status=status,
         owner=owner,
@@ -1664,7 +1746,7 @@ async def export_invoices_excel(
         raise HTTPException(status_code=500, detail="Excel导出需要安装openpyxl库")
 
     query = _apply_invoice_filters(
-        select(Invoice),
+        _select_invoice_meta(),
         q=q,
         status=status,
         owner=owner,

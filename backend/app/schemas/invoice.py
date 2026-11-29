@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Dict, Optional, List
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from enum import Enum
 
 
@@ -39,10 +39,27 @@ class InvoiceCreate(InvoiceBase):
     pass
 
 
+_NUMERIC_12_2_MAX = Decimal("9999999999.99")
+
+
 class InvoiceUpdate(InvoiceBase):
     status: Optional[InvoiceStatus] = None
     owner: Optional[str] = None
     field_bboxes: Optional[Dict[str, List[float]]] = None
+
+    @field_validator("total_with_tax", "amount", "tax_amount", "reimbursable_amount")
+    @classmethod
+    def _validate_numeric_12_2(cls, value: Optional[Decimal]) -> Optional[Decimal]:
+        if value is None:
+            return None
+        if not value.is_finite():
+            raise ValueError("金额必须为有限数值")
+        if abs(value) > _NUMERIC_12_2_MAX:
+            raise ValueError("金额超出允许范围（最大支持 9,999,999,999.99）")
+        exponent = value.as_tuple().exponent
+        if isinstance(exponent, int) and exponent < -2:
+            raise ValueError("金额最多保留两位小数")
+        return value
 
 
 class InvoiceResponse(InvoiceBase):

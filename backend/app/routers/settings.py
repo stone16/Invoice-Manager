@@ -199,7 +199,7 @@ class LLMConfigRequest(BaseModel):
     """Request to configure an LLM provider."""
 
     provider: str
-    api_key: str
+    api_key: str = ""
     model: Optional[str] = None
     base_url: Optional[str] = None
     supports_vision: Optional[bool] = None
@@ -291,7 +291,10 @@ async def configure_llm(
             detail=f"不支持的LLM提供商: {request.provider}。支持的提供商: {', '.join(PROVIDERS.keys())}",
         )
 
-    api_key = request.api_key.strip()
+    api_key = (request.api_key or "").strip()
+    if not api_key:
+        existing_key, _, _ = app_config.get_settings().get_provider_credentials(provider)
+        api_key = (existing_key or "").strip()
     if not api_key:
         raise HTTPException(status_code=400, detail="API密钥不能为空")
 
@@ -410,7 +413,7 @@ class ConfigTestRequest(BaseModel):
     """Request to test LLM config before saving."""
 
     provider: str
-    api_key: str
+    api_key: str = ""
     model: Optional[str] = None
     base_url: Optional[str] = None
     supports_vision: Optional[bool] = None
@@ -541,7 +544,10 @@ async def test_llm_config(
             detail=f"不支持的LLM提供商: {request.provider}。支持的提供商: {', '.join(PROVIDERS.keys())}",
         )
 
-    api_key = request.api_key.strip()
+    api_key = (request.api_key or "").strip()
+    if not api_key:
+        existing_key, _, _ = app_config.get_settings().get_provider_credentials(provider)
+        api_key = (existing_key or "").strip()
     if not api_key:
         raise HTTPException(status_code=400, detail="API密钥不能为空")
 

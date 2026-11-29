@@ -305,17 +305,39 @@ async def compute_duplicate_warnings_for_invoices(
                     other_labels = "、".join(f"#{pid}({pname})" for pid, pname in others[:3])
                     warnings[inv_id] = f"疑似重复：文件内容与已有发票 {other_labels} 完全相同"
     else:
-        # Bounded keyset pagination fallback for SQLite unit tests
-        target_hash_by_id = {}
-        target_lengths: set[int] = set()
-        for inv in remaining:
-            if inv.file_data:
-                digest = compute_sha256(inv.file_data)
-                if digest:
-                    target_hash_by_id[inv.id] = digest
-                    target_lengths.add(len(inv.file_data))
+        # Bounded keyset pagination fallback for SQLite unit tests (never touch deferred inv.file_data)
+        len_rows = (
+            await db.execute(
+                select(
+                    Invoice.id,
+                    func.length(Invoice.file_data).label("file_len"),
+                ).where(Invoice.id.in_(remaining_ids))
+            )
+        ).all()
+        len_by_id = {row.id: int(row.file_len) for row in len_rows if row.file_len}
+        candidate_lengths = set(len_by_id.values())
+        if not candidate_lengths:
+            return warnings
+
+        # Only hash rows whose byte length actually appears >1 time across the DB
+        dup_len_rows = (
+            await db.execute(
+                select(func.length(Invoice.file_data).label("file_len"))
+                .where(func.length(Invoice.file_data).in_(candidate_lengths))
+                .group_by(func.length(Invoice.file_data))
+                .having(func.count(Invoice.id) > 1)
+            )
+        ).all()
+        shared_lengths = {int(row.file_len) for row in dup_len_rows if row.file_len}
+        if not shared_lengths:
+            return warnings
+
+        target_ids_with_shared_len = [
+            inv_id for inv_id, flen in len_by_id.items() if flen in shared_lengths
+        ]
+        target_hash_by_id = await _compute_sqlite_sha256_for_ids(db, target_ids_with_shared_len)
         target_hashes = set(target_hash_by_id.values())
-        if target_hashes and target_lengths:
+        if target_hashes:
             by_hash_sqlite: Dict[str, List[Tuple[int, str]]] = {}
             last_id = 0
             while True:
@@ -324,7 +346,7 @@ async def compute_duplicate_warnings_for_invoices(
                         select(Invoice.id, Invoice.file_name, Invoice.file_data)
                         .where(
                             Invoice.id > last_id,
-                            func.length(Invoice.file_data).in_(target_lengths),
+                            func.length(Invoice.file_data).in_(shared_lengths),
                         )
                         .order_by(Invoice.id.asc())
                         .limit(_SQLITE_HASH_BATCH_SIZE)
@@ -349,6 +371,87 @@ async def compute_duplicate_warnings_for_invoices(
                     warnings[inv_id] = f"疑似重复：文件内容与已有发票 {other_labels} 完全相同"
 
     return warnings
+
+
+async def count_global_duplicate_invoices(db: AsyncSession) -> int:
+    """Count all invoices in the DB that are duplicates by 20-digit number or SHA-256 without loading blobs."""
+    dup_ids: set[int] = set()
+
+    # Part A: 20-digit invoice number duplicates (pure metadata query)
+    num_rows = (
+        await db.execute(
+            select(Invoice.id, Invoice.invoice_number).where(
+                Invoice.invoice_number.is_not(None)
+            )
+        )
+    ).all()
+    by_num: Dict[str, List[int]] = {}
+    for inv_id, raw_num in num_rows:
+        num = (raw_num or "").strip()
+        if num and _DIGITAL_20_RE.match(num):
+            by_num.setdefault(num, []).append(inv_id)
+    for ids in by_num.values():
+        if len(ids) > 1:
+            dup_ids.update(ids)
+
+    # Part B: Content SHA-256 duplicates without pulling file_data into Python on PG
+    if is_postgresql(db):
+        hash_rows = (
+            await db.execute(
+                select(
+                    Invoice.id,
+                    func.length(Invoice.file_data).label("file_len"),
+                    _pg_sha256_hex(Invoice.file_data).label("file_sha256"),
+                ).where(func.length(Invoice.file_data) > 0)
+            )
+        ).all()
+        by_hash: Dict[Tuple[int, str], List[int]] = {}
+        for row in hash_rows:
+            if row.file_len and row.file_sha256:
+                by_hash.setdefault((int(row.file_len), row.file_sha256), []).append(row.id)
+        for ids in by_hash.values():
+            if len(ids) > 1:
+                dup_ids.update(ids)
+    else:
+        # SQLite: only stream-hash rows whose byte length appears more than once
+        dup_len_rows = (
+            await db.execute(
+                select(func.length(Invoice.file_data).label("file_len"))
+                .where(func.length(Invoice.file_data) > 0)
+                .group_by(func.length(Invoice.file_data))
+                .having(func.count(Invoice.id) > 1)
+            )
+        ).all()
+        shared_lengths = {int(row.file_len) for row in dup_len_rows if row.file_len}
+        if shared_lengths:
+            by_hash_sqlite: Dict[str, List[int]] = {}
+            last_id = 0
+            while True:
+                batch_rows = (
+                    await db.execute(
+                        select(Invoice.id, Invoice.file_data)
+                        .where(
+                            Invoice.id > last_id,
+                            func.length(Invoice.file_data).in_(shared_lengths),
+                        )
+                        .order_by(Invoice.id.asc())
+                        .limit(_SQLITE_HASH_BATCH_SIZE)
+                    )
+                ).all()
+                if not batch_rows:
+                    break
+                for row in batch_rows:
+                    last_id = row.id
+                    digest = compute_sha256(row.file_data)
+                    if digest:
+                        by_hash_sqlite.setdefault(digest, []).append(row.id)
+                if len(batch_rows) < _SQLITE_HASH_BATCH_SIZE:
+                    break
+            for ids in by_hash_sqlite.values():
+                if len(ids) > 1:
+                    dup_ids.update(ids)
+
+    return len(dup_ids)
 
 
 async def begin_repeatable_read(db: AsyncSession) -> None:

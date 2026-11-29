@@ -373,12 +373,14 @@ def test_idempotent_sqlite_column_migration():
                 "CREATE TABLE invoices (id INTEGER PRIMARY KEY, file_name VARCHAR(255) NOT NULL)"
             )
         )
-        # First pass adds all 3 columns
+        # First pass adds all 4 columns & unique demo_fixture_id index
         _ensure_invoice_columns_sync(conn)
         # Second pass must be a safe no-op
         _ensure_invoice_columns_sync(conn)
         cols = {row[1] for row in conn.execute(text("PRAGMA table_info(invoices)")).fetchall()}
-    assert {"reimbursable_amount", "reimbursement_note", "field_bboxes"}.issubset(cols)
+        indexes = {row[1] for row in conn.execute(text("PRAGMA index_list(invoices)")).fetchall()}
+    assert {"reimbursable_amount", "reimbursement_note", "field_bboxes", "demo_fixture_id"}.issubset(cols)
+    assert "ix_invoices_demo_fixture_id" in indexes
     engine.dispose()
 
 
@@ -398,6 +400,210 @@ def test_demo_seed_idempotent_and_cleanup(test_env):
     r_del = client.delete("/api/invoices/demo-seed")
     assert r_del.status_code == 200
     assert r_del.json()["deleted_count"] == 5
+
+
+def test_demo_seed_provenance_preserves_real_invoice_and_handles_conflict(test_env, monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+    from app.models.audit_log import AuditLog
+
+    client, SessionLocal = test_env
+    # User imports a real invoice that happens to share a demo invoice number
+    with SessionLocal() as db:
+        real_inv = Invoice(
+            file_name="user_real_invoice.pdf",
+            file_type="pdf",
+            file_data=_make_text_pdf_for_bbox() + b"%real-user",
+            invoice_number="26310000008800000101",
+            issue_date=date(2026, 11, 24),
+            buyer_name="用户真实公司",
+            buyer_tax_id="91310000000000000A",
+            seller_name="用户真实供应商",
+            seller_tax_id="91330000000000000B",
+            item_name="*信息技术服务*用户真实票据",
+            total_with_tax=Decimal("999.00"),
+            status=InvoiceStatus.CONFIRMED,
+            demo_fixture_id=None,
+        )
+        db.add(real_inv)
+        db.commit()
+        real_id = real_inv.id
+
+    # Demo seed must NOT be fooled by the real user invoice with the same number
+    r_seed = client.post("/api/invoices/demo-seed")
+    assert r_seed.status_code == 200
+    assert r_seed.json()["seeded"] is True
+    assert r_seed.json()["count"] == 5
+    assert real_id not in r_seed.json()["invoice_ids"]
+
+    # Deleting demo seed must delete ONLY demo fixtures and preserve the real invoice + log audit
+    r_del = client.delete("/api/invoices/demo-seed")
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted_count"] == 5
+
+    r_real = client.get(f"/api/invoices/{real_id}")
+    assert r_real.status_code == 200
+    assert r_real.json()["file_name"] == "user_real_invoice.pdf"
+
+    with SessionLocal() as db:
+        audit_deletes = db.query(AuditLog).filter(AuditLog.action == "delete").all()
+        assert len(audit_deletes) == 5
+
+    # Simulate concurrent IntegrityError during demo-seed commit -> graceful idempotent return
+    r_seed2 = client.post("/api/invoices/demo-seed")
+    assert r_seed2.status_code == 200
+    seeded_ids = r_seed2.json()["invoice_ids"]
+
+    original_execute = _SyncToAsyncSession.execute
+    original_commit = _SyncToAsyncSession.commit
+    state = {"first_select_skipped": False}
+
+    async def _racing_execute(self, statement, *args, **kwargs):
+        if not state["first_select_skipped"] and "demo_fixture_id" in str(statement):
+            state["first_select_skipped"] = True
+            return self._sync.execute(
+                statement.where(Invoice.id == -1) if hasattr(statement, "where") else statement
+            )
+        return await original_execute(self, statement, *args, **kwargs)
+
+    async def _racing_commit(self):
+        raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed: invoices.demo_fixture_id"))
+
+    monkeypatch.setattr(_SyncToAsyncSession, "execute", _racing_execute)
+    monkeypatch.setattr(_SyncToAsyncSession, "commit", _racing_commit)
+    r_race = client.post("/api/invoices/demo-seed")
+    assert r_race.status_code == 200
+    assert r_race.json()["seeded"] is False
+    assert r_race.json()["count"] == 5
+    assert set(r_race.json()["invoice_ids"]) == set(seeded_ids)
+
+
+def test_list_and_statistics_defer_file_data_blobs(test_env):
+    client, SessionLocal = test_env
+    # Give each invoice a distinct byte length so no blob hashing is triggered on SQLite
+    base_pdf = _make_text_pdf_for_bbox()
+    with SessionLocal() as db:
+        db.add_all([
+            Invoice(
+                file_name="meta1.pdf",
+                file_type="pdf",
+                file_data=base_pdf + b"%1",
+                invoice_number="26310000007777000001",
+                issue_date=date(2026, 11, 20),
+                buyer_name="甲公司",
+                seller_name="云杉网络",
+                item_name="*信息技术服务*云主机",
+                amount=Decimal("100.00"),
+                tax_amount=Decimal("6.00"),
+                total_with_tax=Decimal("106.00"),
+                status=InvoiceStatus.CONFIRMED,
+            ),
+            Invoice(
+                file_name="meta2.pdf",
+                file_type="pdf",
+                file_data=base_pdf + b"%222",
+                invoice_number="26310000007777000002",
+                issue_date=date(2026, 11, 21),
+                buyer_name="甲公司",
+                seller_name="锦城酒店",
+                item_name="*住宿服务*标间",
+                amount=Decimal("200.00"),
+                tax_amount=Decimal("12.00"),
+                total_with_tax=Decimal("212.00"),
+                status=InvoiceStatus.REVIEWING,
+            ),
+            Invoice(
+                file_name="meta3.pdf",
+                file_type="pdf",
+                file_data=base_pdf + b"%33333",
+                invoice_number="26310000007777000002",
+                issue_date=date(2026, 11, 21),
+                buyer_name="乙公司",
+                seller_name="锦城酒店",
+                item_name="*住宿服务*标间",
+                amount=Decimal("200.00"),
+                tax_amount=Decimal("12.00"),
+                total_with_tax=Decimal("212.00"),
+                status=InvoiceStatus.REIMBURSED,
+            ),
+        ])
+        db.commit()
+
+    executed_sql: list[str] = []
+    engine = SessionLocal.kw["bind"]
+
+    def _capture_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _capture_sql)
+    try:
+        assert client.get("/api/invoices").status_code == 200
+        assert client.get("/api/invoices", params={"category": "云服务"}).status_code == 200
+        assert client.get("/api/invoices", params={"duplicate_only": "true"}).status_code == 200
+        assert client.get("/api/invoices/statistics").status_code == 200
+        r_stats_q = client.get("/api/invoices/statistics", params={"q": "云杉"})
+        assert r_stats_q.status_code == 200
+        assert r_stats_q.json()["global_counts"]["duplicate"] == 2
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_sql)
+
+    # Assert no query selected raw invoices.file_data (length(invoices.file_data) is fine)
+    for sql in executed_sql:
+        cleaned = sql.replace("length(invoices.file_data)", "").replace("LENGTH(invoices.file_data)", "")
+        assert "invoices.file_data" not in cleaned, f"Unexpected file_data projection in SQL: {sql}"
+
+
+def test_patch_succeeds_when_post_commit_enrichment_fails(test_env, monkeypatch):
+    client, SessionLocal = test_env
+    ids = _seed_sample_invoices(SessionLocal)
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated post-commit enrichment failure")
+
+    monkeypatch.setattr(invoices_router, "_load_invoice_enrichments", _boom)
+    r = client.patch(f"/api/invoices/{ids[0]}", json={"reimbursable_amount": "1234.56"})
+    assert r.status_code == 200
+    assert Decimal(str(r.json()["reimbursable_amount"])) == Decimal("1234.56")
+
+    # Verify committed to DB
+    with SessionLocal() as db:
+        saved = db.get(Invoice, ids[0])
+        assert saved is not None
+        assert saved.reimbursable_amount == Decimal("1234.56")
+
+
+def test_confirm_blocks_reimbursed_invoice(test_env):
+    client, SessionLocal = test_env
+    ids = _seed_sample_invoices(SessionLocal)
+    reimbursed_id = ids[2]  # InvoiceStatus.REIMBURSED
+
+    r = client.post(f"/api/invoices/{reimbursed_id}/confirm")
+    assert r.status_code == 400
+    assert "已报销" in r.json()["detail"]
+
+    r_get = client.get(f"/api/invoices/{reimbursed_id}")
+    assert r_get.status_code == 200
+    assert r_get.json()["status"] == InvoiceStatus.REIMBURSED.value
+
+
+def test_numeric_12_2_validation_and_like_wildcard_escaping(test_env):
+    client, SessionLocal = test_env
+    ids = _seed_sample_invoices(SessionLocal)
+
+    # Overflowing monetary payloads must fail with 422 instead of DB 500
+    r_big = client.patch(f"/api/invoices/{ids[0]}", json={"reimbursable_amount": 1e15})
+    assert r_big.status_code == 422
+
+    r_big_total = client.patch(f"/api/invoices/{ids[0]}", json={"total_with_tax": "99999999999.99"})
+    assert r_big_total.status_code == 422
+
+    # LIKE wildcards '%' and '_' must be escaped
+    r_pct = client.get("/api/invoices", params={"q": "%"})
+    assert r_pct.status_code == 200
+    assert r_pct.json()["total"] == 0
+
+    r_us = client.get("/api/invoices", params={"q": "_"})
+    assert r_us.status_code == 200
+    assert r_us.json()["total"] == 0
 
 
 def test_disable_llm_switches_to_ocr_only(tmp_path, monkeypatch):
