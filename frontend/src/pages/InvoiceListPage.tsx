@@ -942,7 +942,7 @@ export default function InvoiceListPage() {
                             onClick={() => navigate(`/invoices/${inv.id}`)}
                             data-testid={`proofread-btn-${inv.id}`}
                           >
-                            校对
+                            {canWrite ? '校对' : '查看'}
                           </button>
                         </td>
                       </tr>

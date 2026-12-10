@@ -581,6 +581,7 @@ export default function InvoiceDetailPage() {
   const handleFocusFromPreview = (zoneKey: string) => {
     setActiveZone(zoneKey);
     if (zoneKey === 'total_with_tax' || zoneKey === 'amount' || zoneKey === 'tax_amount') {
+      if (!canWrite) return;
       setEditingAmountField(zoneKey);
       window.setTimeout(() => {
         const input = fieldInputRefs.current[zoneKey];
@@ -1016,6 +1017,7 @@ export default function InvoiceDetailPage() {
                   <div className={styles.reimbTitle}>核定实报金额</div>
                   <input
                     className={styles.reimbNoteInput}
+                    readOnly={!canWrite}
                     type="text"
                     value={draft.reimbursement_note || ''}
                     onChange={(e) =>
@@ -1027,7 +1029,7 @@ export default function InvoiceDetailPage() {
                         e.currentTarget.blur();
                       }
                     }}
-                    placeholder="默认等于票面金额；差旅超标可直接填写核减备注..."
+                    placeholder={canWrite ? '默认等于票面金额；差旅超标可直接填写核减备注...' : '无核减备注'}
                     data-testid="reimbursement-note-input"
                   />
                 </div>
@@ -1035,6 +1037,7 @@ export default function InvoiceDetailPage() {
                   <span className={`mono ${styles.reimbYen}`}>¥</span>
                   <input
                     className={`mono ${styles.reimbInput}`}
+                    readOnly={!canWrite}
                     type="number"
                     step="0.01"
                     value={draft.reimbursable_amount || ''}
@@ -1058,9 +1061,11 @@ export default function InvoiceDetailPage() {
           <div className={styles.detailCard}>
             <div className={styles.detailCardHead}>
               <span>票面与购销信息</span>
-              <span className={styles.headHint}>
-                {savingField ? '正在保存...' : '点击原地编辑 · 失焦自动保存'}
-              </span>
+              {canWrite && (
+                <span className={styles.headHint}>
+                  {savingField ? '正在保存...' : '点击原地编辑 · 失焦自动保存'}
+                </span>
+              )}
             </div>
             <div className={styles.detailCardBody}>
               <div className={styles.kvList}>
@@ -1145,7 +1150,7 @@ export default function InvoiceDetailPage() {
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') e.currentTarget.blur();
                       }}
-                      placeholder="填写归属人..."
+                      placeholder={canWrite ? '填写归属人...' : '-'}
                     />
                   </div>
                 </div>
@@ -1371,7 +1376,7 @@ export default function InvoiceDetailPage() {
                         onMouseEnter={() => setActiveZone(zoneKey)}
                         onMouseLeave={() => setActiveZone(null)}
                         onClick={() => handleFocusFromPreview(zoneKey)}
-                        title={`点击定位并编辑「${label}」`}
+                        title={canWrite ? `点击定位并编辑「${label}」` : `点击定位「${label}」`}
                         data-testid={`spatial-zone-${zoneKey}`}
                       >
                         <span
