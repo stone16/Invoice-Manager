@@ -158,6 +158,7 @@ def run_app(monkeypatch):
 
     def configure(settings, handler):
         monkeypatch.setattr(main, "get_settings", lambda: settings)
+        monkeypatch.setattr("app.services.auth_service.get_settings", lambda: settings)
 
         def transport(*args, **kwargs):
             assert kwargs.get("verify", True) is True

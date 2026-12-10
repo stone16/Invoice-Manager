@@ -109,7 +109,7 @@ def cookie(token):
     return {"Cookie": f"im_session={token}"} if token else {}
 
 
-async def wait_blocked(db, schema, query_fragment):
+async def wait_blocked(db, schema, query_fragment, *, count=1):
     for _ in range(200):
         rows = await db.scalars(text("""
             SELECT pid FROM pg_stat_activity
@@ -119,10 +119,10 @@ async def wait_blocked(db, schema, query_fragment):
         blocked = rows.all()
         # pg_stat_activity information is cached for a transaction.
         await db.execute(text("SELECT pg_stat_clear_snapshot()"))
-        if blocked:
+        if len(blocked) >= count:
             return
         await asyncio.sleep(0.025)
-    pytest.fail(f"Expected a PostgreSQL lock wait on {query_fragment}")
+    pytest.fail(f"Expected {count} PostgreSQL lock waits on {query_fragment}")
 
 
 async def test_activation_compatibility_and_sessions(env, monkeypatch):

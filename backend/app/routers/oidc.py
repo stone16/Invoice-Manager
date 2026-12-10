@@ -6,6 +6,7 @@ import math
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import httpx
 from authlib.common.errors import AuthlibBaseError
@@ -19,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import Settings
 from app.database import get_db
 from app.models.oidc import OidcLoginAttempt
-from app.services.auth_service import requires
+from app.services.auth_service import public_origin, requires
 
 router = APIRouter()
 PREFIX = "/api/auth/oidc"
@@ -57,7 +58,7 @@ def make_provider(settings: Settings, metadata: dict[str, str]):
         id_token_signing_alg_values_supported=[alg.strip() for alg in settings.oidc_id_token_algs.split(",")],
         **metadata,
     )
-    provider.redirect_uri = settings.public_base_url.removesuffix("/") + CALLBACK
+    provider.redirect_uri = public_origin() + CALLBACK
     return provider
 
 
@@ -98,7 +99,7 @@ async def login(request: Request, db: AsyncSession = Depends(get_db)):
     response = redirect(authorization["url"])
     response.set_cookie(
         COOKIE, browser, max_age=int(LIFETIME.total_seconds()), path=PREFIX,
-        httponly=True, samesite="lax", secure=provider.redirect_uri.startswith("https://"),
+        httponly=True, samesite="lax", secure=urlsplit(provider.redirect_uri).scheme == "https",
     )
     return response
 
@@ -123,10 +124,17 @@ async def callback(request: Request, db: AsyncSession = Depends(get_db)):
             ).returning(OidcLoginAttempt.nonce, OidcLoginAttempt.code_verifier)
         )).one_or_none()
 
+    if attempt is None:
+        return failure
+    # Only the request that consumed the attempt may clear its browser binding.
+    failure.delete_cookie(
+        COOKIE, path=PREFIX, httponly=True, samesite="lax",
+        secure=urlsplit(provider.redirect_uri).scheme == "https",
+    )
     codes = params.getlist("code")
     issuer = provider.server_metadata["issuer"]
     if (
-        attempt is None or not attempt.nonce or "error" in params
+        not attempt.nonce or "error" in params
         or len(codes) != 1 or not codes[0]
         or params.getlist("iss") not in ([], [issuer])
     ):
@@ -168,4 +176,5 @@ async def callback(request: Request, db: AsyncSession = Depends(get_db)):
         # Provider errors and malformed responses can contain secrets.
         return failure
 
-    return redirect("/login?error=oidc_not_ready")
+    failure.headers["Location"] = "/login?error=oidc_not_ready"
+    return failure

@@ -21,7 +21,8 @@ from app.config import get_settings
 from app.models.oidc import OidcLoginAttempt
 from app.models.user import User, UserSession
 from app.routers import oidc
-from test_auth_postgres import PASSWORD, env, init_admin  # noqa: F401
+from app.services.auth_service import public_origin
+from test_auth_postgres import PASSWORD, env, init_admin, wait_blocked  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 
@@ -43,7 +44,7 @@ def signing_keys():
 
 
 @pytest_asyncio.fixture
-async def flow(env, monkeypatch, signing_keys):
+async def flow(env, monkeypatch, request, signing_keys):
     _, sessions, _ = env
     await init_admin(sessions)
     key, wrong_key = signing_keys
@@ -74,9 +75,6 @@ async def flow(env, monkeypatch, signing_keys):
             f"{CLIENT_ID}:{SECRET}".encode()
         ).decode()
         response["form"] = parse_qs(request.content.decode())
-        if "token_started" in response:
-            response["token_started"].set()
-            await response["finish_token"].wait()
         return httpx.Response(
             response.get("status", 200), json=response["body"],
             headers={"Location": "http://localhost:8180/unused"} if response.get("status") == 302 else {},
@@ -100,7 +98,7 @@ async def flow(env, monkeypatch, signing_keys):
         return provider
 
     for name, value in {
-        "PUBLIC_BASE_URL": ORIGIN + "/",
+        "PUBLIC_BASE_URL": getattr(request, "param", ORIGIN + "/"),
         "OIDC_ENABLED": "true",
         "OIDC_ISSUER": ISSUER,
         "OIDC_CLIENT_ID": CLIENT_ID,
@@ -130,7 +128,7 @@ async def flow(env, monkeypatch, signing_keys):
             )
         response["body"] = {"access_token": "synthetic-access-token", "id_token": id_token}
 
-    async with async_client(transport=httpx.ASGITransport(app=main.app), base_url=ORIGIN) as client:
+    async with async_client(transport=httpx.ASGITransport(app=main.app), base_url=public_origin()) as client:
         try:
             yield client, sessions, calls, response, issue
         finally:
@@ -145,7 +143,7 @@ async def start(client):
     params = {name: values[0] for name, values in parse_qs(target.query).items()}
     assert params["response_type"] == "code"
     assert params["code_challenge_method"] == "S256"
-    assert params["redirect_uri"] == ORIGIN + CALLBACK
+    assert params["redirect_uri"] == str(client.base_url).removesuffix("/") + CALLBACK
     assert "next" not in params and "code_verifier" not in params
     return response, params
 
@@ -211,14 +209,18 @@ async def test_ready_requires_validated_identity_without_application_session(flo
 async def test_wrong_state_and_wrong_browser_leave_legitimate_attempt_available(flow):
     client, sessions, calls, _, issue = flow
     _, attempt = await start(client)
+    browser = client.cookies[oidc.COOKIE]
     issue(attempt["nonce"])
     assert_result(await client.get(CALLBACK, params={**callback_params(attempt), "state": "wrong-state"}), FAILURE)
-    assert_result(await client.get(CALLBACK, params=callback_params(attempt),
-                                   headers={"Cookie": "im_oidc=other-browser"}), FAILURE)
+    mismatch = await client.get(CALLBACK, params=callback_params(attempt),
+                                headers={"Cookie": "im_oidc=other-browser"})
+    assert_result(mismatch, FAILURE)
+    assert "set-cookie" not in mismatch.headers
     assert calls == ["openid-configuration"]
     await assert_attempt(sessions, attempt, True)
     assert_result(await client.get(CALLBACK, params=callback_params(attempt)), READY)
-    assert_result(await client.get(CALLBACK, params=callback_params(attempt)), FAILURE)
+    assert_result(await client.get(CALLBACK, params=callback_params(attempt),
+                                   headers={"Cookie": f"{oidc.COOKIE}={browser}"}), FAILURE)
     assert calls.count("token") == 1
 
 
@@ -234,21 +236,52 @@ async def test_expired_attempt_cannot_exchange_and_next_login_prunes_it(flow):
     await assert_attempt(sessions, attempt, False)
 
 
-async def test_concurrent_callbacks_only_one_enters_token_endpoint(flow):
-    client, sessions, calls, provider, issue = flow
+async def test_concurrent_callbacks_only_one_enters_token_endpoint(flow, env):
+    client, sessions, calls, _, issue = flow
+    _, _, schema = env
     _, attempt = await start(client)
     issue(attempt["nonce"])
-    provider.update(token_started=asyncio.Event(), finish_token=asyncio.Event())
-    first = asyncio.create_task(client.get(CALLBACK, params=callback_params(attempt)))
-    try:
-        await asyncio.wait_for(provider["token_started"].wait(), timeout=5)
-        await assert_attempt(sessions, attempt, False)
-        second = await asyncio.wait_for(client.get(CALLBACK, params=callback_params(attempt)), timeout=5)
-        assert_result(second, FAILURE)
-        assert calls.count("token") == 1
-    finally:
-        provider["finish_token"].set()
-        assert_result(await asyncio.wait_for(first, timeout=5), READY)
+    state_hash = hashlib.sha256(attempt["state"].encode()).hexdigest()
+    async with asyncio.TaskGroup() as callbacks:
+        async with sessions.begin() as lock:
+            assert await lock.scalar(select(OidcLoginAttempt.state_hash).where(
+                OidcLoginAttempt.state_hash == state_hash,
+            ).with_for_update()) == state_hash
+            requests = [
+                callbacks.create_task(client.get(CALLBACK, params=callback_params(attempt)))
+                for _ in range(2)
+            ]
+            async with sessions() as observer:
+                await wait_blocked(observer, schema, "DELETE FROM oidc_login_attempts", count=2)
+            assert calls == ["openid-configuration"]
+    responses = {response.headers["location"]: response for response in (task.result() for task in requests)}
+    assert responses.keys() == {READY, FAILURE}
+    assert_result(responses[READY], READY)
+    assert_result(responses[FAILURE], FAILURE)
+    assert "set-cookie" not in responses[FAILURE].headers
+    assert calls == ["openid-configuration", "token", "jwks"]
+    await assert_attempt(sessions, attempt, False)
+
+
+@pytest.mark.parametrize("flow,origin,secure,valid", [
+    ("https://localhost:15173/", "https://localhost:15173", True, True),
+    ("HTTPS://LOCALHOST:443/", "https://localhost", True, False),
+    ("http://localhost:15173/", "http://localhost:15173", False, True),
+], indirect=["flow"])
+async def test_normalized_callback_and_binding_cookie(flow, origin, secure, valid):
+    client, _, _, provider, issue = flow
+    started, attempt = await start(client)
+    assert attempt["redirect_uri"] == origin + CALLBACK
+    assert ("Secure" in started.headers["set-cookie"]) == secure
+    issue(attempt["nonce"] if valid else "wrong-nonce")
+    response = await client.get(CALLBACK, params=callback_params(attempt))
+    assert_result(response, READY if valid else FAILURE)
+    assert provider["form"]["redirect_uri"] == [origin + CALLBACK]
+    cookie = response.headers["set-cookie"]
+    for attribute in ("Max-Age=0", "HttpOnly", "SameSite=lax", "Path=" + oidc.PREFIX):
+        assert attribute in cookie
+    assert ("Secure" in cookie) == secure
+    assert oidc.COOKIE not in client.cookies
 
 
 @pytest.mark.parametrize("invalid_claims", [
