@@ -23,6 +23,7 @@ interface QueueItem {
   file?: File;
   fileName: string;
   ext: string;
+  memberType?: string;
   sizeText: string;
   stage: 1 | 2 | 3 | 4;
   state: 'staged' | 'running' | 'done' | 'warn' | 'error';
@@ -103,6 +104,7 @@ export default function UploadPage() {
         try {
           const detail = await getInvoice(invoiceId);
           if (!isMountedRef.current) return;
+          if (detail.file_type) updateItem(uid, { memberType: detail.file_type.toUpperCase() });
           const dupWarn = detail.duplicate_warning || initialDupWarn;
           const structured = ['ofd', 'xml'].includes(detail.file_type);
 
@@ -230,6 +232,7 @@ export default function UploadPage() {
         try {
           const responses = await uploadInvoices(chunk.map((it) => it.file!));
           if (!isMountedRef.current) return;
+          const presets = new Map<number, { owners: Set<string>; sets: Set<number> }>();
           const setsToAttach = new Map<number, number[]>();
 
           chunk.forEach((item, idx) => {
@@ -247,14 +250,11 @@ export default function UploadPage() {
             ids.forEach((id, index) => {
               const warning = res.invoice_ids ? res.duplicate_warnings?.[id] : res.duplicate_warning;
               const uid = index === 0 ? item.uid : `${item.uid}_${id}`;
-              if (item.ownerPreset?.trim()) {
-                void patchInvoice(id, { owner: item.ownerPreset.trim() }).catch(() => {});
-              }
-              if (item.setPresetId) {
-                const bucket = setsToAttach.get(item.setPresetId) || [];
-                if (!bucket.includes(id)) bucket.push(id);
-                setsToAttach.set(item.setPresetId, bucket);
-              }
+              const preset = presets.get(id) ?? { owners: new Set<string>(), sets: new Set<number>() };
+              const owner = item.ownerPreset?.trim();
+              if (owner) preset.owners.add(owner);
+              if (item.setPresetId) preset.sets.add(item.setPresetId);
+              presets.set(id, preset);
               const update = {
                 invoiceId: id,
                 stage: 2 as const,
@@ -274,8 +274,26 @@ export default function UploadPage() {
             });
           });
 
+          presets.forEach(({ owners, sets }, id) => {
+            const [owner] = owners;
+            if (owners.size > 1) {
+              message.warning(`发票 #${id} 的归属人预设冲突，请在详情页选择`);
+            } else if (owner) {
+              void patchInvoice(id, { owner }).catch(() => message.error(`发票 #${id} 的归属人设置失败`));
+            }
+            const [setId] = sets;
+            if (sets.size > 1) {
+              message.warning(`发票 #${id} 的报销集预设冲突，请在工作台选择`);
+            } else if (setId) {
+              const bucket = setsToAttach.get(setId) ?? [];
+              bucket.push(id);
+              setsToAttach.set(setId, bucket);
+            }
+          });
           setsToAttach.forEach((invIds, setId) => {
-            void addItemsToReimbursementSet(setId, invIds).catch(() => {});
+            void addItemsToReimbursementSet(setId, invIds).catch(() => {
+              message.error(`发票 ${invIds.map((id) => `#${id}`).join('、')} 归入报销集失败`);
+            });
           });
         } catch (err) {
           if (!isMountedRef.current) return;
@@ -692,7 +710,7 @@ export default function UploadPage() {
 
                   {/* 4-Stage Pipeline Bars */}
                   <div className={styles.stageSteps}>
-                    {(['OFD', 'XML', 'ZIP'].includes(item.ext) ? ['上传原件', '读取字段', '核对字段', '查重入库'] : STEP_LABELS).map((label, idx) => {
+                    {(['OFD', 'XML', 'ZIP'].includes(item.memberType ?? item.ext) ? ['上传原件', '读取字段', '核对字段', '查重入库'] : STEP_LABELS).map((label, idx) => {
                       const stepNum = (idx + 1) as 1 | 2 | 3 | 4;
                       let barCls = '';
                       let lblCls = '';

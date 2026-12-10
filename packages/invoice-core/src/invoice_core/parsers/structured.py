@@ -21,6 +21,11 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 _RESERVED = re.compile(r"(?i)^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)")
 
 
+def filename_extension(name: str) -> str:
+    _, separator, extension = PurePosixPath(name).name.rpartition(".")
+    return extension.lower() if separator else ""
+
+
 class InvalidInput(ValueError):
     """An input violated the format or resource constraints."""
 
@@ -182,6 +187,11 @@ def _invoice_fields(root):
                     continue
                 try:
                     timestamp = value[:-1] + "+00:00" if value.endswith("Z") else value
+                    timestamp = re.sub(
+                        r"([T ][0-9]{2}:[0-9]{2}:[0-9]{2})[.,]([0-9]+)",
+                        lambda match: match[1] + "." + match[2][:6].ljust(6, "0"),
+                        timestamp,
+                    )
                     value = datetime.fromisoformat(timestamp).date().isoformat()
                 except ValueError:
                     continue
@@ -216,7 +226,7 @@ def _ofd_fields(data, budget, depth):
         locations = [(ref.text or "").strip() for ref in refs]
         if len(locations) > budget.max_files or any(len(loc) > 1024 for loc in locations):
             raise InvalidInput("OFD reference limit exceeded")
-        documents[key] = root.tag, locations
+        documents[key] = name, root.tag, locations
 
     # Charge each path validation, including aliases, before skipping repeated visits.
     remaining_references = budget.max_files
@@ -234,7 +244,7 @@ def _ofd_fields(data, budget, depth):
         _member_path(location)
         return _member_path(str(PurePosixPath(base).parent / location))
 
-    manifest_type, references = documents.get("ofd.xml", (None, []))
+    manifest_name, manifest_type, references = documents.get("ofd.xml", ("", None, []))
     if manifest_type != "OFD" or not references:
         raise InvalidInput("Missing OFD manifest or document reference")
 
@@ -242,23 +252,23 @@ def _ofd_fields(data, budget, depth):
     visited_documents = set()
     visited_indexes = set()
     for ref in references:
-        key = resolve("ofd.xml", ref)
+        key = resolve(manifest_name, ref)
         if key in visited_documents:
             continue
         visited_documents.add(key)
-        kind, indexes = documents.get(key, (None, []))
+        document_name, kind, indexes = documents.get(key, ("", None, []))
         if kind != "Document":
             raise InvalidInput("Missing OFD document")
         for index in indexes:
-            index_key = resolve(key, index)
+            index_key = resolve(document_name, index)
             if index_key in visited_indexes:
                 continue
             visited_indexes.add(index_key)
-            kind, locations = documents.get(index_key, (None, []))
+            index_name, kind, locations = documents.get(index_key, ("", None, []))
             if kind not in {"Attachments", "CustomTags"}:
                 raise InvalidInput("Missing OFD metadata index")
             for location in locations:
-                member_key = resolve(index_key, location)
+                member_key = resolve(index_name, location)
                 if invoice_data.get(member_key):
                     candidates[member_key] = invoice_data[member_key]
     if len(candidates) > 1:
@@ -272,7 +282,7 @@ def parse_pdf(data):
 
 
 def _invoices(name, data, budget, formats, depth):
-    fmt = PurePosixPath(name).suffix.lower().lstrip(".")
+    fmt = filename_extension(name)
     if fmt == "zip":
         for member, payload in _members(data, budget, depth + 1):
             yield from _invoices(member, payload, budget, formats, depth + 1)

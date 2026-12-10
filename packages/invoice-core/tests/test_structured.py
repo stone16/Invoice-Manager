@@ -153,3 +153,28 @@ def test_ofd_deduplicates_normalized_document_and_index_visits():
     ])
     [invoice] = list(iter_invoices("invoice.ofd", payload, Budget(max_files=9)))
     assert invoice.fields["seller_name"] == "Synthetic seller"
+
+
+def test_fractional_issue_date_matches_supported_python_versions():
+    xml = XML.replace(b"2026-01-02T12:30:00", b"2026-01-02T12:30:00.1Z")
+    [invoice] = list(iter_invoices("invoice.xml", xml, Budget()))
+    assert invoice.fields["issue_date"] == "2026-01-02"
+
+
+def test_ofd_relative_reference_uses_validated_archive_spelling():
+    folder = "İ" * 86
+    payload = archive([
+        ("OFD.xml", f"<OFD><DocBody><DocRoot>{folder}/Doc.xml</DocRoot></DocBody></OFD>".encode()),
+        (f"{folder}/Doc.xml", b"<Document><Attachments>Files.xml</Attachments></Document>"),
+        (f"{folder}/Files.xml", b"<Attachments><Attachment><FileLoc>data.xml</FileLoc></Attachment></Attachments>"),
+        (f"{folder}/data.xml", XML),
+    ])
+    [invoice] = list(iter_invoices("invoice.ofd", payload, Budget()))
+    assert invoice.fields["seller_name"] == "Synthetic seller"
+
+
+def test_dot_only_extension_is_supported_for_direct_inputs():
+    [invoice] = list(iter_invoices(".XML", XML, Budget()))
+    assert invoice.format == "xml"
+    with pytest.raises(InvalidInput, match="Unsafe archive path"):
+        list(iter_invoices("batch.zip", archive([(".XML", XML)]), Budget()))

@@ -404,15 +404,17 @@ export default function InvoiceListPage() {
     dragDepthRef.current = 0;
     setDragActive(false);
     if (!canWrite) return;
-    const files = Array.from(e.dataTransfer.files || []).filter(isInvoiceUploadFile);
-    if (!files.length) {
+    const entries = Array.from(e.dataTransfer.files || [])
+      .map((file, index) => ({ file, position: index + 1 }))
+      .filter(({ file }) => isInvoiceUploadFile(file));
+    if (!entries.length) {
       message.warning(`请拖入 ${invoiceUploadFormats} 格式的发票文件`);
       return;
     }
     try {
-      const resp = await uploadInvoices(files);
+      const resp = await uploadInvoices(entries.map(({ file }) => file));
       const rejected = resp
-        .map((result, index) => ({ result, position: index + 1 }))
+        .map((result, index) => ({ result, position: entries[index].position }))
         .filter(({ result }) => result.status !== 'success');
       const ok = resp.length - rejected.length;
       if (rejected.length > 0) {

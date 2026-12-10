@@ -165,28 +165,35 @@ def test_upload_archive_rejects_unsafe_members_and_groups_digital_formats(test_e
                 archive.writestr(name, payload)
         return data.getvalue()
 
-    ofd = zipped([
-        ("OFD.xml", b"<OFD><DocBody><DocRoot>Document.xml</DocRoot></DocBody></OFD>"),
-        ("Document.xml", b"<Document><Attachments>Attachments.xml</Attachments></Document>"),
-        ("Attachments.xml", b"<Attachments><Attachment><FileLoc>data.xml</FileLoc></Attachment></Attachments>"),
-        ("data.xml", xml),
-    ])
+    def ofd(payload):
+        return zipped([
+            ("OFD.xml", b"<OFD><DocBody><DocRoot>Document.xml</DocRoot></DocBody></OFD>"),
+            ("Document.xml", b"<Document><Attachments>Attachments.xml</Attachments></Document>"),
+            ("Attachments.xml", b"<Attachments><Attachment><FileLoc>data.xml</FileLoc></Attachment></Attachments>"),
+            ("data.xml", payload),
+        ])
+
+    second_number = "0" * 19 + "2"
+    distinct_ofd = ofd(xml.replace(number.encode(), second_number.encode()))
     response = client.post("/api/invoices/upload", files=[
         ("files", ("bad.zip", zipped([("invoice.xml", xml), ("../placeholder.txt", b"")]))),
-        ("files", ("good.zip", zipped([("invoice.xml", xml), ("invoice.ofd", ofd), ("readme.txt", b"skip")]))),
+        ("files", ("good.zip", zipped([
+            ("invoice.xml", xml), ("invoice.ofd", ofd(xml)), ("distinct.ofd", distinct_ofd), ("readme.txt", b"skip"),
+        ]))),
     ])
     assert response.status_code == 200
     rejected, accepted = response.json()
     assert rejected["status"] == "error" and rejected["id"] == 0
-    assert accepted["status"] == "success" and accepted["invoice_ids"] == [accepted["id"]]
+    assert accepted["status"] == "success"
+    xml_id, ofd_id = accepted["invoice_ids"]
+    assert xml_id == accepted["id"] and ofd_id != xml_id
     with sessions() as session:
-        [invoice] = session.query(Invoice).all()
-        assert invoice.id == accepted["id"] and invoice.file_data == xml
+        originals = {invoice.id: (invoice.file_type, invoice.file_data) for invoice in session.query(Invoice).all()}
+        assert originals == {xml_id: ("xml", xml), ofd_id: ("ofd", distinct_ofd)}
     download = client.get(f"/api/invoices/{accepted['id']}/file?inline=true")
     assert download.content == xml and download.headers["content-disposition"].startswith("attachment;")
 
-    second_number = "0" * 19 + "2"
-    unrelated = xml.replace(number.encode(), second_number.encode())
+    unrelated = xml.replace(number.encode(), ("0" * 19 + "3").encode())
     mixed = client.post("/api/invoices/upload", files=[
         ("files", ("mixed.zip", zipped([("duplicate.xml", xml), ("unrelated.xml", unrelated)]))),
     ]).json()[0]

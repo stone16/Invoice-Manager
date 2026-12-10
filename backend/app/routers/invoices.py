@@ -30,7 +30,7 @@ from app.services.reimbursement_service import (
 )
 from app.rate_limit import limiter
 from starlette.concurrency import run_in_threadpool
-from invoice_core.parsers.structured import Budget, InvalidInput, digital_number, iter_invoices
+from invoice_core.parsers.structured import Budget, InvalidInput, digital_number, filename_extension, iter_invoices
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -91,7 +91,7 @@ async def upload_invoices(
 
     for file in files:
         name = file.filename or "unknown"
-        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        ext = filename_extension(name)
         if ext not in allowed:
             results.append(UploadResponse(id=0, file_name=name, status="error",
                                           message=f"不支持的文件类型: {ext}"))

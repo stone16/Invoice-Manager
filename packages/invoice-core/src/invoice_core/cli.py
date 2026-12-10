@@ -20,11 +20,11 @@ from invoice_core.export.excel import CATEGORIES, build_reimbursement_excel, inf
 from invoice_core.export.layout import write_print_volumes
 from invoice_core.models import CheckContext, CheckIssue, InvoiceRecord
 from invoice_core.parsers.structured import (
-    Budget, INVOICE_FORMATS, InvalidInput, digital_number, iter_invoices,
+    Budget, INVOICE_FORMATS, InvalidInput, digital_number, filename_extension, iter_invoices,
 )
 
 _DEFAULT_NAME = "{序号:02d}_{分类}_{金额}_{销方}_{日期}_{号后6位}"
-_INPUT_SUFFIXES = {f".{fmt}" for fmt in INVOICE_FORMATS | {"zip"}}
+_INPUT_EXTENSIONS = INVOICE_FORMATS | {"zip"}
 _MONEY_FIELDS = {"amount", "tax_amount", "total_with_tax"}
 
 
@@ -91,9 +91,9 @@ def _inputs(paths, out):
             if out.is_relative_to(path.resolve()):
                 raise InvalidInput("Output must be outside input directories")
             for entry in sorted(path.iterdir()):
-                if not entry.is_symlink() and entry.is_file() and entry.suffix.lower() in _INPUT_SUFFIXES:
+                if not entry.is_symlink() and entry.is_file() and filename_extension(entry.name) in _INPUT_EXTENSIONS:
                     yield entry
-        elif path.is_file() and path.suffix.lower() in _INPUT_SUFFIXES:
+        elif path.is_file() and filename_extension(path.name) in _INPUT_EXTENSIONS:
             yield path
         else:
             raise InvalidInput("Invalid input path")
