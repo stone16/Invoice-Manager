@@ -15,13 +15,20 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from joserfc.errors import JoseError
 from joserfc.jwk import KeySet
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.database import get_db
 from app.models.oidc import OidcLoginAttempt
-from app.services.auth_service import public_origin, requires
+from app.models.user import User
+from app.services.audit_service import log_audit_no_commit
+from app.services.auth_service import (
+    OIDC_SESSION_LIFETIME, Role, governance_tx, public_origin, requires, revoke_sessions,
+    set_session_cookie, stage_session,
+)
 
 router = APIRouter()
 PREFIX = "/api/auth/oidc"
@@ -80,7 +87,7 @@ def make_provider(settings: Settings, metadata: dict[str, str]):
 
 def available_provider(request: Request):
     provider = request.app.state.oidc_provider
-    if provider is None or not request.state.auth_enabled:
+    if not get_settings().oidc_enabled or provider is None or not request.state.auth_enabled:
         raise HTTPException(status_code=404)
     return provider
 
@@ -91,6 +98,61 @@ def digest(value: str) -> str:
 
 def redirect(location: str) -> RedirectResponse:
     return RedirectResponse(location, status_code=302, headers={"Referrer-Policy": "no-referrer"})
+
+
+def map_role(groups: object, settings: Settings) -> Role | None:
+    if not isinstance(groups, list) or not all(isinstance(group, str) for group in groups):
+        return None
+    for role, configured in (
+        ("admin", settings.oidc_admin_groups),
+        ("bookkeeper", settings.oidc_bookkeeper_groups),
+        ("viewer", settings.oidc_viewer_groups),
+    ):
+        if set(groups).intersection(value.strip() for value in configured.split(",") if value.strip()):
+            return role
+    return None
+
+
+def profile_text(value: object) -> str | None:
+    if isinstance(value, str) and value and "\x00" not in value:
+        # Optional profile values should remain usable as PostgreSQL UTF-8 text.
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        return value
+    return None
+
+
+async def admit_verified_identity(db: AsyncSession, request: Request, provider, claims) -> str | None:
+    async with governance_tx(db):
+        settings = get_settings()
+        if not settings.oidc_enabled or request.app.state.oidc_provider is not provider:
+            return None
+        identity = select(User).where(User.oidc_issuer == claims["iss"], User.oidc_subject == claims["sub"])
+        user = await db.scalar(identity.with_for_update())
+        role = map_role(claims.get(settings.oidc_groups_claim), settings)
+        if role is None:
+            if user is not None:
+                await revoke_sessions(db, user.id)
+            return None
+
+        if user is None:
+            insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+            user = await db.scalar(
+                insert(User).values(oidc_issuer=claims["iss"], oidc_subject=claims["sub"], role=role)
+                .on_conflict_do_nothing(index_elements=[User.oidc_issuer, User.oidc_subject])
+                .returning(User)
+            )
+            if user is None:
+                user = (await db.scalars(identity.with_for_update())).one()
+        user.role = role
+        user.display_name = profile_text(claims.get("preferred_username")) or profile_text(claims.get("name"))
+        user.email_ref = profile_text(claims.get("email")) if claims.get("email_verified") is True else None
+        if not user.is_active:
+            return None
+        await log_audit_no_commit(db, "user", user.id, "login", user_id=str(user.id))
+        return await stage_session(db, user, OIDC_SESSION_LIFETIME)
 
 
 @router.get("/login", include_in_schema=False)
@@ -106,7 +168,9 @@ async def login(request: Request, db: AsyncSession = Depends(get_db)):
         redirect_uri=provider.redirect_uri, state=state, nonce=nonce, code_verifier=verifier,
         response_type="code",
     )
-    async with db.begin():
+    async with governance_tx(db):
+        if available_provider(request) is not provider:
+            raise HTTPException(status_code=404)
         await db.execute(delete(OidcLoginAttempt).where(OidcLoginAttempt.expires_at <= func.now()))
         db.add(OidcLoginAttempt(
             state_hash=state_hash, browser_hash=digest(browser), nonce=nonce,
@@ -186,9 +250,11 @@ async def callback(request: Request, db: AsyncSession = Depends(get_db)):
         )
         if (
             claims is None
+            or claims.get("iss") != issuer
             or claims.get("aud") not in (provider.client_id, [provider.client_id])
             or ("azp" in claims and claims["azp"] != provider.client_id)
-            or not isinstance(claims.get("sub"), str) or not claims["sub"]
+            or not isinstance(claims.get("sub"), str) or not 1 <= len(claims["sub"]) <= 255
+            or not claims["sub"].isascii() or "\x00" in claims["sub"]
             or any(type(claims[name]) not in (int, float) or not -math.inf < claims[name] < math.inf
                    for name in ("exp", "iat"))
         ):
@@ -197,5 +263,11 @@ async def callback(request: Request, db: AsyncSession = Depends(get_db)):
         # Provider errors and malformed responses can contain secrets.
         return failure
 
-    failure.headers["Location"] = "/login?error=oidc_not_ready"
+    try:
+        session_token = await admit_verified_identity(db, request, provider, claims)
+    except HTTPException:
+        return failure
+    if session_token is not None:
+        failure.headers["Location"] = "/"
+        set_session_cookie(failure, session_token, OIDC_SESSION_LIFETIME)
     return failure

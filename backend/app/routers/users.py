@@ -9,7 +9,9 @@ from app.database import get_db
 from app.models.user import User
 from app.routers.auth import UserIdentity
 from app.services.audit_service import get_client_info, log_audit_no_commit
-from app.services.auth_service import Role, governance_tx, hash_password, normalize_username, requires, revoke_sessions
+from app.services.auth_service import (
+    Role, governance_tx, hash_password, normalize_username, require_local_actor, requires, revoke_sessions,
+)
 
 router = APIRouter()
 
@@ -54,9 +56,10 @@ async def list_users(request: Request, db: AsyncSession = Depends(get_db)):
 async def create_user(request: Request, data: NewUser, db: AsyncSession = Depends(get_db)):
     if not request.state.auth_enabled:
         raise HTTPException(409, "尚未开启登录")
-    username = normalize_username(data.username)
-    encoded = await hash_password(data.password.get_secret_value())
-    async with governance_tx(db, request):
+    async with governance_tx(db, request) as actor:
+        require_local_actor(actor)
+        username = normalize_username(data.username)
+        encoded = await hash_password(data.password.get_secret_value())
         if await db.scalar(select(User.id).where(User.username == username)):
             raise HTTPException(409, "用户名已存在")
         user = User(username=username, password_hash=encoded, role=data.role)
@@ -72,10 +75,14 @@ async def create_user(request: Request, data: NewUser, db: AsyncSession = Depend
 @router.patch("/{user_id}", response_model=UserSummary)
 @requires("admin")
 async def update_user(request: Request, user_id: int, data: UserUpdate, db: AsyncSession = Depends(get_db)):
-    async with governance_tx(db, request):
+    async with governance_tx(db, request) as actor:
         user = await load_user(db, user_id)
         old = {"role": user.role, "is_active": user.is_active}
-        user.role = data.role
+        if user.oidc_issuer is None:
+            require_local_actor(actor)
+            user.role = data.role
+        elif user.role != data.role:
+            raise HTTPException(409, "角色由公司 IdP 的组决定")
         user.is_active = data.is_active
         if not data.is_active:
             await revoke_sessions(db, user.id)
@@ -93,9 +100,12 @@ async def reset_password(
 ):
     if not request.state.auth_enabled:
         raise HTTPException(409, "尚未开启登录")
-    encoded = await hash_password(data.password.get_secret_value())
-    async with governance_tx(db, request):
+    async with governance_tx(db, request) as actor:
+        require_local_actor(actor)
         user = await load_user(db, user_id)
+        if user.oidc_issuer is not None:
+            raise HTTPException(409, "单点登录账号没有本地密码")
+        encoded = await hash_password(data.password.get_secret_value())
         user.password_hash = encoded
         await revoke_sessions(db, user.id)
         await log_audit_no_commit(db, "user", user.id, "reset_password", **get_client_info(request))

@@ -11,7 +11,7 @@ from app.rate_limit import limiter
 from app.services.audit_service import log_audit_no_commit
 from app.services.auth_service import (
     COOKIE_NAME, Role, hash_password, issue_session, locked_actor, public_origin,
-    requires, revoke_sessions, session_hash, verify_password,
+    require_local_actor, requires, revoke_sessions, session_hash, verify_password,
 )
 
 router = APIRouter()
@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 class UserIdentity(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
-    username: str
+    username: str | None
     role: Role
 
 
@@ -54,7 +54,9 @@ async def login(
 ):
     if not request.state.auth_enabled:
         raise HTTPException(409, "尚未开启登录")
-    user = await db.scalar(select(User).where(User.username == data.username.lower()).with_for_update())
+    user = await db.scalar(select(User).where(
+        User.username == data.username.lower(), User.oidc_issuer.is_(None),
+    ).with_for_update())
     encoded = user.password_hash if user and user.is_active else None
     if not await verify_password(data.password.get_secret_value(), encoded):
         logger.info("Local login rejected")
@@ -84,8 +86,9 @@ async def logout(request: Request, db: AsyncSession = Depends(get_db)):
 async def change_password(request: Request, data: ChangePasswordRequest, db: AsyncSession = Depends(get_db)):
     if not request.state.auth_enabled:
         raise HTTPException(409, "尚未开启登录")
-    encoded = await hash_password(data.new_password.get_secret_value())
     actor = await locked_actor(db, request)
+    require_local_actor(actor)
+    encoded = await hash_password(data.new_password.get_secret_value())
     user = await db.get(User, actor.id)
     if not await verify_password(data.current_password.get_secret_value(), user.password_hash):
         raise HTTPException(403, "当前密码错误")
