@@ -47,24 +47,29 @@ async def test_logout_only_revokes_current_session_then_site_suspension_revokes_
         assert (await second.get(INVOICES)).status_code == 200
 
         assert_result(await sign_in(first, issue, groups=["/readers"]), SUCCESS)
-        assert (await first.get(INVOICES)).status_code == 200
         fresh_token = first.cookies["im_session"]
+        assert fresh_token != second_token
         user_id = (await second.get("/api/auth/state")).json()["user"]["id"]
-        login = await first.post("/api/auth/login", headers=REQUEST_HEADERS,
-                                 json={"username": "admin", "password": PASSWORD})
-        assert login.status_code == 200
-        suspension = await first.patch(
-            f"/api/users/{user_id}",
-            headers={**REQUEST_HEADERS, **cookie(login.cookies["im_session"])},
-            json={"role": "viewer", "is_active": False},
-        )
-        assert suspension.status_code == 200
-        assert suspension.json()["is_active"] is False
-        assert (await first.get(INVOICES, headers=cookie(fresh_token))).status_code == 401
-        assert (await second.get(INVOICES)).status_code == 401
-        assert (await first.get(INVOICES)).status_code == 200
-        async with sessions() as db:
-            assert await db.scalar(select(UserSession.id).where(UserSession.user_id == user_id)) is None
+        target_sessions = select(UserSession.token_hash).where(UserSession.user_id == user_id)
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url=first.base_url,
+                               headers=REQUEST_HEADERS) as admin:
+            login = await admin.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
+            assert login.status_code == 200
+            async with sessions() as db:
+                active = (await db.scalars(target_sessions)).all()
+                assert len(active) == 2
+                assert set(active) == {token_hash(fresh_token), token_hash(second_token)}
+            assert (await first.get(INVOICES)).status_code == 200
+            assert (await second.get(INVOICES)).status_code == 200
+
+            suspension = await admin.patch(f"/api/users/{user_id}", json={"role": "viewer", "is_active": False})
+            assert suspension.status_code == 200
+            assert suspension.json()["is_active"] is False
+            assert (await first.get(INVOICES)).status_code == 401
+            assert (await second.get(INVOICES)).status_code == 401
+            async with sessions() as db:
+                assert (await db.scalars(target_sessions)).all() == []
+            assert (await admin.get(INVOICES)).status_code == 200
         assert_result(await sign_in(second, issue, groups=["/readers"]), FAILURE)
 
 
