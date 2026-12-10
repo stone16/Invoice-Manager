@@ -14,6 +14,7 @@ from authlib.integrations.starlette_client import OAuth
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from joserfc.errors import JoseError
+from joserfc.jwk import KeySet
 from sqlalchemy import delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +26,7 @@ from app.services.auth_service import public_origin, requires
 router = APIRouter()
 PREFIX = "/api/auth/oidc"
 CALLBACK = PREFIX + "/callback"
-COOKIE = "im_oidc"
+COOKIE_PREFIX = "im_oidc_"
 LIFETIME = timedelta(minutes=10)
 
 
@@ -44,6 +45,20 @@ def require_success(response: httpx.Response) -> httpx.Response:
 
 
 def make_provider(settings: Settings, metadata: dict[str, str]):
+    jwks_url = httpx.URL(metadata["jwks_uri"])
+
+    async def validate_jwks(response: httpx.Response) -> None:
+        if response.request.method != "GET" or response.request.url != jwks_url:
+            return
+        response.raise_for_status()
+        await response.aread()
+        # Authlib 1.9.11 caches the response before trying to import its keys.
+        jwks = response.json()
+        keys = jwks.get("keys") if isinstance(jwks, dict) else None
+        if not isinstance(keys, list) or not all(isinstance(key, dict) for key in keys):
+            raise ValueError("Invalid JWKS response")
+        KeySet.import_key_set(jwks)
+
     provider = OAuth().register(
         "oidc",
         client_id=settings.oidc_client_id,
@@ -53,6 +68,7 @@ def make_provider(settings: Settings, metadata: dict[str, str]):
             "code_challenge_method": "S256",
             "token_endpoint_auth_method": "client_secret_basic",
             "trust_env": False,
+            "event_hooks": {"response": [validate_jwks]},
         },
         compliance_fix=lambda client: client.register_compliance_hook("access_token_response", require_success),
         id_token_signing_alg_values_supported=[alg.strip() for alg in settings.oidc_id_token_algs.split(",")],
@@ -82,6 +98,7 @@ def redirect(location: str) -> RedirectResponse:
 async def login(request: Request, db: AsyncSession = Depends(get_db)):
     provider = available_provider(request)
     state = secrets.token_urlsafe(32)
+    state_hash = digest(state)
     browser = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
@@ -92,13 +109,13 @@ async def login(request: Request, db: AsyncSession = Depends(get_db)):
     async with db.begin():
         await db.execute(delete(OidcLoginAttempt).where(OidcLoginAttempt.expires_at <= func.now()))
         db.add(OidcLoginAttempt(
-            state_hash=digest(state), browser_hash=digest(browser), nonce=nonce,
+            state_hash=state_hash, browser_hash=digest(browser), nonce=nonce,
             code_verifier=verifier, expires_at=datetime.now(timezone.utc) + LIFETIME,
         ))
 
     response = redirect(authorization["url"])
     response.set_cookie(
-        COOKIE, browser, max_age=int(LIFETIME.total_seconds()), path=PREFIX,
+        COOKIE_PREFIX + state_hash, browser, max_age=int(LIFETIME.total_seconds()), path=PREFIX,
         httponly=True, samesite="lax", secure=urlsplit(provider.redirect_uri).scheme == "https",
     )
     return response
@@ -110,15 +127,19 @@ async def callback(request: Request, db: AsyncSession = Depends(get_db)):
     provider = available_provider(request)
     failure = redirect("/login?error=oidc")
     params = request.query_params
-    browser = request.cookies.get(COOKIE)
     states = params.getlist("state")
-    if not browser or len(states) != 1 or not states[0]:
+    if len(states) != 1 or not states[0]:
+        return failure
+    state_hash = digest(states[0])
+    cookie_name = COOKIE_PREFIX + state_hash
+    browser = request.cookies.get(cookie_name)
+    if not browser:
         return failure
 
     async with db.begin():
         attempt = (await db.execute(
             delete(OidcLoginAttempt).where(
-                OidcLoginAttempt.state_hash == digest(states[0]),
+                OidcLoginAttempt.state_hash == state_hash,
                 OidcLoginAttempt.browser_hash == digest(browser),
                 OidcLoginAttempt.expires_at > func.now(),
             ).returning(OidcLoginAttempt.nonce, OidcLoginAttempt.code_verifier)
@@ -128,7 +149,7 @@ async def callback(request: Request, db: AsyncSession = Depends(get_db)):
         return failure
     # Only the request that consumed the attempt may clear its browser binding.
     failure.delete_cookie(
-        COOKIE, path=PREFIX, httponly=True, samesite="lax",
+        cookie_name, path=PREFIX, httponly=True, samesite="lax",
         secure=urlsplit(provider.redirect_uri).scheme == "https",
     )
     codes = params.getlist("code")

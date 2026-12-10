@@ -68,13 +68,16 @@ async def flow(env, monkeypatch, request, signing_keys):
         if path == "jwks":
             assert "authorization" not in request.headers
             jwk = wrong_key if response.get("rotated") else key
-            return httpx.Response(200, json={"keys": [jwk.as_dict()]})
+            return httpx.Response(200, json=response.get("jwks", {"keys": [jwk.as_dict()]}))
         assert path == "token"
         assert request.method == "POST"
         assert request.headers["Authorization"] == "Basic " + base64.b64encode(
             f"{CLIENT_ID}:{SECRET}".encode()
         ).decode()
         response["form"] = parse_qs(request.content.decode())
+        if "token_started" in response:
+            response["token_started"].set()
+            await response["finish_token"].wait()
         return httpx.Response(
             response.get("status", 200), json=response["body"],
             headers={"Location": "http://localhost:8180/unused"} if response.get("status") == 302 else {},
@@ -173,7 +176,8 @@ async def test_ready_requires_validated_identity_without_application_session(flo
     assert logging.getLogger("authlib").getEffectiveLevel() >= logging.WARNING
     started, attempt = await start(client)
     row = await assert_attempt(sessions, attempt, True)
-    browser = client.cookies[oidc.COOKIE]
+    cookie_name, browser = next(iter(started.cookies.items()))
+    assert cookie_name == "im_oidc_" + row.state_hash
     assert row.browser_hash == hashlib.sha256(browser.encode()).hexdigest()
     assert row.nonce == attempt["nonce"]
     assert timedelta(minutes=9) < row.expires_at - datetime.now(timezone.utc) <= oidc.LIFETIME
@@ -187,7 +191,7 @@ async def test_ready_requires_validated_identity_without_application_session(flo
     issue(attempt["nonce"])
     response = await client.get(CALLBACK, params=callback_params(
         attempt, iss=ISSUER, redirect_uri="https://example.invalid/overwrite",
-    ), headers={"Host": "untrusted.example.invalid", "Cookie": f"im_oidc={browser}"})
+    ), headers={"Host": "untrusted.example.invalid", "Cookie": f"{cookie_name}={browser}"})
     assert_result(response, READY)
     access = logging.getLogger("uvicorn.access")
     access.info('%s - "%s %s HTTP/%s" %d', "browser", "GET", response.request.url.raw_path.decode(), "1.1", 302)
@@ -208,20 +212,47 @@ async def test_ready_requires_validated_identity_without_application_session(flo
 
 async def test_wrong_state_and_wrong_browser_leave_legitimate_attempt_available(flow):
     client, sessions, calls, _, issue = flow
-    _, attempt = await start(client)
-    browser = client.cookies[oidc.COOKIE]
+    started, attempt = await start(client)
+    cookie_name, browser = next(iter(started.cookies.items()))
     issue(attempt["nonce"])
     assert_result(await client.get(CALLBACK, params={**callback_params(attempt), "state": "wrong-state"}), FAILURE)
     mismatch = await client.get(CALLBACK, params=callback_params(attempt),
-                                headers={"Cookie": "im_oidc=other-browser"})
+                                headers={"Cookie": f"{cookie_name}=other-browser"})
     assert_result(mismatch, FAILURE)
     assert "set-cookie" not in mismatch.headers
     assert calls == ["openid-configuration"]
     await assert_attempt(sessions, attempt, True)
     assert_result(await client.get(CALLBACK, params=callback_params(attempt)), READY)
     assert_result(await client.get(CALLBACK, params=callback_params(attempt),
-                                   headers={"Cookie": f"{oidc.COOKIE}={browser}"}), FAILURE)
+                                   headers={"Cookie": f"{cookie_name}={browser}"}), FAILURE)
     assert calls.count("token") == 1
+
+
+async def test_older_callback_does_not_clear_new_attempt_in_same_browser(flow):
+    client, sessions, calls, provider, issue = flow
+    started, older = await start(client)
+    old_cookie = next(iter(started.cookies))
+    issue(older["nonce"])
+    token_started, finish_token = asyncio.Event(), asyncio.Event()
+    provider.update(token_started=token_started, finish_token=finish_token)
+    async with asyncio.TaskGroup() as callbacks:
+        request = callbacks.create_task(client.get(CALLBACK, params=callback_params(older)))
+        try:
+            await asyncio.wait_for(token_started.wait(), timeout=5)
+            await assert_attempt(sessions, older, False)
+            started, newer = await start(client)
+            new_cookie = next(iter(started.cookies))
+            await assert_attempt(sessions, newer, True)
+        finally:
+            finish_token.set()
+    assert_result(request.result(), READY)
+    assert old_cookie not in client.cookies
+    assert new_cookie in client.cookies
+    issue(newer["nonce"])
+    assert_result(await client.get(CALLBACK, params=callback_params(newer)), READY)
+    assert new_cookie not in client.cookies
+    await assert_attempt(sessions, newer, False)
+    assert calls == ["openid-configuration", "token", "jwks", "token"]
 
 
 async def test_expired_attempt_cannot_exchange_and_next_login_prunes_it(flow):
@@ -281,7 +312,7 @@ async def test_normalized_callback_and_binding_cookie(flow, origin, secure, vali
     for attribute in ("Max-Age=0", "HttpOnly", "SameSite=lax", "Path=" + oidc.PREFIX):
         assert attribute in cookie
     assert ("Secure" in cookie) == secure
-    assert oidc.COOKIE not in client.cookies
+    assert next(iter(started.cookies)) not in client.cookies
 
 
 @pytest.mark.parametrize("invalid_claims", [
@@ -348,6 +379,28 @@ async def test_unknown_kid_refreshes_jwks_and_validates_with_rotated_key(flow):
     issue(attempt["nonce"], rotated=True)
     assert_result(await client.get(CALLBACK, params=callback_params(attempt)), READY)
     assert calls == ["openid-configuration", "token", "jwks", "token", "jwks"]
+
+
+@pytest.mark.parametrize("unusable_jwks", [{"keys": []}, {"keys": [{"kty": "RSA"}]}])
+async def test_unusable_jwks_does_not_poison_later_attempts(flow, unusable_jwks):
+    client, _, calls, provider, issue = flow
+    provider["jwks"] = unusable_jwks
+    _, attempt = await start(client)
+    issue(attempt["nonce"])
+    assert_result(await client.get(CALLBACK, params=callback_params(attempt)), FAILURE)
+    assert calls == ["openid-configuration", "token", "jwks"]
+
+    del provider["jwks"]
+    _, attempt = await start(client)
+    issue(attempt["nonce"])
+    assert_result(await client.get(CALLBACK, params=callback_params(attempt)), READY)
+    assert calls[-2:] == ["token", "jwks"]
+
+    # The recovered set still has no public key for this token's kid.
+    _, attempt = await start(client)
+    issue(attempt["nonce"], rotated=True)
+    assert_result(await client.get(CALLBACK, params=callback_params(attempt)), FAILURE)
+    assert calls == ["openid-configuration", "token", "jwks", "token", "jwks", "token", "jwks"]
 
 
 async def test_disable_clears_pending_attempts_and_closes_routes(flow, monkeypatch):
