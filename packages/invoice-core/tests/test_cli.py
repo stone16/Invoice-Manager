@@ -82,3 +82,22 @@ def test_invalid_archive_contributes_no_invoices(cli, tmp_path):
     assert result.returncode == 2
     assert json.loads(result.stdout)["invoices"] == 0
     assert not (out / "归档").exists()
+
+
+def test_preflight_failure_leaves_no_output_or_parent_directories(cli, tmp_path):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "invoice.xml").write_bytes(XML)
+    rules = tmp_path / "SECRET-rules.json"
+    rules.write_text('{"invalid": ["SECRET"]}', encoding="utf-8")
+    cases = [
+        ([tmp_path / "SECRET-input"], tmp_path / "missing-parent"),
+        ([inputs], inputs / "nested-parent"),
+        ([inputs, "--rules", rules], tmp_path / "rules-parent"),
+    ]
+    for args, parent in cases:
+        result = run_cli(cli, *args, "--out", parent / "output", "--summary-json")
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr == "invoice-cli: RUN_FAILED\n"
+        assert not parent.exists()

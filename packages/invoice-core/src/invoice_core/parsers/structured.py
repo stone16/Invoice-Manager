@@ -1,6 +1,7 @@
 """Bounded structured invoice ingestion for local batches and uploads."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from io import BytesIO
 from pathlib import PurePosixPath
 import re
@@ -49,14 +50,19 @@ class Source:
     text: str = ""
 
 
+def _finder_metadata(parts):
+    return parts[-1] == ".DS_Store" or (parts[0] == "__MACOSX" and parts[-1].startswith("._"))
+
+
 def _member_path(name):
     parts = name.split("/")
     if len(name) > 1024 or len(parts) > 32 or any(
-        not part or part in {".", ".."} or part != part.strip(" .")
+        not part or part in {".", ".."} or part != part.rstrip(" .") or part.startswith(" ")
+        or (part.startswith(".") and not (index == len(parts) - 1 and _finder_metadata(parts)))
         or len(part.encode("utf-8")) > 255
         or any(ord(c) < 32 or ord(c) == 127 or c in '\\:*?"<>|' for c in part)
         or _RESERVED.match(part)
-        for part in parts
+        for index, part in enumerate(parts)
     ):
         raise InvalidInput("Unsafe archive path")
     return "/".join(unicodedata.normalize("NFC", part).casefold() for part in parts)
@@ -102,7 +108,8 @@ def _members(data, budget, depth):
                         payload = member.read(entry.file_size + 1)
                     if len(payload) != entry.file_size:
                         raise InvalidInput("Invalid archive member size")
-                    yield entry.filename, payload
+                    if not _finder_metadata(entry.filename.split("/")):
+                        yield entry.filename, payload
     except (BadZipFile, RuntimeError, OSError, EOFError, UnicodeError, zlib.error) as exc:
         raise InvalidInput("Invalid archive") from exc
 
@@ -151,9 +158,9 @@ _XML_FIELDS = {
     "seller_name": (".//SellerInformation/SellerName", ".//SellerName"),
     "seller_tax_id": (".//SellerInformation/SellerId", ".//SellerIdNum", ".//SellerTaxId"),
     "item_name": (".//ItemInformation/ItemName", ".//ItemName"),
-    "amount": (".//InvoiceSummary/TotalAmWithoutTax", ".//TotalAmountWithoutTax", ".//AmountWithoutTax"),
-    "tax_amount": (".//InvoiceSummary/TotalTaxAm", ".//TotalTaxAmount", ".//TaxAmount"),
-    "total_with_tax": (".//InvoiceSummary/TotalTax-includedAmount", ".//TotalWithTax"),
+    "amount": (".//InvoiceSummary/TotalAmWithoutTax", ".//BasicInformation/TotalAmWithoutTax", ".//TotalAmountWithoutTax", ".//AmountWithoutTax"),
+    "tax_amount": (".//InvoiceSummary/TotalTaxAm", ".//BasicInformation/TotalTaxAm", ".//TotalTaxAmount", ".//TaxAmount"),
+    "total_with_tax": (".//InvoiceSummary/TotalTax-includedAmount", ".//BasicInformation/TotalTax-includedAmount", ".//TotalWithTax"),
     "tax_rate": (".//TaxRate",),
 }
 
@@ -170,11 +177,17 @@ def _invoice_fields(root):
                 r"[+-]?[0-9]{1,10}(?:\.[0-9]{1,2})?", value,
             ):
                 continue
+            if field == "issue_date":
+                if len(value) > 50 or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ].+)?", value):
+                    continue
+                try:
+                    timestamp = value[:-1] + "+00:00" if value.endswith("Z") else value
+                    value = datetime.fromisoformat(timestamp).date().isoformat()
+                except ValueError:
+                    continue
             if value and len(value) <= limit:
                 fields[field] = value
                 break
-    if "issue_date" in fields:
-        fields["issue_date"] = re.split(r"[T ]", fields["issue_date"])[0]
     return fields
 
 

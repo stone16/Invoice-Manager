@@ -99,6 +99,20 @@ def _inputs(paths, out):
             raise InvalidInput("Invalid input path")
 
 
+def _load_rules(path):
+    if path is None:
+        return None
+    with path.open(encoding="utf-8") as stream:
+        custom = json.load(stream)
+    if not isinstance(custom, dict) or any(
+        key not in CATEGORIES or not isinstance(words, list)
+        or any(not isinstance(word, str) or not word.strip() for word in words)
+        for key, words in custom.items()
+    ):
+        raise InvalidInput("Invalid category rules")
+    return custom
+
+
 def _category(record, custom_rules):
     if custom_rules is None:
         return infer_category(record)
@@ -138,12 +152,12 @@ def _group(records, custom_rules):
     return invoices
 
 
-def _batch(args, out, staging):
+def _batch(args, out, staging, inputs, custom):
     budget = Budget()
     originals = []
     issues = []
     rejected_inputs = []
-    for path in _inputs(args.inputs, out):
+    for path in inputs:
         start = len(originals)
         try:
             with path.open("rb") as stream:
@@ -164,16 +178,6 @@ def _batch(args, out, staging):
     if not originals and not issues:
         issues.append(CheckIssue("error", "NO_INVOICES", [], "未找到支持的发票文件"))
 
-    custom = None
-    if args.rules:
-        with args.rules.open(encoding="utf-8") as stream:
-            custom = json.load(stream)
-        if not isinstance(custom, dict) or any(
-            key not in CATEGORIES or not isinstance(words, list)
-            or any(not isinstance(word, str) or not word.strip() for word in words)
-            for key, words in custom.items()
-        ):
-            raise InvalidInput("Invalid category rules")
     ctx = CheckContext(
         buyer_name=args.buyer, buyer_tax_id=args.buyer_tax_id, max_age_days=args.max_age_days,
         max_amount=args.max_amount, allow_multi_format_same_number=True,
@@ -289,12 +293,14 @@ def main(argv=None):
         args = _parse_args(argv)
         _validate_template(args.name_template)
         out = args.out.resolve()
+        inputs = list(_inputs(args.inputs, out))
+        custom = _load_rules(args.rules)
         # An exclusive new output directory prevents overwriting a prior run or following
         # preexisting links when creating the staged report and archive.
         out.mkdir(parents=True)
         with TemporaryDirectory(prefix=".invoice-", dir=out) as work:
             staging = Path(work)
-            summary = _batch(args, out, staging)
+            summary = _batch(args, out, staging, inputs, custom)
             for entry in staging.iterdir():
                 entry.rename(out / entry.name)
         if args.summary_json:

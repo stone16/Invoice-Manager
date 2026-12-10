@@ -43,13 +43,13 @@ def synthetic_xml(**overrides):
     SubElement(header, "EIid").text = values["invoice_number"]
     body = SubElement(root, "EinvoiceData")
     for section, mapping in (
-        ("BasicInformation", {"IssueTime": "issue_date"}),
+        ("BasicInformation", {
+            "IssueTime": "issue_date", "TotalAmWithoutTax": "amount",
+            "TotalTaxAm": "tax_amount", "TotalTax-includedAmount": "total_with_tax",
+        }),
         ("BuyerInformation", {"BuyerName": "buyer_name", "BuyerIdNum": "buyer_tax_id"}),
         ("SellerInformation", {"SellerName": "seller_name", "SellerIdNum": "seller_tax_id"}),
         ("ItemInformation", {"ItemName": "item_name", "TaxRate": "tax_rate"}),
-        ("InvoiceSummary", {
-            "TotalAmWithoutTax": "amount", "TotalTaxAm": "tax_amount", "TotalTax-includedAmount": "total_with_tax",
-        }),
     ):
         node = SubElement(body, section)
         for tag, field in mapping.items():
@@ -80,7 +80,7 @@ def run_smoke(root):
             for line in build_synthetic_invoice_lines()
         ]
         (source / f"{marker}-{index}.pdf").write_bytes(build_synthetic_invoice_pdf(lines))
-    xml = synthetic_xml(total_with_tax="1061.00")
+    xml = synthetic_xml(amount="1002.00", tax_amount="59.00", total_with_tax="1061.00")
     (source / "collection.zip").write_bytes(zip_payload([
         ("invoice.xml", xml),
         ("invoice.ofd", synthetic_ofd(xml)),
@@ -114,7 +114,7 @@ def run_smoke(root):
             detail = workbook["明细"]
             assert detail["G2"].value == SYNTH_INVOICE_NUMBER
             assert detail["Q2"].value == "OFD/PDF/XML"
-            assert detail["K2"].value == 1061
+            assert [detail[f"{col}2"].value for col in ("I", "J", "K")] == [1002, 59, 1061]
             assert [detail.cell(i, 1).value for i in range(2, 7)] == list(range(1, 6))
         finally:
             workbook.close()
@@ -153,18 +153,20 @@ def run_upload_smoke(api_url):
     bad = upload("invalid.zip", zip_payload([("invoice.xml", xml), ("../placeholder.txt", b"")]))
     assert bad["status"] == "error" and bad["id"] == 0
     other_number = "0" * 19 + "7"
+    third_number = "0" * 19 + "8"
     data = zip_payload([
         ("primary.xml", xml),
         ("same.ofd", synthetic_ofd(xml)),
-        ("other.ofd", synthetic_ofd(synthetic_xml(invoice_number=other_number))),
+        ("other.ofd", synthetic_ofd(synthetic_xml(invoice_number=other_number, issue_date="A" * 60))),
+        ("invalid-date.xml", synthetic_xml(invoice_number=third_number, issue_date="A" * 60)),
         ("notes.txt", b"ignore"),
     ])
     response = upload("synthetic.zip", data)
     assert response["status"] == "success", response
     ids = response["invoice_ids"]
     try:
-        assert len(set(ids)) == 2
-        for invoice_id, number in zip(ids, (SYNTH_INVOICE_NUMBER, other_number)):
+        assert len(set(ids)) == 3
+        for invoice_id, number in zip(ids, (SYNTH_INVOICE_NUMBER, other_number, third_number)):
             url = f"{base}/api/invoices/{invoice_id}"
             for _ in range(80):
                 status, _, payload = _http_request(opener, "GET", url)
@@ -173,7 +175,13 @@ def run_upload_smoke(api_url):
                 if detail["status"] not in IN_PROGRESS_STATUSES:
                     break
                 time.sleep(0.25)
+            assert detail["status"] not in IN_PROGRESS_STATUSES, detail
             assert detail["invoice_number"] == number, detail
+            expected_date = EXPECTED_CORE_FIELDS["issue_date"] if number == SYNTH_INVOICE_NUMBER else None
+            assert detail["issue_date"] == expected_date
+            assert detail["ocr_result"]["issue_date"] == expected_date
+            if expected_date is None:
+                assert detail["status"] == "待审核"
             assert detail["seller_name"] == EXPECTED_CORE_FIELDS["seller_name"]
             assert float(detail["total_with_tax"]) == 1060
             status, headers, raw = _http_request(opener, "GET", f"{url}/file?inline=1")

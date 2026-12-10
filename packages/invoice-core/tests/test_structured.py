@@ -95,3 +95,34 @@ def test_ofd_uses_referenced_custom_tag_data_and_ignores_unreferenced_xml():
     ])
     [invoice] = list(iter_invoices("invoice.ofd", payload, Budget()))
     assert invoice.fields["seller_name"] == "Synthetic seller"
+
+
+@pytest.mark.parametrize("issue_date", [b"A" * 60, b"2026-02-30", b"2026-01-02Tinvalid"])
+def test_invalid_dates_are_missing_in_xml_and_ofd(issue_date):
+    xml = XML.replace(b"2026-01-02T12:30:00", issue_date)
+    for name, data in [("invoice.xml", xml), ("invoice.ofd", ofd(xml))]:
+        [invoice] = list(iter_invoices(name, data, Budget()))
+        assert "issue_date" not in invoice.fields
+        assert invoice.fields["total_with_tax"] == "-18.00"
+
+
+def test_basic_information_totals_and_valid_timezone():
+    before, rest = XML.split(b"<InvoiceSummary>")
+    totals, after = rest.split(b"</InvoiceSummary>")
+    xml = before.replace(b"</BasicInformation>", totals + b"</BasicInformation>") + after
+    xml = xml.replace(b"2026-01-02T12:30:00", b"2026-01-02T12:30:00Z")
+    [invoice] = list(iter_invoices("invoice.xml", xml, Budget()))
+    assert invoice.fields["issue_date"] == "2026-01-02"
+    assert {key: invoice.fields[key] for key in ("amount", "tax_amount", "total_with_tax")} == {
+        "amount": "-17.50", "tax_amount": "-0.50", "total_with_tax": "-18.00",
+    }
+
+
+def test_finder_metadata_is_ignored_but_still_validated_and_charged():
+    entries = [("invoice.xml", XML), (".DS_Store", b"meta"), ("__MACOSX/._invoice.xml", b"meta")]
+    [invoice] = list(iter_invoices("batch.zip", archive(entries), Budget(max_files=4)))
+    assert invoice.name == "invoice.xml"
+    with pytest.raises(InvalidInput, match="Input limit"):
+        list(iter_invoices("batch.zip", archive(entries), Budget(max_files=3)))
+    with pytest.raises(InvalidInput, match="Unsafe archive path"):
+        list(iter_invoices("batch.zip", archive(entries + [("__MACOSX/../._x", b"x")]), Budget()))

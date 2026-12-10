@@ -22,6 +22,8 @@ import {
   createReimbursementSet,
   addItemsToReimbursementSet,
   uploadInvoices,
+  invoiceUploadFormats,
+  isInvoiceUploadFile,
   seedDemoInvoices,
   extractApiErrorMessage,
 } from '../services/api';
@@ -402,11 +404,9 @@ export default function InvoiceListPage() {
     dragDepthRef.current = 0;
     setDragActive(false);
     if (!canWrite) return;
-    const files = Array.from(e.dataTransfer.files || []).filter((f) =>
-      /\.(pdf|jpg|jpeg|png)$/i.test(f.name)
-    );
+    const files = Array.from(e.dataTransfer.files || []).filter(isInvoiceUploadFile);
     if (!files.length) {
-      message.warning('请拖入 PDF、JPG 或 PNG 格式的发票文件');
+      message.warning(`请拖入 ${invoiceUploadFormats} 格式的发票文件`);
       return;
     }
     try {
@@ -472,7 +472,7 @@ export default function InvoiceListPage() {
         <div className={styles.dropOverlay}>
           <div className={styles.dropOverlayBox}>
             <div className={styles.dropOverlayTitle}>松手即上传并自动解析</div>
-            <div className={styles.dropOverlaySub}>支持批量拖入数电 PDF、专/普票及图片原件</div>
+            <div className={styles.dropOverlaySub}>支持批量拖入 {invoiceUploadFormats} 原件</div>
           </div>
         </div>
       )}

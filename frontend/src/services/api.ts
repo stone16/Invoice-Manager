@@ -61,6 +61,18 @@ export const healthCheck = async () => {
 };
 
 // Upload invoices
+const invoiceUploadExtensions = ['pdf', 'ofd', 'xml', 'zip', 'jpg', 'jpeg', 'png'];
+export const invoiceUploadAccept = invoiceUploadExtensions.map((ext) => `.${ext}`).join(',');
+export const invoiceUploadFormats = invoiceUploadExtensions
+  .filter((ext) => ext !== 'jpeg')
+  .map((ext) => ext.toUpperCase())
+  .join(' / ');
+
+export function isInvoiceUploadFile(file: File): boolean {
+  const dot = file.name.lastIndexOf('.');
+  return dot >= 0 && invoiceUploadExtensions.includes(file.name.slice(dot + 1).toLowerCase());
+}
+
 export const uploadInvoices = async (files: File[]): Promise<UploadResponse[]> => {
   const formData = new FormData();
   files.forEach((file) => {

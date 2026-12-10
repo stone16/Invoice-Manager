@@ -4,6 +4,9 @@ import { useNavigate } from 'react-router-dom';
 import { Switch, message } from 'antd';
 import {
   uploadInvoices,
+  invoiceUploadFormats,
+  isInvoiceUploadFile,
+  invoiceUploadAccept,
   getInvoice,
   listReimbursementSets,
   addItemsToReimbursementSet,
@@ -32,8 +35,6 @@ interface QueueItem {
 
 const STEP_LABELS = ['上传原件', '本地 OCR', 'AI 双重比对', '查重入库'] as const;
 const UPLOAD_BATCH_SIZE = 20;
-const ACCEPTED_EXTENSIONS = ['pdf', 'ofd', 'xml', 'zip', 'jpg', 'jpeg', 'png'];
-const ACCEPTED_LABEL = 'PDF / OFD / XML / ZIP / JPG / PNG';
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -320,8 +321,8 @@ export default function UploadPage() {
       const validItems: QueueItem[] = [];
       for (const file of incoming) {
         const extRaw = (file.name.split('.').pop() || '').toLowerCase();
-        if (!ACCEPTED_EXTENSIONS.includes(extRaw)) {
-          message.error(`不支持的文件格式：${file.name}（支持 ${ACCEPTED_LABEL}）`);
+        if (!isInvoiceUploadFile(file)) {
+          message.error(`不支持的文件格式：${file.name}（支持 ${invoiceUploadFormats}）`);
           continue;
         }
         if (file.size > 10 * 1024 * 1024) {
@@ -496,7 +497,7 @@ export default function UploadPage() {
               ref={fileInputRef}
               type="file"
               multiple
-              accept={ACCEPTED_EXTENSIONS.map((ext) => `.${ext}`).join(',')}
+              accept={invoiceUploadAccept}
               style={{ display: 'none' }}
               onChange={(e) => {
                 if (e.target.files) {
@@ -515,7 +516,7 @@ export default function UploadPage() {
             </div>
             <div className={styles.dropTitle}>点击或拖拽发票文件到此处</div>
             <div className={styles.dropSub}>
-              支持 {ACCEPTED_LABEL} · 单文件 ≤ 10MB
+              支持 {invoiceUploadFormats} · 单文件 ≤ 10MB
             </div>
           </div>
 
