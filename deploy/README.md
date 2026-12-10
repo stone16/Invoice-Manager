@@ -80,6 +80,8 @@ curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/stone16/Invoice
 
 ### 升级到指定版本
 
+请在 Bash 中执行下列维护步骤。Windows 用户可使用已配置 Docker CLI 的 WSL Bash，或 SSH 登录部署主机后使用 Bash。
+
 1. 在原 Compose 项目目录操作，沿用项目名、原有覆盖文件、`.env`、端口和三个命名卷。按上表或目标版本的发布说明下载对应模板到单独文件，比较后合入现有配置。记录原 Compose 配置和当前容器的镜像标签、镜像 ID 与仓库 digest（先用 `docker compose ps -q app` 取容器 ID，再用 `docker inspect` 和 `docker image inspect` 查看）。保存原 digest，避免日后回退时拉到已变动的标签。
 2. 按「接入 HTTPS 与维护隔离」关闭代理入口并阻断应用端口的直接访问，确认普通用户无法进入，再运行 `docker compose stop app`。从原项目目录运行 `docker compose exec -T db pg_dump -U postgres -Fc invoice_db > "$backup_dir/invoice_db_before_upgrade.dump"`，其中 `backup_dir` 指向预先准备的仅运维可读目录。检查导出成功，再用 `docker compose exec -T db pg_restore --list < "$backup_dir/invoice_db_before_upgrade.dump"` 核对归档包含发票数据。发票原件在数据库中，随备份一起保存。可在隔离的临时数据库恢复归档，核对记录数并抽查附件内容。另备份 `/data` 卷和项目 `.env`，确认可读取备份并限制访问，其中可能有密钥。
 3. 把 `INVOICE_IMAGE` 设为目标版本的完整镜像名并保存在项目环境中。若原有项目已显式配置此变量，请更新原配置，也检查终端导出的同名变量和 NAS 环境有没有覆盖它。将 app 原有的端口映射替换为 `127.0.0.1:15999:18080`。运行 `docker compose config` 查看合并后的完整配置，确认 `services.app.image` 为目标镜像，`services.app.ports` 只有一项（`host_ip: 127.0.0.1`、`published: "15999"`、`target: 18080`），且 db 没有发布端口。确认后运行 `docker compose pull app` 和 `docker compose up -d --no-deps app`。
