@@ -76,6 +76,37 @@ docker compose up -d
   docker compose pull && docker compose up -d
   ```
 
+## 启用本地登录
+
+默认保留原来的匿名访问。部署管理员启用登录后，所有人共用一本账。管理员管理账号、识别引擎和演示数据。记账员可以上传、编辑和删除账本记录。只读账号可以查询、查看原件和导出完整账本。发票的「归属人」仍是筛选标签。
+
+### 接入 HTTPS 与维护隔离
+
+在 `app.environment` 配置外部访问源，例如 `PUBLIC_BASE_URL: https://invoice.example.com`。使用 HTTPS 反向代理，保留这些请求的 `Origin`。宿主机上的代理应指向 `127.0.0.1:15173`，应用的 Compose 映射改为 `127.0.0.1:15173:18080`。与代理同网络的应用可不发布宿主机端口。数据库端口应始终留在容器网络内。
+
+每次初始化、回滚、回升或恢复备份前，先停用代理上的应用路由或改为静态维护页。从另一台机器访问 `https://invoice.example.com/api/health`，确认只收到维护响应或连接失败，之后才能停止应用。维护期间应用仅映射到代理未配置的 `127.0.0.1:15999:18080`，代理入口在每次启动和重启时都保持关闭。受信运维可通过宿主机访问，或使用 SSH 隧道 `ssh -L 15999:127.0.0.1:15999 <部署主机>`。
+
+维护时验证登录，在宿主机建立独立的临时 HTTPS 监听，例如 `127.0.0.1:19443`。使用原域名的有效证书并转发到 `127.0.0.1:15999`。代理的普通入口继续关闭。用 `curl --noproxy '*' --connect-to 'invoice.example.com:443:127.0.0.1:19443'` 访问原来的 `https://invoice.example.com/api/…`，保留域名校验、Origin 和 Secure Cookie 行为。为管理员和验收账号分别使用内存中的 Cookie 会话，结束后登出并撤下临时监听。
+
+### 首次启用或从旧版升级
+
+1. 关闭代理入口并从另一台机器验证，再运行 `docker compose stop app`。
+2. 备份数据库和 `/data` 卷。数据库备份命令为 `docker compose exec -T db pg_dump -U postgres -Fc invoice_db > invoice_db_before_auth.dump`。保留当前镜像标签和 Compose 配置。备份含原件、账号数据或密钥，应限制访问。
+3. 选用新镜像，填写 `PUBLIC_BASE_URL`，应用仅发布到维护端口。运行 `docker compose up -d app`，检查维护端口健康和代理入口仍关闭。
+4. 在部署终端运行 `docker compose exec app python -m app.cli bootstrap-admin <用户名>`，交互输入两次密码。命令成功后运行 `docker compose restart app`，让启动时的跨源访问设置生效。
+5. 访问维护端口，确认 `/api/health` 返回 200，匿名读取 `/api/invoices` 返回 401。经临时 HTTPS 入口用管理员创建临时只读账号，再用独立会话登录此账号。先确认读取账本返回 200，再确认上传返回 403。用管理员禁用该账号。检查同一主机其他端口的 Origin 发起写请求返回 403，且来自 `http://localhost:3000` 的跨源预检不允许携带凭据。从另一台机器再次确认维护期间无法经代理进入应用。
+6. 将应用恢复到正常代理 upstream，用 `docker compose up -d --no-deps --force-recreate app` 重新创建容器，用 `docker compose port app 18080` 核对预期回环端口，再启用代理路由。从另一台机器验证直连应用端口失败，经 HTTPS 访问健康检查返回 200，匿名读取账本返回 401。
+
+启用后请刷新浏览器再登录。脚本向 `POST /api/auth/login` 提交 JSON 字段 `username`、`password`，在后续请求保留返回的 `im_session` Cookie。登录以及写请求都需发送 `X-Requested-With: invoice-manager`，脚本可省略 `Origin`。配置过 `LLM_CONFIG_TOKEN` 的部署在配置、停用或测试新识别配置时仍需提供该口令，并使用管理员会话。会话有效期为七天。若反向代理后的请求显示同一来源 IP，登录限流会由这些请求共享。审计记录的 IP 仅供参考。
+
+### 恢复管理员、回滚与回升
+
+忘记管理员密码时，在部署终端执行 `docker compose exec app python -m app.cli reset-admin <用户名>`。命令会恢复或创建启用的管理员，并吊销该账号原有会话。
+
+回滚到旧镜像时，按维护顺序关闭代理入口、验证后停止应用。保留备份，把 `INVOICE_IMAGE` 指向旧标签，应用仅发布到维护端口后启动。旧镜像会忽略新增账号表，能访问旧应用的人都拥有完整账本权限。代理持续关闭，只允许受信任的宿主机运维访问旧镜像。若需要恢复用户入口，应先回升或使用能强制执行等效角色权限的外置认证与授权层。普通 VPN 只限制网络接入。
+
+回升或从备份恢复时，先关闭代理入口并验证，再停止应用。若要覆盖现库，先把停写后的现库另存为新归档，检查 `pg_dump` 执行成功并用 `pg_restore --list` 验证归档。保留现库归档与恢复源，再执行恢复。启动新镜像到维护端口，备份当前数据库，再执行 `docker compose exec db psql -U postgres -d invoice_db -c 'DELETE FROM user_sessions;'` 清空会话。如果恢复的库尚未启用登录，重新执行首次初始化流程。经临时 HTTPS 入口核对用户列表、账号角色、启用状态并验证访问边界，再恢复正常代理入口。
+
 ---
 
 ## 常见问题（FAQ）

@@ -1,0 +1,14 @@
+# 本地登录开发专用。启动前检查所有发布端口只绑定 127.0.0.1。
+# !override 需要 Docker Compose 2.24.4 或更新版本。
+services:
+  db:
+    ports: !override
+      - "127.0.0.1:5435:5432"
+  backend:
+    ports: !override
+      - "127.0.0.1:18080:18080"
+    environment:
+      PUBLIC_BASE_URL: http://localhost:15173
+  frontend:
+    ports: !override
+      - "127.0.0.1:15173:15173"

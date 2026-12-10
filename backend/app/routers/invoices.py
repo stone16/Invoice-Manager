@@ -11,6 +11,7 @@ from sqlalchemy.orm import defer
 from sqlalchemy import select, func, or_, text
 from decimal import Decimal
 
+from app.services.auth_service import requires
 from app.database import get_db
 from app.models.invoice import Invoice, OcrResult, LlmResult, ParsingDiff, InvoiceStatus
 from app.models.reimbursement_set import ReimbursementSet, ReimbursementSetItem
@@ -66,6 +67,7 @@ def _parse_date_param(value: Optional[str], field_name: str) -> Optional[date]:
 
 
 @router.post("/upload", response_model=List[UploadResponse])
+@requires("bookkeeper")
 @limiter.limit("10/minute")
 async def upload_invoices(
     request: Request,
@@ -134,8 +136,7 @@ async def upload_invoices(
             entity_id=invoice.id,
             action="upload",
             new_value={"file_name": invoice.file_name, "file_type": ext, "file_size": len(content)},
-            ip_address=client_info.get("ip_address"),
-            user_agent=client_info.get("user_agent"),
+            **client_info,
         )
 
         results.append(UploadResponse(
@@ -150,12 +151,12 @@ async def upload_invoices(
 
     # Schedule background processing for each uploaded invoice
     for invoice_id in invoice_ids_to_process:
-        background_tasks.add_task(process_invoice_background, invoice_id)
+        background_tasks.add_task(process_invoice_background, invoice_id, user_id=client_info["user_id"])
 
     return results
 
 
-async def process_invoice_background(invoice_id: int, max_retries: int = 3):
+async def process_invoice_background(invoice_id: int, max_retries: int = 3, *, user_id: str | None = None):
     """Background task to process an invoice with OCR/LLM.
 
     Implements exponential backoff retry logic for transient failures.
@@ -203,6 +204,7 @@ async def process_invoice_background(invoice_id: int, max_retries: int = 3):
                         entity_type="invoice",
                         entity_id=invoice_id,
                         action="process_complete",
+                        user_id=user_id,
                         new_value={"status": "success", "attempts": retry_count + 1}
                     )
                     return
@@ -241,6 +243,7 @@ async def process_invoice_background(invoice_id: int, max_retries: int = 3):
                     entity_type="invoice",
                     entity_id=invoice_id,
                     action="process_failed",
+                    user_id=user_id,
                     new_value={"error": last_error, "attempts": max_retries + 1}
                 )
 
@@ -496,6 +499,7 @@ _DEMO_FIELD_BBOXES = {
 
 
 @router.post("/demo-seed")
+@requires("admin")
 async def seed_demo_invoices(
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -720,6 +724,8 @@ async def seed_demo_invoices(
                         )
                     )
 
+        for invoice_id in created_ids:
+            await log_audit_no_commit(db, "invoice", invoice_id, "demo_seed", **get_client_info(request))
         await db.commit()
     except IntegrityError:
         await db.rollback()
@@ -746,6 +752,7 @@ async def seed_demo_invoices(
 
 
 @router.delete("/demo-seed")
+@requires("admin")
 async def clear_demo_invoices(
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -769,8 +776,7 @@ async def clear_demo_invoices(
                 "invoice_number": inv.invoice_number,
                 "demo_fixture_id": inv.demo_fixture_id,
             },
-            ip_address=client_info.get("ip_address"),
-            user_agent=client_info.get("user_agent"),
+            **client_info,
         )
         await db.delete(inv)
     await db.commit()
@@ -778,6 +784,7 @@ async def clear_demo_invoices(
 
 
 @router.get("", response_model=InvoiceListResponse)
+@requires("viewer")
 async def list_invoices(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
@@ -863,6 +870,7 @@ async def list_invoices(
 
 
 @router.get("/statistics", response_model=StatisticsResponse)
+@requires("viewer")
 async def get_statistics(
     invoice_ids: Optional[str] = Query(None, description="发票ID列表，逗号分隔"),
     q: Optional[str] = Query(None, description="关键词模糊搜索"),
@@ -1024,6 +1032,7 @@ async def get_statistics(
 
 
 @router.get("/{invoice_id}", response_model=InvoiceDetailResponse)
+@requires("viewer")
 async def get_invoice(
     invoice_id: int,
     db: AsyncSession = Depends(get_db)
@@ -1094,6 +1103,7 @@ async def get_invoice(
 
 
 @router.get("/{invoice_id}/file")
+@requires("viewer")
 async def get_invoice_file(
     invoice_id: int,
     inline: bool = Query(False, description="内联预览模式（Content-Disposition: inline）"),
@@ -1177,8 +1187,7 @@ async def _do_update_invoice(
         action="update",
         old_value=old_values,
         new_value=new_values,
-        ip_address=client_info.get("ip_address"),
-        user_agent=client_info.get("user_agent"),
+        **client_info,
     )
 
     await db.commit()
@@ -1203,6 +1212,7 @@ async def _do_update_invoice(
 
 
 @router.put("/{invoice_id}", response_model=InvoiceResponse)
+@requires("bookkeeper")
 async def update_invoice(
     invoice_id: int,
     update_data: InvoiceUpdate,
@@ -1214,6 +1224,7 @@ async def update_invoice(
 
 
 @router.patch("/{invoice_id}", response_model=InvoiceResponse)
+@requires("bookkeeper")
 async def patch_invoice(
     invoice_id: int,
     update_data: InvoiceUpdate,
@@ -1225,6 +1236,7 @@ async def patch_invoice(
 
 
 @router.post("/batch-update")
+@requires("bookkeeper")
 @limiter.limit("30/minute")
 async def batch_update_invoices(
     request: Request,
@@ -1259,8 +1271,7 @@ async def batch_update_invoices(
             action="batch_update",
             old_value=old_values,
             new_value=new_values,
-            ip_address=client_info.get("ip_address"),
-            user_agent=client_info.get("user_agent"),
+            **client_info,
         )
 
     await db.commit()
@@ -1272,6 +1283,7 @@ async def batch_update_invoices(
 
 
 @router.post("/batch-delete")
+@requires("bookkeeper")
 @limiter.limit("20/minute")
 async def batch_delete_invoices(
     request: Request,
@@ -1300,8 +1312,7 @@ async def batch_delete_invoices(
             entity_id=invoice.id,
             action="delete",
             old_value={"file_name": invoice.file_name, "invoice_number": invoice.invoice_number},
-            ip_address=client_info.get("ip_address"),
-            user_agent=client_info.get("user_agent"),
+            **client_info,
         )
         await db.delete(invoice)
         deleted_count += 1
@@ -1315,6 +1326,7 @@ async def batch_delete_invoices(
 
 
 @router.post("/batch-reprocess")
+@requires("bookkeeper")
 @limiter.limit("5/minute")
 async def batch_reprocess_invoices(
     request: Request,
@@ -1337,6 +1349,7 @@ async def batch_reprocess_invoices(
     if not invoices:
         raise HTTPException(status_code=404, detail="未找到要重新解析的发票")
 
+    client_info = get_client_info(request)
     # Clear old parsing results and reset invoice fields
     for invoice in invoices:
         # Delete old OCR results
@@ -1370,13 +1383,14 @@ async def batch_reprocess_invoices(
         invoice.tax_amount = None
         invoice.tax_rate = None
         invoice.status = InvoiceStatus.UPLOADED
+        await log_audit_no_commit(db, "invoice", invoice.id, "reprocess", **client_info)
 
     await db.commit()
     logger.info(f"Cleared old parsing results for {len(invoices)} invoices, scheduling reprocess")
 
     # Schedule background processing
     for invoice in invoices:
-        background_tasks.add_task(process_invoice_background, invoice.id)
+        background_tasks.add_task(process_invoice_background, invoice.id, user_id=client_info["user_id"])
 
     return {
         "message": f"已清除 {len(invoices)} 张发票的旧解析结果，正在重新解析",
@@ -1385,7 +1399,9 @@ async def batch_reprocess_invoices(
 
 
 @router.post("/{invoice_id}/process")
+@requires("bookkeeper")
 async def process_invoice(
+    request: Request,
     invoice_id: int,
     db: AsyncSession = Depends(get_db)
 ):
@@ -1402,12 +1418,15 @@ async def process_invoice(
     success = await do_process(invoice_id, db)
 
     if success:
+        await log_audit_no_commit(db, "invoice", invoice_id, "process", **get_client_info(request))
+        await db.commit()
         return {"message": "解析成功", "invoice_id": invoice_id}
     else:
         raise HTTPException(status_code=500, detail="解析失败")
 
 
 @router.delete("/{invoice_id}")
+@requires("bookkeeper")
 async def delete_invoice(
     invoice_id: int,
     request: Request,
@@ -1429,8 +1448,7 @@ async def delete_invoice(
         entity_id=invoice_id,
         action="delete",
         old_value={"file_name": invoice.file_name, "invoice_number": invoice.invoice_number},
-        ip_address=client_info.get("ip_address"),
-        user_agent=client_info.get("user_agent"),
+        **client_info,
     )
 
     await db.delete(invoice)
@@ -1440,6 +1458,7 @@ async def delete_invoice(
 
 
 @router.post("/{invoice_id}/diffs/{diff_id}/resolve")
+@requires("bookkeeper")
 async def resolve_diff(
     invoice_id: int,
     diff_id: int,
@@ -1533,8 +1552,7 @@ async def resolve_diff(
             "resolved": 1,
             "invoice_id": invoice_id,
         },
-        ip_address=client_info.get("ip_address"),
-        user_agent=client_info.get("user_agent"),
+        **client_info,
     )
 
     await db.commit()
@@ -1548,6 +1566,7 @@ async def resolve_diff(
 
 
 @router.post("/{invoice_id}/confirm")
+@requires("bookkeeper")
 async def confirm_invoice(
     invoice_id: int,
     request: Request,
@@ -1627,8 +1646,7 @@ async def confirm_invoice(
             "resolved_diffs": len(diffs),
             "source": "llm" if has_llm else "ocr",
         },
-        ip_address=client_info.get("ip_address"),
-        user_agent=client_info.get("user_agent"),
+        **client_info,
     )
 
     await db.commit()
@@ -1637,6 +1655,7 @@ async def confirm_invoice(
 
 
 @router.get("/export/csv")
+@requires("viewer")
 @limiter.limit("10/minute")
 async def export_invoices_csv(
     request: Request,
@@ -1724,6 +1743,7 @@ async def export_invoices_csv(
 
 
 @router.get("/export/excel")
+@requires("viewer")
 @limiter.limit("10/minute")
 async def export_invoices_excel(
     request: Request,

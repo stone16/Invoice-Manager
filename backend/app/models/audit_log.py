@@ -27,7 +27,7 @@ class AuditLog(Base):
     new_value = Column(JSON, nullable=True)  # New state (null for delete)
 
     # Context
-    user_id = Column(String(100), nullable=True)  # For future auth integration
+    user_id = Column(String(100), nullable=True)
     ip_address = Column(String(45), nullable=True)  # IPv4 or IPv6
     user_agent = Column(String(500), nullable=True)
 

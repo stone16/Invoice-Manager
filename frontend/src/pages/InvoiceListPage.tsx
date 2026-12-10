@@ -1,3 +1,4 @@
+import { useAuth } from '../services/auth';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
@@ -81,6 +82,7 @@ function inferTypeChip(inv: Invoice): { label: string; special: boolean } {
 }
 
 export default function InvoiceListPage() {
+  const { canWrite, canConfigure } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -374,6 +376,7 @@ export default function InvoiceListPage() {
   // Global workbench drag-and-drop upload
   const handleDragEnter = (e: React.DragEvent) => {
     e.preventDefault();
+    if (!canWrite) return;
     dragDepthRef.current += 1;
     if (e.dataTransfer.types.includes('Files')) {
       setDragActive(true);
@@ -386,6 +389,7 @@ export default function InvoiceListPage() {
 
   const handleDragLeave = (e: React.DragEvent) => {
     e.preventDefault();
+    if (!canWrite) return;
     dragDepthRef.current -= 1;
     if (dragDepthRef.current <= 0) {
       dragDepthRef.current = 0;
@@ -397,6 +401,7 @@ export default function InvoiceListPage() {
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
+    if (!canWrite) return;
     const files = Array.from(e.dataTransfer.files || []).filter((f) =>
       /\.(pdf|jpg|jpeg|png)$/i.test(f.name)
     );
@@ -463,7 +468,7 @@ export default function InvoiceListPage() {
       onDrop={handleDrop}
     >
       {/* Full-page drag-and-drop upload overlay */}
-      {dragActive && (
+      {canWrite && dragActive && (
         <div className={styles.dropOverlay}>
           <div className={styles.dropOverlayBox}>
             <div className={styles.dropOverlayTitle}>松手即上传并自动解析</div>
@@ -515,18 +520,20 @@ export default function InvoiceListPage() {
             </button>
           </Dropdown>
 
-          <button
-            type="button"
-            className={`${styles.btn} ${styles.btnPrimary}`}
-            onClick={() => navigate('/upload')}
-            data-testid="upload-cta-btn"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            <span>上传发票</span>
-          </button>
+          {canWrite && (
+            <button
+              type="button"
+              className={`${styles.btn} ${styles.btnPrimary}`}
+              onClick={() => navigate('/upload')}
+              data-testid="upload-cta-btn"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <line x1="12" y1="5" x2="12" y2="19" />
+                <line x1="5" y1="12" x2="19" y2="12" />
+              </svg>
+              <span>上传发票</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -650,36 +657,44 @@ export default function InvoiceListPage() {
             </div>
 
             <div className={styles.batchInlineActions}>
-              <button
-                type="button"
-                className={`${styles.batchBtn} ${styles.batchBtnSeal}`}
-                onClick={handleOpenCreateSet}
-                data-testid="batch-create-set-btn"
-              >
-                新建报销集
-              </button>
-              <button
-                type="button"
-                className={styles.batchBtn}
-                onClick={() => void handleOpenAddToSet()}
-                data-testid="batch-add-to-set-btn"
-              >
-                加入报销集
-              </button>
-              <button
-                type="button"
-                className={styles.batchBtn}
-                onClick={() => void handleBatchUpdateStatus(InvoiceStatus.CONFIRMED, '待报销')}
-              >
-                批量确认
-              </button>
-              <button
-                type="button"
-                className={styles.batchBtn}
-                onClick={() => void handleBatchUpdateStatus(InvoiceStatus.REIMBURSED, '已报销')}
-              >
-                标记已报销
-              </button>
+              {canWrite && (
+                <button
+                  type="button"
+                  className={`${styles.batchBtn} ${styles.batchBtnSeal}`}
+                  onClick={handleOpenCreateSet}
+                  data-testid="batch-create-set-btn"
+                >
+                  新建报销集
+                </button>
+              )}
+              {canWrite && (
+                <button
+                  type="button"
+                  className={styles.batchBtn}
+                  onClick={() => void handleOpenAddToSet()}
+                  data-testid="batch-add-to-set-btn"
+                >
+                  加入报销集
+                </button>
+              )}
+              {canWrite && (
+                <button
+                  type="button"
+                  className={styles.batchBtn}
+                  onClick={() => void handleBatchUpdateStatus(InvoiceStatus.CONFIRMED, '待报销')}
+                >
+                  批量确认
+                </button>
+              )}
+              {canWrite && (
+                <button
+                  type="button"
+                  className={styles.batchBtn}
+                  onClick={() => void handleBatchUpdateStatus(InvoiceStatus.REIMBURSED, '已报销')}
+                >
+                  标记已报销
+                </button>
+              )}
               <button
                 type="button"
                 className={styles.batchBtn}
@@ -687,20 +702,24 @@ export default function InvoiceListPage() {
               >
                 导出选中
               </button>
-              <button
-                type="button"
-                className={styles.batchBtn}
-                onClick={handleBatchReprocess}
-              >
-                重新解析
-              </button>
-              <button
-                type="button"
-                className={`${styles.batchBtn} ${styles.batchBtnDanger}`}
-                onClick={handleBatchDelete}
-              >
-                删除
-              </button>
+              {canWrite && (
+                <button
+                  type="button"
+                  className={styles.batchBtn}
+                  onClick={handleBatchReprocess}
+                >
+                  重新解析
+                </button>
+              )}
+              {canWrite && (
+                <button
+                  type="button"
+                  className={`${styles.batchBtn} ${styles.batchBtnDanger}`}
+                  onClick={handleBatchDelete}
+                >
+                  删除
+                </button>
+              )}
               <button
                 type="button"
                 className={styles.batchBtn}
@@ -744,22 +763,26 @@ export default function InvoiceListPage() {
             </div>
           </div>
           <div className={styles.emptyActions}>
-            <button
-              type="button"
-              className={`${styles.btn} ${styles.btnPrimary}`}
-              onClick={() => navigate('/upload')}
-            >
-              + 上传第一张发票
-            </button>
-            <button
-              type="button"
-              className={styles.btn}
-              onClick={() => void handleSeedDemo()}
-              disabled={seedingDemo}
-              data-testid="seed-demo-btn"
-            >
-              {seedingDemo ? '正在生成演示数据...' : '一键载入 5 张合成演示发票'}
-            </button>
+            {canWrite && (
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnPrimary}`}
+                onClick={() => navigate('/upload')}
+              >
+                + 上传第一张发票
+              </button>
+            )}
+            {canConfigure && (
+              <button
+                type="button"
+                className={styles.btn}
+                onClick={() => void handleSeedDemo()}
+                disabled={seedingDemo}
+                data-testid="seed-demo-btn"
+              >
+                {seedingDemo ? '正在生成演示数据...' : '一键载入 5 张合成演示发票'}
+              </button>
+            )}
           </div>
         </div>
       ) : (

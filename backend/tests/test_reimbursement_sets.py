@@ -194,8 +194,8 @@ def test_env(monkeypatch):
         finally:
             await adapter.close()
 
-    async def _noop_bg(_invoice_id: int, max_retries: int = 3):
-        del max_retries
+    async def _noop_bg(_invoice_id: int, max_retries: int = 3, *, user_id: str | None = None):
+        del max_retries, user_id
         return None
 
     monkeypatch.setattr(invoices_router, "process_invoice_background", _noop_bg)

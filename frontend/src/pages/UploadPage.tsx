@@ -1,3 +1,4 @@
+import { useAuth } from '../services/auth';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Switch, message } from 'antd';
@@ -45,6 +46,7 @@ function fmtMoney(val: number | string | null | undefined): string {
 }
 
 export default function UploadPage() {
+  const { canConfigure } = useAuth();
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pollTimersRef = useRef<Map<string, number>>(new Map());
@@ -424,15 +426,17 @@ export default function UploadPage() {
           <h1 className={styles.pageTitle}>上传与实时解析</h1>
         </div>
         <div className={styles.headerActions}>
-          <button
-            type="button"
-            className={styles.btn}
-            onClick={() => void handleSeedDemo()}
-            disabled={seedingDemo}
-            data-testid="upload-demo-seed-btn"
-          >
-            {seedingDemo ? '载入中...' : '载入 5 张合成演示票'}
-          </button>
+          {canConfigure && (
+            <button
+              type="button"
+              className={styles.btn}
+              onClick={() => void handleSeedDemo()}
+              disabled={seedingDemo}
+              data-testid="upload-demo-seed-btn"
+            >
+              {seedingDemo ? '载入中...' : '载入 5 张合成演示票'}
+            </button>
+          )}
           <button
             type="button"
             className={`${styles.btn} ${styles.btnPrimary}`}

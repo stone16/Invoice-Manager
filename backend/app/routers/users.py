@@ -1,0 +1,102 @@
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, SecretStr
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.models.user import User
+from app.routers.auth import UserIdentity
+from app.services.audit_service import get_client_info, log_audit_no_commit
+from app.services.auth_service import Role, governance_tx, hash_password, normalize_username, requires, revoke_sessions
+
+router = APIRouter()
+
+
+class UserSummary(UserIdentity):
+    is_active: bool
+    last_login_at: datetime | None
+
+
+class NewUser(BaseModel):
+    username: str
+    password: SecretStr
+    role: Role
+
+
+class UserUpdate(BaseModel):
+    role: Role
+    is_active: bool
+
+
+class PasswordReset(BaseModel):
+    password: SecretStr
+
+
+async def load_user(db: AsyncSession, user_id: int) -> User:
+    user = await db.scalar(select(User).where(User.id == user_id).with_for_update())
+    if user is None:
+        raise HTTPException(404, "账号不存在")
+    return user
+
+
+@router.get("", response_model=list[UserSummary])
+@requires("admin")
+async def list_users(request: Request, db: AsyncSession = Depends(get_db)):
+    if not request.state.auth_enabled:
+        raise HTTPException(409, "尚未开启登录")
+    return (await db.scalars(select(User).order_by(User.username))).all()
+
+
+@router.post("", response_model=UserSummary, status_code=201)
+@requires("admin")
+async def create_user(request: Request, data: NewUser, db: AsyncSession = Depends(get_db)):
+    if not request.state.auth_enabled:
+        raise HTTPException(409, "尚未开启登录")
+    username = normalize_username(data.username)
+    encoded = await hash_password(data.password.get_secret_value())
+    async with governance_tx(db, request):
+        if await db.scalar(select(User.id).where(User.username == username)):
+            raise HTTPException(409, "用户名已存在")
+        user = User(username=username, password_hash=encoded, role=data.role)
+        db.add(user)
+        await db.flush()
+        await log_audit_no_commit(
+            db, "user", user.id, "create", new_value={"username": username, "role": data.role},
+            **get_client_info(request),
+        )
+    return user
+
+
+@router.patch("/{user_id}", response_model=UserSummary)
+@requires("admin")
+async def update_user(request: Request, user_id: int, data: UserUpdate, db: AsyncSession = Depends(get_db)):
+    async with governance_tx(db, request):
+        user = await load_user(db, user_id)
+        old = {"role": user.role, "is_active": user.is_active}
+        user.role = data.role
+        user.is_active = data.is_active
+        if not data.is_active:
+            await revoke_sessions(db, user.id)
+        await log_audit_no_commit(
+            db, "user", user.id, "update", old_value=old, new_value=data.model_dump(),
+            **get_client_info(request),
+        )
+    return user
+
+
+@router.post("/{user_id}/password", status_code=204)
+@requires("admin")
+async def reset_password(
+    request: Request, user_id: int, data: PasswordReset, db: AsyncSession = Depends(get_db)
+):
+    if not request.state.auth_enabled:
+        raise HTTPException(409, "尚未开启登录")
+    encoded = await hash_password(data.password.get_secret_value())
+    async with governance_tx(db, request):
+        user = await load_user(db, user_id)
+        user.password_hash = encoded
+        await revoke_sessions(db, user.id)
+        await log_audit_no_commit(db, "user", user.id, "reset_password", **get_client_info(request))
+    return Response(status_code=204)

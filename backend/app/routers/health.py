@@ -3,12 +3,14 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 
+from app.services.auth_service import requires
 from app.database import get_db
 
 router = APIRouter()
 
 
 @router.get("/health")
+@requires("anonymous")
 async def health_check(db: AsyncSession = Depends(get_db)):
     try:
         await db.execute(text("SELECT 1"))

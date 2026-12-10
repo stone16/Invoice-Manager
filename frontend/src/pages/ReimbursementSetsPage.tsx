@@ -1,3 +1,4 @@
+import { useAuth } from "../services/auth";
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
@@ -56,6 +57,7 @@ const formatCurrency = (val: number | string | null | undefined): string => {
 };
 
 function ReimbursementSetsPage() {
+  const { canWrite } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -355,7 +357,7 @@ function ReimbursementSetsPage() {
       key: 'actions',
       width: 118,
       align: 'right',
-      render: (_, record, index) => (
+      render: (_, record, index) => canWrite && (
         <Space size={4}>
           <Tooltip title="上移">
             <Button
@@ -405,14 +407,14 @@ function ReimbursementSetsPage() {
           <Button icon={<ReloadOutlined />} onClick={() => void handleRefresh()}>
             刷新
           </Button>
-          <Button
+          {canWrite && (<Button
             type="primary"
             icon={<PlusOutlined />}
             onClick={openCreateModal}
             data-testid="create-reimb-set-btn"
           >
             新建报销集
-          </Button>
+          </Button>)}
         </Space>
       </header>
 
@@ -430,9 +432,9 @@ function ReimbursementSetsPage() {
           ) : sets.length === 0 ? (
             <div className={styles.centerPad}>
               <Empty description="暂无报销集" image={Empty.PRESENTED_IMAGE_SIMPLE}>
-                <Button type="primary" onClick={openCreateModal}>
+                {canWrite && (<Button type="primary" onClick={openCreateModal}>
                   新建第一个报销集
-                </Button>
+                </Button>)}
               </Empty>
             </div>
           ) : (
@@ -493,7 +495,7 @@ function ReimbursementSetsPage() {
                       <p className={styles.detailDesc}>{detail.description}</p>
                     )}
                   </div>
-                  <Space>
+                  {canWrite && <Space>
                     <Button icon={<EditOutlined />} onClick={openEditModal}>
                       编辑
                     </Button>
@@ -508,7 +510,7 @@ function ReimbursementSetsPage() {
                         删除
                       </Button>
                     </Popconfirm>
-                  </Space>
+                  </Space>}
                 </div>
 
                 {/* Symmetric 4-Cell Summary Strip */}

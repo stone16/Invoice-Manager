@@ -1,3 +1,4 @@
+import { useAuth } from '../services/auth';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Modal, Select, Spin, message } from 'antd';
@@ -90,6 +91,7 @@ function getStatusPillInfo(inv: InvoiceDetail): { label: string; cls: string } {
 }
 
 export default function InvoiceDetailPage() {
+  const { canWrite } = useAuth();
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { isDark } = useTheme();
@@ -231,7 +233,7 @@ export default function InvoiceDetailPage() {
 
   const saveFieldPatch = useCallback(
     (field: string, rawValue: string): Promise<boolean> => {
-      if (!invoice) return Promise.resolve(true);
+      if (!canWrite || !invoice) return Promise.resolve(true);
       const targetId = invoice.id;
       const currentVal = (invoice as unknown as Record<string, unknown>)[field];
 
@@ -332,7 +334,7 @@ export default function InvoiceDetailPage() {
       });
       return promise;
     },
-    [invoice]
+    [canWrite, invoice]
   );
 
   const triggerStampAnimation = () => {
@@ -556,7 +558,7 @@ export default function InvoiceDetailPage() {
         target?.isContentEditable;
 
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-        if (!isPendingReviewForShortcut || setModalOpen) return;
+        if (!canWrite || !isPendingReviewForShortcut || setModalOpen) return;
         e.preventDefault();
         void handleConfirmAndNext();
         return;
@@ -574,7 +576,7 @@ export default function InvoiceDetailPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [stepInvoice, handleConfirmAndNext, isPendingReviewForShortcut, setModalOpen]);
+  }, [stepInvoice, handleConfirmAndNext, isPendingReviewForShortcut, setModalOpen, canWrite]);
 
   const handleFocusFromPreview = (zoneKey: string) => {
     setActiveZone(zoneKey);
@@ -688,7 +690,7 @@ export default function InvoiceDetailPage() {
 
         {/* Dynamic Status Actions — ZERO disabled placeholder buttons */}
         <div className={styles.topbarActions}>
-          {invoice.duplicate_warning ? (
+          {canWrite && (invoice.duplicate_warning ? (
             <>
               <button
                 type="button"
@@ -755,7 +757,7 @@ export default function InvoiceDetailPage() {
                 标记已报销
               </button>
             </>
-          )}
+          ))}
         </div>
       </header>
 
@@ -768,20 +770,22 @@ export default function InvoiceDetailPage() {
             <div className={`${styles.conflictBox} ${styles.conflictDanger}`}>
               <div className={styles.conflictHead}>
                 <strong>⚠ 检测到重复票据风险</strong>
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnSm} ${styles.btnDangerSoft}`}
-                  onClick={handleDeleteCurrent}
-                >
-                  删除此重复票
-                </button>
+                {canWrite && (
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnSm} ${styles.btnDangerSoft}`}
+                    onClick={handleDeleteCurrent}
+                  >
+                    删除此重复票
+                  </button>
+                )}
               </div>
               <div className={styles.conflictDesc}>{invoice.duplicate_warning}</div>
             </div>
           )}
 
           {/* Dual-Engine Conflict Resolution Card */}
-          {unresolvedDiffs.length > 0 && (
+          {canWrite && unresolvedDiffs.length > 0 && (
             <div className={styles.conflictBox} data-testid="conflict-resolution-box">
               <div className={styles.conflictHead}>
                 <strong>● 双引擎发现 {unresolvedDiffs.length} 处字段差异（悬停可联动定位）</strong>
@@ -888,7 +892,7 @@ export default function InvoiceDetailPage() {
           <div className={styles.detailCard}>
             <div className={styles.detailCardHead}>
               <span>金额与报销核定</span>
-              <span className={styles.headHint}>点击金额可原地修改 · 悬停联动右图</span>
+              <span className={styles.headHint}>{canWrite ? "点击金额可原地修改 · 悬停联动右图" : "悬停联动右图"}</span>
             </div>
             <div className={styles.detailCardBody}>
               <div className={styles.amountGrid}>
@@ -914,7 +918,7 @@ export default function InvoiceDetailPage() {
                     },
                   ] as const
                 ).map((item) => {
-                  const isEditing = editingAmountField === item.key;
+                  const isEditing = canWrite && editingAmountField === item.key;
                   const parts =
                     item.raw != null && !Number.isNaN(Number(item.raw))
                       ? splitCurrency(item.raw)
@@ -928,7 +932,7 @@ export default function InvoiceDetailPage() {
                       onMouseEnter={() => setActiveZone(item.key)}
                       onMouseLeave={() => setActiveZone(null)}
                       onClick={() => {
-                        if (!isEditing) {
+                        if (canWrite && !isEditing) {
                           setEditingAmountField(item.key);
                           window.setTimeout(() => {
                             const el = fieldInputRefs.current[item.key];
@@ -941,12 +945,13 @@ export default function InvoiceDetailPage() {
                     >
                       <div className={styles.amountBoxLabelRow}>
                         <span className={styles.amountBoxLabel}>{item.label}</span>
-                        <span className={styles.amountEditHint}>点击编辑</span>
+                        {canWrite && <span className={styles.amountEditHint}>点击编辑</span>}
                       </div>
                       {isEditing ? (
                         <div className={styles.amountInlineWrap}>
                           <span className={styles.cur}>¥</span>
                           <input
+                            readOnly={!canWrite}
                             ref={(el) => {
                               fieldInputRefs.current[item.key] = el;
                             }}
@@ -1088,6 +1093,7 @@ export default function InvoiceDetailPage() {
                     <span className={styles.kvLabel}>{row.label}</span>
                     <div className={styles.kvVal}>
                       <input
+                        readOnly={!canWrite}
                         ref={(el) => {
                           fieldInputRefs.current[row.key] = el;
                         }}
@@ -1129,6 +1135,7 @@ export default function InvoiceDetailPage() {
                   <span className={styles.kvLabel}>归属人</span>
                   <div className={styles.kvVal}>
                     <input
+                      readOnly={!canWrite}
                       className={styles.inlineInput}
                       value={draft.owner || ''}
                       onChange={(e) =>
@@ -1156,7 +1163,7 @@ export default function InvoiceDetailPage() {
                       >
                         {invoice.reimbursement_set_name} →
                       </button>
-                    ) : (
+                    ) : canWrite ? (
                       <button
                         type="button"
                         className={styles.setLinkMuted}
@@ -1164,7 +1171,7 @@ export default function InvoiceDetailPage() {
                       >
                         未归集 · 点击归入报销集
                       </button>
-                    )}
+                    ) : "未归集"}
                   </div>
                 </div>
               </div>

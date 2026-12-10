@@ -1,3 +1,4 @@
+import { useAuth } from "../../../services/auth";
 import { Link, useLocation } from 'react-router-dom';
 import { Tooltip } from 'antd';
 import { useTheme } from '../../../contexts/ThemeContext';
@@ -23,6 +24,7 @@ export default function Sidebar({
   onOpenLLMConfig,
   onOpenOGPreview,
 }: SidebarProps) {
+  const { canWrite, canConfigure } = useAuth();
   const location = useLocation();
   const { isDark, toggleTheme } = useTheme();
 
@@ -88,7 +90,7 @@ export default function Sidebar({
             </Link>
           </Tooltip>
 
-          <Tooltip title={collapsed ? '上传与解析' : undefined} placement="right">
+          {canWrite && <Tooltip title={collapsed ? '上传与解析' : undefined} placement="right">
             <Link
               to="/upload"
               className={`${styles.navItem} ${isUploadActive ? styles.active : ''}`}
@@ -103,7 +105,7 @@ export default function Sidebar({
                 {!collapsed && <span>上传与解析</span>}
               </span>
             </Link>
-          </Tooltip>
+          </Tooltip>}
 
           <Tooltip title={collapsed ? '报销集' : undefined} placement="right">
             <Link
@@ -127,12 +129,12 @@ export default function Sidebar({
         </nav>
 
         {/* System Navigation */}
-        {!collapsed && (
+        {canConfigure && !collapsed && (
           <div className={styles.navGroupLabel} style={{ marginTop: 12 }}>
             系统
           </div>
         )}
-        <nav className={styles.navList}>
+        {canConfigure && <nav className={styles.navList}>
           <Tooltip title={collapsed ? '引擎与设置' : undefined} placement="right">
             <button
               type="button"
@@ -149,14 +151,14 @@ export default function Sidebar({
               </span>
             </button>
           </Tooltip>
-        </nav>
+        </nav>}
       </div>
 
       {/* Footer: AI Engine Status Capsule + Theme / OG / Collapse */}
       <div className={styles.sidebarFooter}>
         <Tooltip
           title={
-            isConfigured
+            !canConfigure ? (providerDisplay || '纯本地 OCR') : isConfigured
               ? `${providerDisplay}${activeModel ? ` (${activeModel})` : ''} · 点击切换`
               : '当前使用纯本地 OCR 模式 · 点击配置 AI 视觉增强'
           }
@@ -166,6 +168,7 @@ export default function Sidebar({
             type="button"
             className={styles.enginePill}
             onClick={onOpenLLMConfig}
+            disabled={!canConfigure}
             data-testid="engine-status-pill"
           >
             {collapsed ? (
@@ -182,7 +185,7 @@ export default function Sidebar({
                     </span>
                   </span>
                   <span className={styles.engineSwitchHint}>
-                    {isConfigured ? '切换' : '增强 →'}
+                    {canConfigure && (isConfigured ? '切换' : '增强 →')}
                   </span>
                 </div>
                 <div className={styles.enginePillSub}>

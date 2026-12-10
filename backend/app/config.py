@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     # Database
     database_url: str = "postgresql+asyncpg://postgres:postgres@db:5432/invoice_db"
 
+    public_base_url: str = ""
+
     # LLM Provider Configuration
     # Supported canonical providers:
     # openai, anthropic, google, qwen, deepseek, zhipu, kimi, doubao, siliconflow, openrouter, openai_compatible

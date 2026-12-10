@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.auth_service import requires
 from app.config import get_settings
 from app.database import get_db
 from app.models.invoice import Invoice
@@ -232,6 +233,7 @@ async def _compact_positions(db: AsyncSession, set_id: int) -> None:
 
 
 @router.get("", response_model=List[ReimbursementSetSummaryResponse])
+@requires("viewer")
 async def list_reimbursement_sets(db: AsyncSession = Depends(get_db)):
     """获取所有报销集列表（含张数与金额汇总）"""
     sets = (
@@ -291,6 +293,7 @@ async def list_reimbursement_sets(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("", response_model=ReimbursementSetDetailResponse, status_code=status.HTTP_201_CREATED)
+@requires("bookkeeper")
 async def create_reimbursement_set(
     payload: ReimbursementSetCreate,
     request: Request,
@@ -316,8 +319,7 @@ async def create_reimbursement_set(
             entity_id=rset.id,
             action="create",
             new_value={"name": rset.name, "invoice_ids": payload.invoice_ids},
-            ip_address=client_info.get("ip_address"),
-            user_agent=client_info.get("user_agent"),
+            **client_info,
         )
         await db.commit()
     except IntegrityError as exc:
@@ -332,6 +334,7 @@ async def create_reimbursement_set(
 
 
 @router.get("/{set_id}", response_model=ReimbursementSetDetailResponse)
+@requires("viewer")
 async def get_reimbursement_set(set_id: int, db: AsyncSession = Depends(get_db)):
     """获取报销集详情、有序成员列表、金额汇总及实时校验结果"""
     snapshot = await load_set_snapshot(db, set_id, include_blobs=False)
@@ -339,6 +342,7 @@ async def get_reimbursement_set(set_id: int, db: AsyncSession = Depends(get_db))
 
 
 @router.patch("/{set_id}", response_model=ReimbursementSetSummaryResponse)
+@requires("bookkeeper")
 async def update_reimbursement_set(
     set_id: int,
     payload: ReimbursementSetUpdate,
@@ -371,8 +375,7 @@ async def update_reimbursement_set(
         action="update",
         old_value=old_value,
         new_value={"name": rset.name, "description": rset.description},
-        ip_address=client_info.get("ip_address"),
-        user_agent=client_info.get("user_agent"),
+        **client_info,
     )
     await db.commit()
 
@@ -392,6 +395,7 @@ async def update_reimbursement_set(
 
 
 @router.delete("/{set_id}")
+@requires("bookkeeper")
 async def delete_reimbursement_set(
     set_id: int,
     request: Request,
@@ -411,8 +415,7 @@ async def delete_reimbursement_set(
         entity_id=set_id,
         action="delete",
         old_value={"name": rset.name},
-        ip_address=client_info.get("ip_address"),
-        user_agent=client_info.get("user_agent"),
+        **client_info,
     )
     await db.delete(rset)
     await db.commit()
@@ -420,7 +423,9 @@ async def delete_reimbursement_set(
 
 
 @router.post("/{set_id}/items", response_model=ReimbursementSetDetailResponse)
+@requires("bookkeeper")
 async def add_items_to_reimbursement_set(
+    request: Request,
     set_id: int,
     payload: ReimbursementSetAddItemsRequest,
     db: AsyncSession = Depends(get_db),
@@ -435,6 +440,10 @@ async def add_items_to_reimbursement_set(
 
     try:
         await _attach_invoices_to_set(db, rset, payload.invoice_ids)
+        await log_audit_no_commit(
+            db, "reimbursement_set", set_id, "add_items",
+            new_value={"invoice_ids": payload.invoice_ids}, **get_client_info(request),
+        )
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -448,7 +457,9 @@ async def add_items_to_reimbursement_set(
 
 
 @router.delete("/{set_id}/items/{invoice_id}", response_model=ReimbursementSetDetailResponse)
+@requires("bookkeeper")
 async def remove_item_from_reimbursement_set(
+    request: Request,
     set_id: int,
     invoice_id: int,
     db: AsyncSession = Depends(get_db),
@@ -476,6 +487,10 @@ async def remove_item_from_reimbursement_set(
     await db.flush()
     await _compact_positions(db, set_id)
     rset.updated_at = datetime.utcnow()
+    await log_audit_no_commit(
+        db, "reimbursement_set", set_id, "remove_item",
+        new_value={"invoice_id": invoice_id}, **get_client_info(request),
+    )
     await db.commit()
 
     snapshot = await load_set_snapshot(db, set_id, include_blobs=False)
@@ -483,7 +498,9 @@ async def remove_item_from_reimbursement_set(
 
 
 @router.put("/{set_id}/items/order", response_model=ReimbursementSetDetailResponse)
+@requires("bookkeeper")
 async def reorder_reimbursement_set_items(
+    request: Request,
     set_id: int,
     payload: ReimbursementSetReorderRequest,
     db: AsyncSession = Depends(get_db),
@@ -517,6 +534,10 @@ async def reorder_reimbursement_set_items(
     for idx, inv_id in enumerate(requested, start=1):
         by_invoice_id[inv_id].position = idx
     rset.updated_at = datetime.utcnow()
+    await log_audit_no_commit(
+        db, "reimbursement_set", set_id, "reorder_items",
+        new_value={"invoice_ids": requested}, **get_client_info(request),
+    )
     await db.commit()
 
     snapshot = await load_set_snapshot(db, set_id, include_blobs=False)
@@ -524,6 +545,7 @@ async def reorder_reimbursement_set_items(
 
 
 @router.get("/{set_id}/export/excel")
+@requires("viewer")
 async def export_reimbursement_set_excel(set_id: int, db: AsyncSession = Depends(get_db)):
     """导出报销集 3-Sheet 报销单 Excel（导出前在 REPEATABLE READ 快照内校验）"""
     settings = get_settings()
@@ -546,6 +568,7 @@ async def export_reimbursement_set_excel(set_id: int, db: AsyncSession = Depends
 
 
 @router.get("/{set_id}/export/pdf")
+@requires("viewer")
 async def export_reimbursement_set_pdf(set_id: int, db: AsyncSession = Depends(get_db)):
     """导出报销集合并 PDF（导出前在 REPEATABLE READ 快照内 SQL 预检并校验）"""
     settings = get_settings()
@@ -568,6 +591,7 @@ async def export_reimbursement_set_pdf(set_id: int, db: AsyncSession = Depends(g
 
 
 @router.get("/{set_id}/export/zip")
+@requires("viewer")
 async def export_reimbursement_set_zip(set_id: int, db: AsyncSession = Depends(get_db)):
     """导出报销集 ZIP 打包（含按序命名原件 + 3-Sheet Excel + 合并 PDF）"""
     settings = get_settings()

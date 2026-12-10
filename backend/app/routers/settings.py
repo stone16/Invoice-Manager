@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, List, Optional
+from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app import config as app_config
+from app.services.audit_service import get_client_info, log_audit
+from app.services.auth_service import requires
 from app.services.llm_service import (
     ANTHROPIC_API_VERSION,
     PROVIDERS,
@@ -131,7 +136,7 @@ def _require_llm_config_token(
         else:
             candidate = auth_value
 
-    if not candidate or candidate != required_token:
+    if not candidate or not hmac.compare_digest(candidate.encode(), required_token.encode()):
         raise HTTPException(status_code=401, detail="未授权")
 
 
@@ -251,7 +256,8 @@ DEFAULT_MODELS: dict[str, str] = {preset.id: preset.default_model for preset in 
 
 
 @router.get("/llm/status", response_model=LLMStatusResponse)
-async def get_llm_status():
+@requires("viewer")
+async def get_llm_status(request: Request):
     """Get LLM configuration status and full static provider presets."""
     settings = app_config.get_settings()
     llm_service = get_llm_service()
@@ -284,7 +290,7 @@ async def get_llm_status():
             )
         )
 
-    return LLMStatusResponse(
+    status = LLMStatusResponse(
         is_configured=is_configured,
         active_provider=active_provider if is_configured else None,
         active_provider_display=(
@@ -299,10 +305,26 @@ async def get_llm_status():
         available_providers=available_providers,
         presets=[ProviderPresetInfo(**item) for item in list_presets()],
     )
+    actor = getattr(request.state, "actor", None)
+    if actor is not None and actor.role != "admin":
+        return JSONResponse(status.model_dump(exclude={
+            "active_base_url": True,
+            "available_providers": {"__all__": {"base_url"}},
+            "presets": {"__all__": {"base_url"}},
+        }))
+    return status
+
+
+async def _audit_llm_action(request: Request, action: str, values: dict | None = None) -> None:
+    db = getattr(request.state, "policy_db", None)
+    if db is not None:
+        await log_audit(db, "llm_config", 0, action, new_value=values, **get_client_info(request))
 
 
 @router.post("/llm/configure", response_model=LLMConfigResponse)
+@requires("admin")
 async def configure_llm(
+    http_request: Request,
     request: LLMConfigRequest,
     x_llm_config_token: Optional[str] = Header(default=None, alias="X-LLM-Config-Token"),
     authorization: Optional[str] = Header(default=None),
@@ -363,6 +385,13 @@ async def configure_llm(
         if not new_settings.is_llm_configured():
             raise HTTPException(status_code=500, detail="配置失败，请检查API密钥是否正确")
 
+        try:
+            address_host = urlsplit(effective_base_url).hostname
+        except ValueError:
+            address_host = None
+        await _audit_llm_action(http_request, "configure", {
+            "provider": provider, "model": model, "base_url_host": address_host,
+        })
         return LLMConfigResponse(
             success=True,
             message=f"已成功配置 {PROVIDER_DISPLAY_NAMES.get(provider, provider)}",
@@ -377,7 +406,9 @@ async def configure_llm(
 
 
 @router.post("/llm/disable", response_model=LLMConfigResponse)
+@requires("admin")
 async def disable_llm(
+    request: Request,
     x_llm_config_token: Optional[str] = Header(default=None, alias="X-LLM-Config-Token"),
     authorization: Optional[str] = Header(default=None),
 ):
@@ -393,6 +424,7 @@ async def disable_llm(
     _update_env_file(env_updates)
     app_config.clear_settings_cache()
     reset_llm_service()
+    await _audit_llm_action(request, "disable")
     return LLMConfigResponse(
         success=True,
         message="已切换为纯本地 OCR 离线模式",
@@ -401,7 +433,8 @@ async def disable_llm(
 
 
 @router.post("/llm/test")
-async def test_llm_connection():
+@requires("admin")
+async def test_llm_connection(request: Request):
     """Test the current saved LLM configuration with a simple request."""
     llm_service = get_llm_service()
 
@@ -413,6 +446,7 @@ async def test_llm_connection():
         if not provider:
             raise HTTPException(status_code=500, detail="无法获取LLM提供商实例")
 
+        await _audit_llm_action(request, "test", {"provider": provider.get_provider_name()})
         response = provider.chat_completion(
             "You are a helpful assistant.",
             "Reply with exactly: OK",
@@ -551,7 +585,9 @@ async def _test_anthropic_async(
 
 
 @router.post("/llm/test-config", response_model=ConfigTestResponse)
+@requires("admin")
 async def test_llm_config(
+    http_request: Request,
     request: ConfigTestRequest,
     x_llm_config_token: Optional[str] = Header(default=None, alias="X-LLM-Config-Token"),
     authorization: Optional[str] = Header(default=None),
@@ -583,6 +619,7 @@ async def test_llm_config(
     if not model:
         raise HTTPException(status_code=400, detail="请填写要测试的模型名称")
 
+    await _audit_llm_action(http_request, "test_config", {"provider": provider, "model": model})
     start = time.monotonic()
     try:
         if preset.protocol == "anthropic":
@@ -621,6 +658,7 @@ class ModelsResponse(BaseModel):
 
 
 @router.get("/models", response_model=ModelsResponse)
+@requires("viewer")
 async def get_available_models(
     provider: Optional[str] = None,
     vision_only: bool = False,

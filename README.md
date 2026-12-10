@@ -145,6 +145,21 @@ docker compose up -d --build
 
 ---
 
+部署管理员可以按[部署指南](deploy/README.md#启用本地登录)启用本地账号登录。管理员、记账员和只读账号共用一本账，原有部署在启用前仍保持匿名访问。
+
+### 本地开发登录
+
+使用 Docker Compose 2.24.4 或更新版本。先确认叠加后的三个发布端口都只绑定回环地址。
+
+```bash
+docker compose -f docker-compose.yml -f compose.auth-dev.yml config --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); b=[(s,p.get("host_ip")) for s,v in d["services"].items() for p in v.get("ports",[])]; assert len(b)==3 and all(ip=="127.0.0.1" for _,ip in b),b; print("loopback OK:",b)'
+docker compose -f docker-compose.yml -f compose.auth-dev.yml up -d
+docker compose -f docker-compose.yml -f compose.auth-dev.yml exec backend python -m app.cli bootstrap-admin <用户名>
+docker compose -f docker-compose.yml -f compose.auth-dev.yml restart backend
+```
+
+打开 `http://localhost:15173` 登录。开启认证的开发环境应保持回环绑定。
+
 ## 本地测试与端到端试跑
 
 仓库测试分为 **L1 / L2 / L3** 三层，以下命令均在**仓库根目录**执行；全部使用 **100% 合成占位发票数据**，不依赖任何真实发票或第三方大模型 API Key。

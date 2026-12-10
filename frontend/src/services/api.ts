@@ -19,9 +19,40 @@ import type {
 const api = axios.create({
   baseURL: '/api',
   headers: {
+    'X-Requested-With': 'invoice-manager',
     'Content-Type': 'application/json',
   },
 });
+
+api.interceptors.response.use(undefined, (error) => {
+  if (
+    error.response?.status === 401 &&
+    error.response.headers["x-auth-required"] === "session" &&
+    window.location.pathname !== "/login"
+  ) {
+    window.location.replace("/login");
+  }
+  return Promise.reject(error);
+});
+
+export type Role = "admin" | "bookkeeper" | "viewer";
+export interface SessionUser { id: number; username: string; role: Role }
+export interface AuthState { enabled: boolean; user: SessionUser | null }
+export interface ManagedUser extends SessionUser { is_active: boolean; last_login_at: string | null }
+
+export const getAuthState = async () => (await api.get<AuthState>("/auth/state")).data;
+export const login = async (data: { username: string; password: string }) =>
+  (await api.post<SessionUser>("/auth/login", data)).data;
+export const logout = () => api.post("/auth/logout");
+export const changePassword = (data: { current_password: string; new_password: string }) =>
+  api.post("/auth/password", data);
+export const listUsers = async () => (await api.get<ManagedUser[]>("/users")).data;
+export const createUser = (data: { username: string; password: string; role: Role }) =>
+  api.post("/users", data);
+export const updateUser = (id: number, data: { role: Role; is_active: boolean }) =>
+  api.patch(`/users/${id}`, data);
+export const resetUserPassword = (id: number, password: string) =>
+  api.post(`/users/${id}/password`, { password });
 
 // Health check
 export const healthCheck = async () => {

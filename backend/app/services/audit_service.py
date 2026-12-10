@@ -118,7 +118,9 @@ def get_client_info(request) -> Dict[str, Optional[str]]:
     if hasattr(request, 'headers'):
         user_agent = request.headers.get('User-Agent')
 
+    actor = getattr(getattr(request, "state", None), "actor", None)
     return {
+        "user_id": str(actor.id) if actor else None,
         'ip_address': ip_address,
         'user_agent': user_agent[:500] if user_agent else None,  # Truncate if too long
     }

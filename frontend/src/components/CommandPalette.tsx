@@ -1,3 +1,4 @@
+import { useAuth } from "../services/auth";
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { listInvoices } from '../services/api';
@@ -35,6 +36,7 @@ export default function CommandPalette({
   onOpenOGPreview,
   reimbursementSetCount,
 }: CommandPaletteProps) {
+  const { canWrite, canConfigure } = useAuth();
   const navigate = useNavigate();
   const { isDark, toggleTheme } = useTheme();
   const [query, setQuery] = useState('');
@@ -167,12 +169,15 @@ export default function CommandPalette({
         },
       },
     ];
+    const permittedCommands = systemCommands.filter((command) =>
+      (command.id !== "cmd-upload" || canWrite) && (command.id !== "cmd-settings" || canConfigure)
+    );
 
     const matchedSystem = q
-      ? systemCommands.filter((c) =>
+      ? permittedCommands.filter((c) =>
           `${c.label} ${c.hint} ${c.searchText}`.toLowerCase().includes(q)
         )
-      : systemCommands;
+      : permittedCommands;
 
     const invoiceEntries: PaletteEntry[] = invoices.map((inv) => ({
       id: `inv-${inv.id}`,
@@ -187,7 +192,7 @@ export default function CommandPalette({
     }));
 
     return [...matchedSystem, ...invoiceEntries];
-  }, [query, invoices, isDark, onClose, navigate, toggleTheme, onOpenSettings, onOpenOGPreview, reimbursementSetCount]);
+  }, [query, invoices, isDark, canWrite, canConfigure, onClose, navigate, toggleTheme, onOpenSettings, onOpenOGPreview, reimbursementSetCount]);
 
   useEffect(() => {
     if (activeIdx >= entries.length) {
