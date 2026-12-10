@@ -26,6 +26,18 @@ class Settings(BaseSettings):
 
     public_base_url: str = ""
 
+    # OIDC client secret is read directly from the process environment.
+    oidc_enabled: bool = False
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_scopes: str = "openid profile email"
+    oidc_groups_claim: str = "groups"
+    oidc_admin_groups: str = ""
+    oidc_bookkeeper_groups: str = ""
+    oidc_viewer_groups: str = ""
+    oidc_id_token_algs: str = "RS256"
+    oidc_discovery_url: str = ""
+
     # LLM Provider Configuration
     # Supported canonical providers:
     # openai, anthropic, google, qwen, deepseek, zhipu, kimi, doubao, siliconflow, openrouter, openai_compatible

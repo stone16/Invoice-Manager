@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -8,11 +9,15 @@ from starlette.datastructures import MutableHeaders
 from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
 
+from app.config import get_settings
 from app.database import async_session_maker, init_db
 from app.routers import auth, health, invoices, reimbursement_sets, settings as settings_router, users
 from app.rate_limit import limiter
 
 from app.services.auth_service import auth_enabled, enforce_policy, public_origin, requires
+from app.services.oidc_config import OidcConfigError, fetch_discovery, validate_oidc_settings
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="发票管理系统",
@@ -84,11 +89,19 @@ app.include_router(settings_router.router, prefix="/api/settings", tags=["Settin
 
 @app.on_event("startup")
 async def startup():
+    settings = get_settings()
+    discovery_url = validate_oidc_settings(settings)
     await init_db()
     async with async_session_maker() as db:
         app.state.login_on_startup = await auth_enabled(db)
         if app.state.login_on_startup:
             public_origin()
+    if discovery_url is not None:
+        try:
+            await fetch_discovery(settings, discovery_url)
+        except OidcConfigError as exc:
+            # A provider outage or invalid metadata must leave local access available.
+            logger.warning("OIDC unavailable: %s", exc)
 
 
 def mount_spa(target_app: FastAPI, static_dir: Path) -> None:
