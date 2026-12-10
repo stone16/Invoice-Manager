@@ -1,0 +1,25 @@
+services:
+  db:
+    container_name: !reset null
+    ports: !override ["127.0.0.1:5435:5432"]
+  backend:
+    container_name: !reset null
+    ports: !override ["127.0.0.1:18080:18080"]
+    networks: [default, oidc]
+    environment:
+      PUBLIC_BASE_URL: http://localhost:15173
+      OIDC_ENABLED: "true"
+      OIDC_ISSUER: http://localhost:8180/realms/invoice-dev
+      OIDC_DISCOVERY_URL: http://keycloak:8080/realms/invoice-dev/.well-known/openid-configuration
+      OIDC_CLIENT_ID: invoice-manager
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?required}
+      OIDC_ADMIN_GROUPS: /invoice-admins
+      OIDC_BOOKKEEPER_GROUPS: /invoice-bookkeepers
+      OIDC_VIEWER_GROUPS: /invoice-viewers
+  frontend:
+    container_name: !reset null
+    ports: !override ["127.0.0.1:15173:15173"]
+networks:
+  oidc:
+    name: ${OIDC_DEV_NETWORK:-im-oidc-dev}
+    external: true

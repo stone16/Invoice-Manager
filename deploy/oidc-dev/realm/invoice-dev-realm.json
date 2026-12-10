@@ -1,0 +1,121 @@
+{
+  "realm": "invoice-dev",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "groups": [
+    {
+      "name": "invoice-admins"
+    },
+    {
+      "name": "invoice-bookkeepers"
+    },
+    {
+      "name": "invoice-viewers"
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "invoice-manager",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "dev-only-client-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://localhost:15173/api/auth/oidc/callback"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "dev-admin",
+      "enabled": true,
+      "firstName": "Synthetic",
+      "lastName": "admin",
+      "email": "dev-admin@example.invalid",
+      "emailVerified": true,
+      "groups": [
+        "/invoice-admins"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Dev-Only-Login-123!",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "dev-bookkeeper",
+      "enabled": true,
+      "firstName": "Synthetic",
+      "lastName": "bookkeeper",
+      "email": "dev-bookkeeper@example.invalid",
+      "emailVerified": true,
+      "groups": [
+        "/invoice-bookkeepers"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Dev-Only-Login-123!",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "dev-viewer",
+      "enabled": true,
+      "firstName": "Synthetic",
+      "lastName": "viewer",
+      "email": "dev-viewer@example.invalid",
+      "emailVerified": true,
+      "groups": [
+        "/invoice-viewers"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Dev-Only-Login-123!",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "dev-no-group",
+      "enabled": true,
+      "firstName": "Synthetic",
+      "lastName": "no-group",
+      "email": "dev-no-group@example.invalid",
+      "emailVerified": false,
+      "groups": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "Dev-Only-Login-123!",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

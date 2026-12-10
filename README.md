@@ -166,6 +166,8 @@ docker compose -f docker-compose.yml -f compose.auth-dev.yml restart backend
 
 打开 `http://localhost:15173` 登录。开启认证的开发环境应保持回环绑定。
 
+如需在源码模式复现单点登录，按[本机 OIDC 开发指南](deploy/oidc-dev/README.md)启动 Keycloak 和应用，使用合成账号完成验证和清理。
+
 ## 本地测试与端到端试跑
 
 仓库测试分为 **L1 / L2 / L3** 三层，以下命令均在**仓库根目录**执行；全部使用 **100% 合成占位发票数据**，不依赖任何真实发票或第三方大模型 API Key。
