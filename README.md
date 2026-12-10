@@ -8,7 +8,7 @@
 
 一款面向个人报销、小微企业财务与 NAS 玩家的开源发票管理工具：本地 PaddleOCR + AI 视觉大模型（Vision LLM）双引擎交叉核验，20 位全电票号防重，一键导出标准财务报销单 Excel、合并打印 PDF 与归档原件 ZIP。
 
-[![Version](https://img.shields.io/badge/Release-v0.4.0-C2271D.svg)](https://github.com/stone16/Invoice-Manager/releases)
+[![Version](https://img.shields.io/badge/Release-v0.5.0-C2271D.svg)](https://github.com/stone16/Invoice-Manager/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A.svg)](LICENSE)
 [![GHCR Multi-Arch](https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2496ED.svg)](https://github.com/stone16/Invoice-Manager/pkgs/container/invoice-manager)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB.svg)](https://www.python.org/)
@@ -108,24 +108,24 @@
 
 ## NAS 3 步免构建部署
 
-面向 NAS 与个人服务器用户的标准部署方案：**单镜像、2 个容器（`app` + `db`）、仅暴露 1 个端口 `15173`**，原生提供 `linux/amd64` 与 `linux/arm64` 双架构镜像，已适配 **群晖 Synology、绿联 UGOS Pro、威联通 QNAP、飞牛 fnOS**。
+标准部署固定使用 v0.5.0 模板和 `ghcr.io/stone16/invoice-manager:0.5.0`。**单镜像、2 个容器（`app` + `db`）、仅暴露 1 个端口 `15173`**，原生提供 `linux/amd64` 与 `linux/arm64` 双架构镜像，已适配 **群晖 Synology、绿联 UGOS Pro、威联通 QNAP、飞牛 fnOS**。
 
 ### 命令行 3 步启动（Linux / macOS / Windows / SSH 连 NAS）
 
 ```bash
-# 1. 下载生产编排文件
-curl -fsSLO https://raw.githubusercontent.com/stone16/Invoice-Manager/main/deploy/docker-compose.yml
+# 下载固定版本的编排文件并启动
+curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml &&
+  docker compose up -d
 
-# 2. 后台拉取并启动服务（无需手建 .env，无需克隆源码）
-docker compose up -d
-
-# 3. 确认服务健康（返回 {"status":"ok",...} 即就绪）
+# 确认服务健康（返回 {"status":"ok",...} 即就绪）
 curl -fsS http://127.0.0.1:15173/api/health
 ```
 
+在新目录执行下载与启动。已有实例请按[指定版本升级步骤](deploy/README.md#升级到指定版本)保留项目配置和数据。应用初始允许匿名访问，仅在可信内网使用。需要登录时，请先按[部署指南](deploy/README.md#启用本地登录)隔离入口，再初始化管理员。
+
 ### NAS 图形界面部署
 
-直接复制 [`deploy/docker-compose.yml`](deploy/docker-compose.yml) 粘贴到 NAS 的 Docker Compose / 项目面板中点击部署即可。完整的群晖、绿联、威联通、飞牛图文步骤、数据卷升级与 FAQ 请查看 **[`deploy/README.md`](deploy/README.md)**。
+复制 [v0.5.0 的 `deploy/docker-compose.yml`](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml) 粘贴到 NAS 的 Docker Compose / 项目面板中点击部署即可。完整的群晖、绿联、威联通、飞牛图文步骤、数据卷升级与 FAQ 请查看 **[`deploy/README.md`](deploy/README.md)**。
 
 > **访问提示**：浏览器打开 `http://<NAS的IP>:15173`（例如 `http://192.168.1.100:15173`）。部署在 NAS 或远程服务器上时，**请务必将 `<NAS的IP>` 替换为设备实际局域网 IP 或域名，不要使用 `localhost`**。
 
@@ -146,6 +146,12 @@ docker compose up -d --build
 ---
 
 部署管理员可以按[部署指南](deploy/README.md#启用本地登录)启用本地账号登录。管理员、记账员和只读账号共用一本账，原有部署在启用前仍保持匿名访问。
+
+以下为本地登录验收截图，账号与发票均为合成资料。
+
+![本地登录页](https://github.com/user-attachments/assets/a28c1124-0f5a-4214-a6cf-de55799d750f)
+
+![用户管理中的管理员、记账员和只读账号](https://github.com/user-attachments/assets/d3d8d50e-1354-42c4-b2fe-403ba0916ba7)
 
 ### 本地开发登录
 
@@ -311,10 +317,11 @@ Invoice-Manager/
 ## 路线图
 
 - [x] **v0.1 – v0.3**：PaddleOCR 识别、基础双源比对、Docker 化与早期界面迭代
-- [x] **v0.4.0**（当前版本）：单镜像多架构 NAS 3 步部署、11 个国内外模型预设 + 纯离线模式、印鉴账本 / 暗房审票双主题工作台、原件 ↔ 字段空间联动校对、20 位票号精确防重、报销集与 3-Sheet Excel / 合并 PDF / 规范命名 ZIP 一键导出
+- [x] **v0.4.0**：单镜像多架构 NAS 3 步部署、11 个国内外模型预设 + 纯离线模式、印鉴账本 / 暗房审票双主题工作台、原件 ↔ 字段空间联动校对、20 位票号精确防重、报销集与 3-Sheet Excel / 合并 PDF / 规范命名 ZIP 一键导出
+- [x] **v0.5.0**：可选本地登录与三种账本角色，固定版本的 NAS 部署模板
 - [ ] **下一阶段**：OFD / 数电 XML / ZIP 压缩包批量导入
 - [ ] **下一阶段**：命令行批量工具（`invoice-cli`），支持整文件夹一键解析、查重与报销打包
-- [ ] **规划中**：多用户权限与角色管理、审批流与更多票据类型适配
+- [ ] **规划中**：审批流与更多票据类型适配
 
 ---
 

@@ -9,9 +9,18 @@
 
 ---
 
-## 第一步：在 NAS 中粘贴 Compose 启动
+## 第一步：选择版本并启动
 
-复制 [`deploy/docker-compose.yml`](./docker-compose.yml) 的全部内容，按你所用 NAS 系统执行以下 3–4 步即可：
+| 用途 | Compose 模板 | 应用镜像（`INVOICE_IMAGE`） |
+| --- | --- | --- |
+| 常规安装（支持可选本地登录） | [v0.5.0](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml) | `ghcr.io/stone16/invoice-manager:0.5.0` |
+| v0.4.0 回退（无本地登录） | [v0.4.0](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.4.0/deploy/docker-compose.yml) | `ghcr.io/stone16/invoice-manager:0.4.0` |
+
+初始访问为匿名模式，仅在可信内网使用，勿将端口转发到公网。需要账号或曾启用登录的部署，请在完成下文的登录验收前关闭普通入口。v0.4.0 无本地登录，回退时保持维护隔离。
+
+### 在 NAS 中粘贴 Compose 启动
+
+复制 [v0.5.0 的 `deploy/docker-compose.yml`](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml) 的全部内容，按以下步骤部署。模板默认使用 `0.5.0`，已有 `INVOICE_IMAGE` 时优先使用该值。已有项目请走下方升级流程。
 
 ### 绿联 UGOS Pro
 1. 打开 **Docker** 应用，切换到左侧 **项目**。
@@ -40,11 +49,11 @@
 ### 命令行一键启动（Linux / macOS / Windows）
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/stone16/Invoice-Manager/main/deploy/docker-compose.yml
-docker compose up -d
+curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml &&
+  docker compose up -d
 ```
 
-> 默认镜像标签为 `:latest`（随正式 Release 发布）。如果想体验 `main` 分支最新开发版，启动前设置 `INVOICE_IMAGE=ghcr.io/stone16/invoice-manager:edge` 即可。
+在新目录执行以上命令。Windows PowerShell 使用 `curl.exe` 下载，确认成功后再启动。
 
 ---
 
@@ -69,30 +78,36 @@ docker compose up -d
 - `app_data`：挂载到 `/data`，保存通过界面配置的 LLM 密钥（`/data/.env`）
 - `ocr_models`：挂载到 `/root/.paddleocr`，缓存 PaddleOCR 模型文件
 
-**升级到新版本**：
-- **NAS 图形界面**：在「项目 / Compose」中找到 `invoice-manager`，点击 **更新 / 重新拉取镜像并重建** 即可。
-- **命令行**：
-  ```bash
-  docker compose pull && docker compose up -d
-  ```
+### 升级到指定版本
+
+1. 在原 Compose 项目目录操作，沿用项目名、原有覆盖文件、`.env`、端口和三个命名卷。按上表或目标版本的发布说明下载对应模板到单独文件，比较后合入现有配置。记录原 Compose 配置和当前容器的镜像标签、镜像 ID 与仓库 digest（先用 `docker compose ps -q app` 取容器 ID，再用 `docker inspect` 和 `docker image inspect` 查看）。保存原 digest，避免日后回退时拉到已变动的标签。
+2. 按「接入 HTTPS 与维护隔离」关闭代理入口并阻断应用端口的直接访问，确认普通用户无法进入，再运行 `docker compose stop app`。从原项目目录运行 `docker compose exec -T db pg_dump -U postgres -Fc invoice_db > "$backup_dir/invoice_db_before_upgrade.dump"`，其中 `backup_dir` 指向预先准备的仅运维可读目录。检查导出成功，再用 `docker compose exec -T db pg_restore --list < "$backup_dir/invoice_db_before_upgrade.dump"` 核对归档包含发票数据。发票原件在数据库中，随备份一起保存。可在隔离的临时数据库恢复归档，核对记录数并抽查附件内容。另备份 `/data` 卷和项目 `.env`，确认可读取备份并限制访问，其中可能有密钥。
+3. 把 `INVOICE_IMAGE` 设为目标版本的完整镜像名并保存在项目环境中。若原有项目已显式配置此变量，请更新原配置，也检查终端导出的同名变量和 NAS 环境有没有覆盖它。运行 `docker compose config --images`，确认 app 指向目标版本且端口仅绑定维护回环地址，再运行 `docker compose pull app` 和 `docker compose up -d --no-deps app`。
+4. 在维护入口检查容器实际镜像及 OCI revision、`/api/health`、发票条目和原件下载。已启用登录的实例还需验证匿名读账本返回 401、各角色仍按原权限访问，才能恢复普通入口。NAS 上也可在同一项目更新应用镜像并重建 app，沿用相同的备份与验证步骤。
+
+### 回退版本
+
+先关闭普通入口并停写，应用仅发布到维护回环端口。恢复原 app 的其他配置，把 `INVOICE_IMAGE` 指向记录的原镜像（优先用实际记录的仓库 digest，例如 v0.4.0 为 `ghcr.io/stone16/invoice-manager@sha256:4a72763514b089edc3951e53629bc9bba3bf99900c45c5a320d4c54d1905a66b`），用 `docker compose config --images` 核对，再拉取并只重建 app。先用现有卷验证镜像版本、健康、票据和原件是否兼容。只有旧版无法读取当前数据或升级破坏数据时，才按后文恢复备份。覆盖前另存停写后的数据库和附件，评估并保留升级后新增的数据。
+
+v0.4.0 历史模板自身仍默认 `latest`，使用它时务必显式设置上表中的 `INVOICE_IMAGE` 或对应 digest。若回退版本没有本地登录，保持代理普通入口关闭，应用仅发布到维护回环端口。恢复普通流量前，先回升到登录版并完成权限验收，或使用能强制执行等效角色权限的外置认证与授权层。
 
 ## 启用本地登录
 
-默认保留原来的匿名访问。部署管理员启用登录后，所有人共用一本账。管理员管理账号、识别引擎和演示数据。记账员可以上传、编辑和删除账本记录。只读账号可以查询、查看原件和导出完整账本。发票的「归属人」仍是筛选标签。
+使用上表的 `0.5.0` 镜像与对应模板，先运行 `docker compose config --images` 核对 app 镜像。初始化前应用仍允许匿名访问，须先按下文隔离。启用登录后，所有人共用一本账。管理员管理账号、识别引擎和演示数据。记账员可以上传、编辑和删除账本记录。只读账号可以查询、查看原件和导出完整账本。发票的「归属人」仍是筛选标签。
 
 ### 接入 HTTPS 与维护隔离
 
 在 `app.environment` 配置外部访问源，例如 `PUBLIC_BASE_URL: https://invoice.example.com`。使用 HTTPS 反向代理，保留这些请求的 `Origin`。宿主机上的代理应指向 `127.0.0.1:15173`，应用的 Compose 映射改为 `127.0.0.1:15173:18080`。与代理同网络的应用可不发布宿主机端口。数据库端口应始终留在容器网络内。
 
-每次初始化、回滚、回升或恢复备份前，先停用代理上的应用路由或改为静态维护页。从另一台机器访问 `https://invoice.example.com/api/health`，确认只收到维护响应或连接失败，之后才能停止应用。维护期间应用仅映射到代理未配置的 `127.0.0.1:15999:18080`，代理入口在每次启动和重启时都保持关闭。受信运维可通过宿主机访问，或使用 SSH 隧道 `ssh -L 15999:127.0.0.1:15999 <部署主机>`。
+每次初始化、升级、回滚、回升或恢复备份前，先停用代理上的应用路由或改为静态维护页。从另一台机器访问 `https://invoice.example.com/api/health`，确认只收到维护响应或连接失败，之后才能停止应用。维护期间应用仅映射到代理未配置的 `127.0.0.1:15999:18080`，代理入口在每次启动和重启时都保持关闭。受信运维可通过宿主机访问，或使用 SSH 隧道 `ssh -L 15999:127.0.0.1:15999 <部署主机>`。
 
 维护时验证登录，在宿主机建立独立的临时 HTTPS 监听，例如 `127.0.0.1:19443`。使用原域名的有效证书并转发到 `127.0.0.1:15999`。代理的普通入口继续关闭。用 `curl --noproxy '*' --connect-to 'invoice.example.com:443:127.0.0.1:19443'` 访问原来的 `https://invoice.example.com/api/…`，保留域名校验、Origin 和 Secure Cookie 行为。为管理员和验收账号分别使用内存中的 Cookie 会话，结束后登出并撤下临时监听。
 
 ### 首次启用或从旧版升级
 
 1. 关闭代理入口并从另一台机器验证，再运行 `docker compose stop app`。
-2. 备份数据库和 `/data` 卷。数据库备份命令为 `docker compose exec -T db pg_dump -U postgres -Fc invoice_db > invoice_db_before_auth.dump`。保留当前镜像标签和 Compose 配置。备份含原件、账号数据或密钥，应限制访问。
-3. 选用新镜像，填写 `PUBLIC_BASE_URL`，应用仅发布到维护端口。运行 `docker compose up -d app`，检查维护端口健康和代理入口仍关闭。
+2. 按「升级到指定版本」记录原镜像和配置，备份并验证数据库（含原件）及 `/data` 卷。全新部署若还没有任何数据，可跳过备份。
+3. 选用登录版镜像，填写 `PUBLIC_BASE_URL`，应用仅发布到维护端口。全新项目运行 `docker compose up -d`。已有项目运行 `docker compose pull app` 和 `docker compose up -d --no-deps app`。检查维护端口健康和代理入口仍关闭。
 4. 在部署终端运行 `docker compose exec app python -m app.cli bootstrap-admin <用户名>`，交互输入两次密码。命令成功后运行 `docker compose restart app`，让启动时的跨源访问设置生效。
 5. 访问维护端口，确认 `/api/health` 返回 200，匿名读取 `/api/invoices` 返回 401。经临时 HTTPS 入口用管理员创建临时只读账号，再用独立会话登录此账号。先确认读取账本返回 200，再确认上传返回 403。用管理员禁用该账号。检查同一主机其他端口的 Origin 发起写请求返回 403，且来自 `http://localhost:3000` 的跨源预检不允许携带凭据。从另一台机器再次确认维护期间无法经代理进入应用。
 6. 将应用恢复到正常代理 upstream，用 `docker compose up -d --no-deps --force-recreate app` 重新创建容器，用 `docker compose port app 18080` 核对预期回环端口，再启用代理路由。从另一台机器验证直连应用端口失败，经 HTTPS 访问健康检查返回 200，匿名读取账本返回 401。
@@ -103,7 +118,7 @@ docker compose up -d
 
 忘记管理员密码时，在部署终端执行 `docker compose exec app python -m app.cli reset-admin <用户名>`。命令会恢复或创建启用的管理员，并吊销该账号原有会话。
 
-回滚到旧镜像时，按维护顺序关闭代理入口、验证后停止应用。保留备份，把 `INVOICE_IMAGE` 指向旧标签，应用仅发布到维护端口后启动。旧镜像会忽略新增账号表，能访问旧应用的人都拥有完整账本权限。代理持续关闭，只允许受信任的宿主机运维访问旧镜像。若需要恢复用户入口，应先回升或使用能强制执行等效角色权限的外置认证与授权层。普通 VPN 只限制网络接入。
+回滚到旧镜像时按「回退版本」操作。旧镜像会忽略新增账号表，能访问旧应用的人都拥有完整账本权限。普通 VPN 只限制网络接入。
 
 回升或从备份恢复时，先关闭代理入口并验证，再停止应用。若要覆盖现库，先把停写后的现库另存为新归档，检查 `pg_dump` 执行成功并用 `pg_restore --list` 验证归档。保留现库归档与恢复源，再执行恢复。启动新镜像到维护端口，备份当前数据库，再执行 `docker compose exec db psql -U postgres -d invoice_db -c 'DELETE FROM user_sessions;'` 清空会话。如果恢复的库尚未启用登录，重新执行首次初始化流程。经临时 HTTPS 入口核对用户列表、账号角色、启用状态并验证访问边界，再恢复正常代理入口。
 
@@ -121,7 +136,7 @@ ports:
 
 ### 2. 拉取 `ghcr.io` 镜像慢或拉取失败？
 - 可在 NAS 的 Docker 设置中配置网络代理或镜像加速源。
-- 若维护者已开启 Docker Hub 同步，可将 `image:` 替换为对应的 Docker Hub 镜像地址（或设置环境变量 `INVOICE_IMAGE=<namespace>/invoice-manager:latest`）。
+- 若维护者已开启 Docker Hub 同步，可将 `image:` 替换为对应的 Docker Hub 镜像地址（或设置环境变量 `INVOICE_IMAGE=<namespace>/invoice-manager:0.5.0`）。
 
 ### 3. PDF 电子发票能识别，但手机拍的图片 / 扫描件识别失败或进程崩溃？
 这主要与 **x86 架构** 下部分老旧低功耗 NAS CPU（如 Intel J4125、N5105 等赛扬处理器）不支持 AVX 指令集有关，PaddlePaddle 预编译包在 x86 无 AVX 环境下执行图片 OCR 可能会报错或崩溃：
@@ -136,6 +151,23 @@ ports:
   docker compose exec app sh -c 'sed -i "/^LLM_CONFIG_TOKEN=/d" /data/.env'
   docker compose restart app
   ```
+
+### 5. Docker 默认地址池用尽怎么办？
+
+若新项目启动时报 `all predefined address pools have been fully subnetted`，先检查 `docker network ls`、`docker network inspect <网络名>` 和宿主机路由，选一个与现有 Docker 网络、局域网和 VPN 都不重叠的 CIDR。以下以 `192.168.240.32/28` 为例，在本项目目录执行：
+
+```sh
+printf "%s\n" "networks:" "  default:" "    ipam:" "      config:" "        - subnet: 192.168.240.32/28" > compose.network.yml
+docker compose -f docker-compose.yml -f compose.network.yml config
+```
+
+核对输出中的应用镜像和子网后启动项目。
+
+```sh
+docker compose -f docker-compose.yml -f compose.network.yml up -d
+```
+
+如果项目已有覆盖文件，请继续传入这些文件，再追加网络覆盖。后续命令沿用同一组 `-f`，并保持原项目名。
 
 ---
 
