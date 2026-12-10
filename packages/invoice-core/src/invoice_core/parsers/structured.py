@@ -218,6 +218,7 @@ def _ofd_fields(data, budget, depth):
             raise InvalidInput("OFD reference limit exceeded")
         documents[key] = root.tag, locations
 
+    # Charge each path validation, including aliases, before skipping repeated visits.
     remaining_references = budget.max_files
 
     def resolve(base, location):
@@ -238,13 +239,21 @@ def _ofd_fields(data, budget, depth):
         raise InvalidInput("Missing OFD manifest or document reference")
 
     candidates = {}
+    visited_documents = set()
+    visited_indexes = set()
     for ref in references:
         key = resolve("ofd.xml", ref)
+        if key in visited_documents:
+            continue
+        visited_documents.add(key)
         kind, indexes = documents.get(key, (None, []))
         if kind != "Document":
             raise InvalidInput("Missing OFD document")
         for index in indexes:
             index_key = resolve(key, index)
+            if index_key in visited_indexes:
+                continue
+            visited_indexes.add(index_key)
             kind, locations = documents.get(index_key, (None, []))
             if kind not in {"Attachments", "CustomTags"}:
                 raise InvalidInput("Missing OFD metadata index")

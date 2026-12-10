@@ -411,10 +411,23 @@ export default function InvoiceListPage() {
     }
     try {
       const resp = await uploadInvoices(files);
-      const rejected = resp.filter((r) => r.status !== 'success');
+      const rejected = resp
+        .map((result, index) => ({ result, position: index + 1 }))
+        .filter(({ result }) => result.status !== 'success');
       const ok = resp.length - rejected.length;
       if (rejected.length > 0) {
-        message.error(rejected.length === 1 ? rejected[0].message : `${rejected.length} 个文件上传失败：${rejected[0].message}`);
+        message.error({
+          content: (
+            <div style={{ textAlign: 'left' }}>
+              <div>{rejected.length} 个文件上传失败</div>
+              <ul style={{ margin: 0, paddingInlineStart: '1.25em', maxHeight: '40vh', overflowY: 'auto' }}>
+                {rejected.map(({ result, position }) => (
+                  <li key={position}>第 {position} 个文件：{result.message}</li>
+                ))}
+              </ul>
+            </div>
+          ),
+        });
       }
       if (ok > 0) {
         message.success(`已上传 ${ok} 个文件，后台正在自动解析`);

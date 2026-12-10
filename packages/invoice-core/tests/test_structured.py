@@ -128,14 +128,28 @@ def test_finder_metadata_is_ignored_but_still_validated_and_charged():
         list(iter_invoices("batch.zip", archive(entries + [("__MACOSX/../._x", b"x")]), Budget()))
 
 
-def test_ofd_reference_budget_bounds_repeated_traversal():
+def test_ofd_reference_budget_still_charges_repeated_paths():
     payload = archive([
-        ("OFD.xml", b"<OFD><DocBody>" + b"<DocRoot>Document.xml</DocRoot>" * 3 + b"</DocBody></OFD>"),
+        ("OFD.xml", b"<OFD><DocBody>" + b"<DocRoot>Document.xml</DocRoot>" * 4 + b"</DocBody></OFD>"),
         ("Document.xml", b"<Document><Attachments>Files.xml</Attachments></Document>"),
         ("Files.xml", b"<Attachments><Attachment><FileLoc>data.xml</FileLoc></Attachment></Attachments>"),
         ("data.xml", XML),
     ])
     with pytest.raises(InvalidInput, match="OFD reference limit"):
-        list(iter_invoices("invoice.ofd", payload, Budget(max_files=6)))
+        list(iter_invoices("invoice.ofd", payload, Budget(max_files=5)))
+    [invoice] = list(iter_invoices("invoice.ofd", payload, Budget(max_files=6)))
+    assert invoice.fields["seller_name"] == "Synthetic seller"
+
+
+def test_ofd_deduplicates_normalized_document_and_index_visits():
+    payload = archive([
+        ("OFD.xml", b"<OFD><DocBody><DocRoot>First.xml</DocRoot><DocRoot>/FIRST.xml</DocRoot>"
+                    b"<DocRoot>Second.xml</DocRoot></DocBody></OFD>"),
+        ("First.xml", b"<Document><Attachments>Shared.xml</Attachments><CustomTags>/SHARED.xml</CustomTags></Document>"),
+        ("Second.xml", b"<Document><Attachments>/Shared.xml</Attachments><CustomTags>InvoiceTags.xml</CustomTags></Document>"),
+        ("Shared.xml", b"<Attachments><Attachment><FileLoc>unrelated.xml</FileLoc></Attachment></Attachments>"),
+        ("InvoiceTags.xml", b"<CustomTags><CustomTag><FileLoc>data.xml</FileLoc></CustomTag></CustomTags>"),
+        ("data.xml", XML),
+    ])
     [invoice] = list(iter_invoices("invoice.ofd", payload, Budget(max_files=9)))
     assert invoice.fields["seller_name"] == "Synthetic seller"
