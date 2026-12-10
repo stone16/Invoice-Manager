@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -198,6 +199,14 @@ async def test_local_governance_and_emergency_recovery_boundaries(flow, monkeypa
         external_id = external_before.id
         session_before = (await db.execute(external_sessions)).one()
         local_hash = (await db.get(User, local_id)).password_hash
+    listed = await client.get("/api/users", headers=cookie(external_token))
+    assert listed.status_code == 200
+    account = next(user for user in listed.json() if user["id"] == external_id)
+    assert account == {
+        "id": external_id, "username": None, "display_name": "external-admin",
+        "issuer_host": urlsplit(ISSUER).hostname, "subject_suffix": external_before.oidc_subject[-6:],
+        "role": "admin", "is_active": True, "last_login_at": account["last_login_at"],
+    }
     for method, path, payload in (
         ("POST", "/api/users", {"username": "backdoor", "role": "admin", "password": PASSWORD}),
         ("POST", "/api/users", {"username": "backdoor", "role": "viewer", "password": PASSWORD}),

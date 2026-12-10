@@ -85,9 +85,15 @@ def make_provider(settings: Settings, metadata: dict[str, str]):
     return provider
 
 
+def active_provider(request: Request):
+    if request.state.auth_enabled and get_settings().oidc_enabled:
+        return request.app.state.oidc_provider
+    return None
+
+
 def available_provider(request: Request):
-    provider = request.app.state.oidc_provider
-    if not get_settings().oidc_enabled or provider is None or not request.state.auth_enabled:
+    provider = active_provider(request)
+    if provider is None:
         raise HTTPException(status_code=404)
     return provider
 

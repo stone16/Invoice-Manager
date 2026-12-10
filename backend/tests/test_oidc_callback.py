@@ -428,6 +428,9 @@ async def test_disable_clears_pending_attempts_and_closes_routes(flow, monkeypat
 ])
 async def test_bad_discovery_closes_oidc_but_keeps_local_login(flow, invalid_metadata, monkeypatch):
     client, _, _, _, _ = flow
+    state = await client.get("/api/auth/state")
+    assert state.json() == {"enabled": True, "oidc": True, "user": None}
+    assert state.headers["Cache-Control"] == "no-store"
 
     async def discovery_response(request):
         assert request.url == ISSUER + "/.well-known/openid-configuration"
@@ -445,6 +448,7 @@ async def test_bad_discovery_closes_oidc_but_keeps_local_login(flow, invalid_met
         **kwargs, transport=httpx.MockTransport(discovery_response),
     ))
     await main.startup()
+    assert (await client.get("/api/auth/state")).json()["oidc"] is False
     assert (await client.get(LOGIN)).status_code == 404
     assert (await client.get(CALLBACK)).status_code == 404
     signed_in = await client.post(

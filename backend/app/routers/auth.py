@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models.user import User, UserSession
 from app.rate_limit import limiter
+from app.routers.oidc import active_provider
 from app.services.audit_service import log_audit_no_commit
 from app.services.auth_service import (
     COOKIE_NAME, Role, hash_password, issue_session, locked_actor, public_origin,
@@ -27,6 +28,7 @@ class UserIdentity(BaseModel):
 
 class AuthStatus(BaseModel):
     enabled: bool
+    oidc: bool
     user: UserIdentity | None
 
 
@@ -42,8 +44,13 @@ class ChangePasswordRequest(BaseModel):
 
 @router.get("/state", response_model=AuthStatus)
 @requires("anonymous")
-async def get_auth_state(request: Request):
-    return {"enabled": request.state.auth_enabled, "user": request.state.actor}
+async def get_auth_state(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "enabled": request.state.auth_enabled,
+        "oidc": active_provider(request) is not None,
+        "user": request.state.actor,
+    }
 
 
 @router.post("/login", response_model=UserIdentity)

@@ -37,8 +37,8 @@ api.interceptors.response.use(undefined, (error) => {
 
 export type Role = "admin" | "bookkeeper" | "viewer";
 export interface SessionUser { id: number; username: string | null; role: Role }
-export interface AuthState { enabled: boolean; user: SessionUser | null }
-export interface ManagedUser extends SessionUser { is_active: boolean; last_login_at: string | null }
+export interface AuthState { enabled: boolean; oidc: boolean; user: SessionUser | null }
+export interface ManagedUser extends SessionUser { display_name: string | null; is_active: boolean; last_login_at: string | null; issuer_host: string | null; subject_suffix: string | null }
 
 export const getAuthState = async () => (await api.get<AuthState>("/auth/state")).data;
 export const login = async (data: { username: string; password: string }) =>

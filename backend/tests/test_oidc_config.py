@@ -46,7 +46,7 @@ def synthetic_secret(monkeypatch):
     ({"oidc_id_token_algs": "HS256"}, "OIDC_ID_TOKEN_ALGS", "alg_not_allowed"),
     ({"oidc_admin_groups": " , "}, "OIDC_ADMIN_GROUPS", "no_group_mapping"),
     ({"oidc_discovery_url": SPLIT_DISCOVERY}, "OIDC_DISCOVERY_URL", "development_only"),
-    ({}, "PUBLIC_BASE_URL", "production_gate"),
+
 ])
 def test_unsafe_settings_fail_closed(override, field, reason):
     settings = Settings(_env_file=None, **{**PRODUCTION, **override})
@@ -177,23 +177,27 @@ def test_default_startup_never_requests_discovery(run_app):
 
     with run_app(Settings(_env_file=None), unexpected_request) as client:
         assert client.get("/openapi.json").status_code == 200
+        assert client.get("/api/auth/state").json()["oidc"] is False
         assert client.get("/api/auth/oidc/login").status_code == 404
         assert client.get("/api/auth/oidc/callback").status_code == 404
 
 
-@pytest.mark.parametrize("origin,reason", [
-    (PRODUCTION["public_base_url"], "production_gate"),
-    ("http://invoice.example.test:15173", "invalid_origin"),
-])
-def test_unsafe_or_production_callback_blocks_startup_before_db_or_discovery(run_app, origin, reason):
+def test_public_https_is_supported(run_app):
+    settings = Settings(_env_file=None, **PRODUCTION)
+    with run_app(settings, lambda _: httpx.Response(200, json=METADATA)) as client:
+        assert main.app.state.oidc_provider.redirect_uri == PRODUCTION["public_base_url"] + "/api/auth/oidc/callback"
+        assert client.get("/api/auth/state").json()["oidc"] is False
+        assert client.get("/api/auth/oidc/login").status_code == 404
+
+
+def test_public_http_blocks_startup_before_db_or_discovery(run_app):
     def unexpected_request(request):
         pytest.fail("Callback origin must be checked before discovery")
 
-    with pytest.raises(OidcConfigError) as exc:
-        settings = Settings(_env_file=None, **{**PRODUCTION, "public_base_url": origin})
+    settings = Settings(_env_file=None, **{**PRODUCTION, "public_base_url": "http://invoice.example.test:15173"})
+    with pytest.raises(OidcConfigError, match="invalid_origin"):
         with run_app(settings, unexpected_request):
-            pytest.fail("The production app must not start with OIDC enabled")
-    assert exc.value.reason == reason
+            pytest.fail("The app must reject a non-loopback HTTP origin")
     main.init_db.assert_not_awaited()
 
 
@@ -228,6 +232,7 @@ def test_startup_fetches_and_validates_public_discovery_only(run_app, caplog, fa
     settings = Settings(_env_file=None, **DEVELOPMENT, oidc_discovery_url=SPLIT_DISCOVERY)
     with run_app(settings, handler) as client:
         assert client.get("/openapi.json").status_code == 200
+        assert client.get("/api/auth/state").json()["oidc"] is False
         assert client.get("/api/auth/oidc/login").status_code == 404
         assert client.get("/api/auth/oidc/callback").status_code == 404
         assert (main.app.state.oidc_provider is not None) == (failure is None)

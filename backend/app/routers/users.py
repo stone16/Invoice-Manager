@@ -1,4 +1,5 @@
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, SecretStr
@@ -17,8 +18,24 @@ router = APIRouter()
 
 
 class UserSummary(UserIdentity):
+    display_name: str | None
     is_active: bool
     last_login_at: datetime | None
+    issuer_host: str | None
+    subject_suffix: str | None
+
+    @classmethod
+    def from_user(cls, user: User) -> "UserSummary":
+        return cls(
+            id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            role=user.role,
+            is_active=user.is_active,
+            last_login_at=user.last_login_at,
+            issuer_host=urlsplit(user.oidc_issuer).hostname if user.oidc_issuer else None,
+            subject_suffix=user.oidc_subject[-6:] if user.oidc_subject else None,
+        )
 
 
 class NewUser(BaseModel):
@@ -48,7 +65,8 @@ async def load_user(db: AsyncSession, user_id: int) -> User:
 async def list_users(request: Request, db: AsyncSession = Depends(get_db)):
     if not request.state.auth_enabled:
         raise HTTPException(409, "尚未开启登录")
-    return (await db.scalars(select(User).order_by(User.username))).all()
+    users = await db.scalars(select(User).order_by(User.username, User.id))
+    return [UserSummary.from_user(user) for user in users]
 
 
 @router.post("", response_model=UserSummary, status_code=201)
@@ -69,7 +87,7 @@ async def create_user(request: Request, data: NewUser, db: AsyncSession = Depend
             db, "user", user.id, "create", new_value={"username": username, "role": data.role},
             **get_client_info(request),
         )
-    return user
+    return UserSummary.from_user(user)
 
 
 @router.patch("/{user_id}", response_model=UserSummary)
@@ -90,7 +108,7 @@ async def update_user(request: Request, user_id: int, data: UserUpdate, db: Asyn
             db, "user", user.id, "update", old_value=old, new_value=data.model_dump(),
             **get_client_info(request),
         )
-    return user
+    return UserSummary.from_user(user)
 
 
 @router.post("/{user_id}/password", status_code=204)

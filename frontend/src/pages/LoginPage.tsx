@@ -3,9 +3,11 @@ import { Alert, Button, Card, Form, Input, Typography } from 'antd';
 import { extractApiErrorMessage, login } from '../services/api';
 import type { SessionUser } from '../services/api';
 
-export default function LoginPage({ onLogin }: { onLogin: (user: SessionUser) => void }) {
+export default function LoginPage({ oidc, oidcFailed, onLogin }: {
+  oidc: boolean; oidcFailed: boolean; onLogin: (user: SessionUser) => void;
+}) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(oidcFailed ? '公司账号登录失败，请重试或联系管理员。' : '');
 
   async function submit(values: { username: string; password: string }) {
     setBusy(true);
@@ -34,6 +36,9 @@ export default function LoginPage({ onLogin }: { onLogin: (user: SessionUser) =>
           </Form.Item>
           <Button type="primary" htmlType="submit" loading={busy} block>登录</Button>
         </Form>
+        {oidc && <Button href="/api/auth/oidc/login" disabled={busy} style={{ marginTop: 12 }} block>
+          用公司账号登录
+        </Button>}
       </Card>
     </main>
   );

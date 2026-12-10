@@ -124,6 +124,54 @@ v0.4.0 历史模板自身仍默认 `latest`，使用它时务必显式设置上�
 
 回升或从备份恢复时，先关闭代理入口并验证，再停止应用。若要覆盖现库，先把停写后的现库另存为新归档，检查 `pg_dump` 执行成功并用 `pg_restore --list` 验证归档。保留现库归档与恢复源，再执行恢复。启动新镜像到维护端口，备份当前数据库，再执行 `docker compose exec db psql -U postgres -d invoice_db -c 'DELETE FROM user_sessions;'` 清空会话。如果恢复的库尚未启用登录，重新执行首次初始化流程。经临时 HTTPS 入口核对用户列表、账号角色、启用状态并验证访问边界，再恢复正常代理入口。
 
+## 开启 OIDC
+
+OIDC 默认关闭。仅在使用支持 OIDC 的镜像、已完成本地登录初始化并通过 [生产门禁 K1–K12 与 N16](../docs/oidc-sso.md#52-keycloak-容器全链路) 后开启普通入口。保留一名可用的本地管理员。先按「接入 HTTPS 与维护隔离」关闭普通入口，通过有效证书接入 HTTPS，并限制应用端口为回环或代理私有网络。
+
+1. 按 [厂商能力表与部署要求](../docs/oidc-sso.md#3-兼容性与适配点) 在单一 IdP 上创建机密 Web 客户端。允许 Authorization Code + PKCE S256 和 `client_secret_basic`，只登记 `https://invoice.example.com/api/auth/oidc/callback`（按实际域名及端口替换）。启用 ID Token 的组声明。生产 issuer、发现文档与授权、换票和 JWKS 端点均使用 HTTPS，发现地址由 issuer 推导。
+2. 原始 Compose 模板只给容器注入 `app.environment` 中列出的变量。项目 `.env` 主要用于 Compose 插值，应用持久卷的 `/data/.env` 不能向进程注入 OIDC secret。可在部署目录保存以下叠加文件，或在 NAS 项目的 `app.environment` 配置同样的变量。由部署终端或 NAS 的受保护环境配置向容器提供 `OIDC_CLIENT_SECRET`。示例的空映射从 Compose 进程环境继承该变量。
+
+   ```yaml
+   # compose.oidc.yml
+   services:
+     app:
+       environment:
+         PUBLIC_BASE_URL: https://invoice.example.com
+         OIDC_ENABLED: "true"
+         OIDC_ISSUER: https://idp.example.com/realms/company
+         OIDC_CLIENT_ID: invoice-manager
+         OIDC_CLIENT_SECRET:
+         OIDC_GROUPS_CLAIM: groups
+         OIDC_ADMIN_GROUPS: /invoice-admins
+         OIDC_BOOKKEEPER_GROUPS: /invoice-bookkeepers
+         OIDC_VIEWER_GROUPS: /invoice-viewers
+   ```
+
+3. 在部署终端确认 secret 已注入 Compose 进程环境，然后只校验 Compose，避免打印解析后的完整配置。执行以下命令会重建 app 并应用容器环境，保留现有数据库和数据卷。
+
+   ```sh
+   test -n "${OIDC_CLIENT_SECRET:-}" &&
+     docker compose -f docker-compose.yml -f compose.oidc.yml config -q &&
+     docker compose -f docker-compose.yml -f compose.oidc.yml up -d --no-deps --force-recreate app
+   docker compose -f docker-compose.yml -f compose.oidc.yml exec app python -m app.services.oidc_config --check
+   ```
+
+4. 在维护 HTTPS 入口验证 `GET /api/auth/state` 返回 `oidc: true` 并显示「用公司账号登录」。实际登录并检查会话 Cookie 的 Secure、HttpOnly、SameSite=Lax 和固定回调。组名区分大小写，多组用逗号分隔，匹配顺序为管理员、记账员、只读，无匹配组时拒绝登录。若配置缺项导致 app 启动失败，或发现失败后入口关闭，保持维护隔离，先按应急恢复处理。之后涉及 app 的 Compose 命令继续带上这两个 `-f` 参数。
+
+### 应急恢复
+
+把叠加文件的 `OIDC_ENABLED` 改为 `"false"`，带同一组 `-f` 参数执行 `docker compose up -d --no-deps --force-recreate app`。所有实例应先隔离再切换。确认 OIDC 路由 404、OIDC 旧会话 401、本地会话可用。如需恢复本地管理员，保持维护入口，从部署终端运行 `docker compose -f docker-compose.yml -f compose.oidc.yml exec app python -m app.cli reset-admin <本地用户名>`。`reset-admin` 只接受本地用户名。若输入恰好与 OIDC 显示名或 subject 相同且符合本地用户名格式，命令仍只恢复或创建同名本地账号。OIDC 身份及其会话不会被选作恢复目标。本地登录已初始化后由数据库状态控制。OIDC 管理员可启停 OIDC 账号，OIDC 角色来自公司组，本地凭证只能经本地管理员会话或宿主机应急入口管理。
+
+本站登出只清除当前本站会话，IdP 登录态仍可能使下次登录免输密码。本站停用 OIDC 账号会立即吊销其本站会话。公司侧停用、移组和在途授权受 IdP 行为影响。有撤权时限要求的部署须实测 K8–K10。本站 OIDC 会话从签发起最多 12 小时，访问不会续期。
+
+### 轮换 secret
+
+在 IdP 生成新 secret，将部署进程的环境值换成新值并重建 app。通过临时 HTTPS 入口完成一次新登录，再在 IdP 作废旧值。若 IdP 只允许一个有效 secret，安排新登录的维护窗口。已有本站会话不依赖 IdP secret。疑似泄露时先在 IdP 作废旧值。部署配置和排查输出均应避免打印 secret 或回调查询串，HTTPS 代理的回调访问日志只记路径。
+
+### 回滚 OIDC
+
+仅停用 SSO 时按应急恢复保留同一镜像。回退到 OIDC 之前的镜像时，按 [OIDC 备份恢复边界](../docs/oidc-sso.md#211-oidc-独有的安全风险) 先关 SSO、隔离应用到维护回环并停写，备份当前数据库和应用卷，再恢复已验证的升级前备份。恢复可能丢失升级后写入的数据，先评估影响。使用登录版库时，在回退启动前和回升接流量前分别清空 `user_sessions`，沿用上节本地登录的恢复命令。经维护 HTTPS 验证匿名拒绝、本地角色和恢复状态后再开放。若旧版没有本地登录，普通入口保持关闭，直到回升并验证登录，或由外置层提供等效认证和权限。
+
 ---
 
 ## 常见问题（FAQ）

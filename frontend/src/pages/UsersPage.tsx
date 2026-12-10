@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, Button, Card, Form, Input, Modal, Select, Space, Switch, Table, Typography, message } from 'antd';
+import { Alert, Button, Card, Form, Input, Modal, Select, Space, Switch, Table, Tag, Typography, message } from 'antd';
 import { createUser, extractApiErrorMessage, listUsers, resetUserPassword, updateUser } from '../services/api';
 import type { ManagedUser, Role } from '../services/api';
 import { roleLabels } from '../services/auth';
@@ -9,7 +9,7 @@ const roleOptions = Object.entries(roleLabels).map(([value, label]) => ({ value,
 type UserForm = { username: string; password: string; role: Role; is_active: boolean };
 type Dialog = { mode: 'create' } | { mode: 'edit' | 'password'; user: ManagedUser };
 
-export default function UsersPage({ onChanged }: { onChanged: () => void }) {
+export default function UsersPage({ localAdmin, onChanged }: { localAdmin: boolean; onChanged: () => void }) {
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [error, setError] = useState('');
@@ -50,7 +50,7 @@ export default function UsersPage({ onChanged }: { onChanged: () => void }) {
       if (dialog.mode === 'create') {
         await createUser({ username: values.username, role: values.role, password: values.password });
       } else if (dialog.mode === 'edit') {
-        await updateUser(dialog.user.id, { role: values.role, is_active: values.is_active });
+        await updateUser(dialog.user.id, { role: dialog.user.username === null ? dialog.user.role : values.role, is_active: values.is_active });
       } else {
         await resetUserPassword(dialog.user.id, values.password);
       }
@@ -66,6 +66,8 @@ export default function UsersPage({ onChanged }: { onChanged: () => void }) {
     }
   }
 
+  const editingSso = dialog?.mode === 'edit' && dialog.user.username === null;
+
   return (
     <Card>
       <Space direction="vertical" style={{ width: '100%' }} size="middle">
@@ -73,18 +75,29 @@ export default function UsersPage({ onChanged }: { onChanged: () => void }) {
         <Typography.Paragraph>所有启用的账号访问同一本账。记账员可编辑账本，只读账号可查看和导出。</Typography.Paragraph>
         {error && !dialog && <Alert type="error" message={error} showIcon />}
         <Space>
-          <Button type="primary" onClick={() => open({ mode: 'create' })}>新建账号</Button>
+          {localAdmin && <Button type="primary" onClick={() => open({ mode: 'create' })}>新建账号</Button>}
           <Button onClick={() => void refresh()} loading={loading}>刷新</Button>
         </Space>
         <Table<ManagedUser> rowKey="id" dataSource={users} loading={loading} scroll={{ x: 540 }} columns={[
-          { title: '用户名', dataIndex: 'username' },
+          { title: '账号', render: (_, user) => user.username ?? (
+            <Space direction="vertical" size={0}>
+              <Space>{user.display_name || '公司账号'}<Tag>SSO</Tag></Space>
+              <Typography.Text type="secondary">{user.issuer_host} · …{user.subject_suffix}</Typography.Text>
+            </Space>
+          ) },
           { title: '角色', render: (_, user) => roleLabels[user.role] },
           { title: '状态', render: (_, user) => user.is_active ? '启用' : '禁用' },
           { title: '最近登录', render: (_, user) => user.last_login_at ? new Date(user.last_login_at).toLocaleString() : '尚未登录' },
           { title: '操作', render: (_, user) => (
             <Space>
-              <Button size="small" onClick={() => open({ mode: 'edit', user })}>编辑</Button>
-              <Button size="small" onClick={() => open({ mode: 'password', user })}>重置密码</Button>
+              {(localAdmin || user.username === null) && (
+                <Button size="small" onClick={() => open({ mode: 'edit', user })}>
+                  {user.username === null ? '更改启用状态' : '编辑'}
+                </Button>
+              )}
+              {localAdmin && user.username !== null && (
+                <Button size="small" onClick={() => open({ mode: 'password', user })}>重置密码</Button>
+              )}
             </Space>
           ) },
         ]} />
@@ -107,11 +120,12 @@ export default function UsersPage({ onChanged }: { onChanged: () => void }) {
               <Input autoComplete="off" maxLength={64} />
             </Form.Item>
           )}
-          {dialog?.mode !== 'password' && (
+          {dialog?.mode !== 'password' && !editingSso && (
             <Form.Item label="角色" name="role" rules={[{ required: true }]}>
               <Select options={roleOptions} />
             </Form.Item>
           )}
+          {editingSso && <Typography.Paragraph>角色由公司账号的组决定。</Typography.Paragraph>}
           {dialog?.mode === 'edit' && (
             <Form.Item label="启用账号" name="is_active" valuePropName="checked">
               <Switch />

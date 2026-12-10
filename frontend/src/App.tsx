@@ -110,7 +110,7 @@ function AppContent({ refreshAuth }: { refreshAuth: () => void }) {
         <Route path="/upload" element={canWrite ? <UploadPage /> : <Navigate to="/" replace />} />
         <Route path="/reimbursement-sets" element={<ReimbursementSetsPage />} />
         <Route path="/users" element={user?.role === "admin"
-          ? <UsersPage onChanged={refreshAuth} /> : <Navigate to="/" replace />} />
+          ? <UsersPage localAdmin={user.username !== null} onChanged={refreshAuth} /> : <Navigate to="/" replace />} />
         <Route path="/invoices/:id" element={<InvoiceDetailRoute />} />
       </Routes>
 
@@ -166,7 +166,8 @@ function AuthGate() {
     if (location.pathname !== "/login") {
       return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
     }
-    return <LoginPage onLogin={(user) => setState({ enabled: true, user })} />;
+    return <LoginPage oidc={state.oidc} oidcFailed={new URLSearchParams(location.search).get("error") === "oidc"}
+      onLogin={(user) => setState((current) => current && { ...current, user })} />;
   }
   if (location.pathname === "/login") return <Navigate to={location.state?.from || "/"} replace />;
   return (

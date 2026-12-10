@@ -22,8 +22,7 @@ DISCOVERY_PATH = "/.well-known/openid-configuration"
 class OidcConfigError(ValueError):
     def __init__(self, field: str, reason: str):
         self.reason = reason
-        detail = "OIDC 尚未完成上线步骤" if reason == "production_gate" else reason
-        super().__init__(f"{field}: {detail}")
+        super().__init__(f"{field}: {reason}")
 
 
 def _url(value: object, field: str, *, allow_query: bool = False) -> SplitResult:
@@ -90,8 +89,6 @@ def validate_oidc_settings(settings: Settings) -> str | None:
         for item in group.split(",")
     ):
         raise OidcConfigError("OIDC_ADMIN_GROUPS/OIDC_BOOKKEEPER_GROUPS/OIDC_VIEWER_GROUPS", "no_group_mapping")
-    if public_url.hostname not in LOOPBACK:
-        raise OidcConfigError("PUBLIC_BASE_URL", "production_gate")
     if not settings.oidc_client_id.strip():
         raise OidcConfigError("OIDC_CLIENT_ID", "required")
     if not os.getenv("OIDC_CLIENT_SECRET", "").strip():
