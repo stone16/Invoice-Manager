@@ -36,7 +36,7 @@ api.interceptors.response.use(undefined, (error) => {
 });
 
 export type Role = "admin" | "bookkeeper" | "viewer";
-export interface SessionUser { id: number; username: string; role: Role }
+export interface SessionUser { id: number; username: string | null; role: Role }
 export interface AuthState { enabled: boolean; user: SessionUser | null }
 export interface ManagedUser extends SessionUser { is_active: boolean; last_login_at: string | null }
 

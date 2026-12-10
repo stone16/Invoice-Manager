@@ -21,6 +21,7 @@ Policy = Literal["anonymous", "viewer", "bookkeeper", "admin"]
 ROLE_LEVEL = {"viewer": 1, "bookkeeper": 2, "admin": 3}
 COOKIE_NAME = "im_session"
 SESSION_LIFETIME = timedelta(days=7)
+OIDC_SESSION_LIFETIME = timedelta(hours=12)
 SCRYPT_PARAMS = {"n": 2**14, "r": 8, "p": 5}
 
 
@@ -93,14 +94,20 @@ def forbidden() -> HTTPException:
     return HTTPException(403, "当前账号没有执行此操作的权限")
 
 
+def require_local_actor(actor) -> None:
+    if actor.oidc_issuer is not None:
+        raise forbidden()
+
+
 def session_query(db: AsyncSession, token_hash: str):
     # PostgreSQL's now() is fixed at transaction start, including time spent waiting for row locks.
     now = func.clock_timestamp() if db.get_bind().dialect.name == "postgresql" else datetime.now(timezone.utc)
-    return (
-        select(User.id, User.username, User.role, User.is_active)
+    query = (
+        select(User.id, User.username, User.role, User.is_active, User.oidc_issuer)
         .join(UserSession, UserSession.user_id == User.id)
         .where(UserSession.token_hash == token_hash, UserSession.expires_at > now)
     )
+    return query if get_settings().oidc_enabled else query.where(User.oidc_issuer.is_(None))
 
 
 async def lock_user(db: AsyncSession, user_id: int) -> int | None:
@@ -127,12 +134,13 @@ async def governance_tx(db: AsyncSession, request: Request | None = None):
     try:
         if not await db.scalar(select(AuthState.id).where(AuthState.id == 1).with_for_update()):
             raise HTTPException(409, "尚未开启登录")
-        if request is not None and (await locked_actor(db, request)).role != "admin":
+        actor = await locked_actor(db, request) if request is not None else None
+        if actor is not None and actor.role != "admin":
             raise forbidden()
-        yield
+        yield actor
         await db.flush()
         if not await db.scalar(
-            select(User.id).where(User.role == "admin", User.is_active, User.password_hash.is_not(None)).limit(1)
+            select(User.id).where(User.role == "admin", User.is_active, User.oidc_issuer.is_(None)).limit(1)
         ):
             raise HTTPException(409, "必须保留至少一名启用的管理员")
         await db.commit()
@@ -148,24 +156,34 @@ async def revoke_sessions(db: AsyncSession, user_id: int, keep_hash: str | None 
     await db.execute(query)
 
 
-async def issue_session(db: AsyncSession, user: User, request: Request, response: Response) -> None:
+async def stage_session(
+    db: AsyncSession, user: User, lifetime: timedelta, *, previous: str | None = None
+) -> str:
     now = datetime.now(timezone.utc)
     token = secrets.token_urlsafe(32)
     await db.execute(delete(UserSession).where(UserSession.expires_at <= now))
-    # Replace any session presented by this browser, even if it belonged to another account.
-    previous = session_hash(request)
     if previous:
         await db.execute(delete(UserSession).where(UserSession.token_hash == previous))
     db.add(UserSession(
         user_id=user.id, token_hash=hashlib.sha256(token.encode()).hexdigest(),
-        created_at=now, expires_at=now + SESSION_LIFETIME,
+        created_at=now, expires_at=now + lifetime,
     ))
     user.last_login_at = now
-    await db.commit()
+    return token
+
+
+def set_session_cookie(response: Response, token: str, lifetime: timedelta) -> None:
     response.set_cookie(
         COOKIE_NAME, token, httponly=True, samesite="lax", secure=public_origin().startswith("https://"),
-        max_age=int(SESSION_LIFETIME.total_seconds()),
+        max_age=int(lifetime.total_seconds()),
     )
+
+
+async def issue_session(db: AsyncSession, user: User, request: Request, response: Response) -> None:
+    # A local login replaces any session presented by this browser.
+    token = await stage_session(db, user, SESSION_LIFETIME, previous=session_hash(request))
+    await db.commit()
+    set_session_cookie(response, token, SESSION_LIFETIME)
 
 
 def requires(policy: Policy):

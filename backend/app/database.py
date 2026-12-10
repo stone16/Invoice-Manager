@@ -58,8 +58,28 @@ def _ensure_invoice_columns_sync(sync_conn) -> None:
         )
 
 
+def _ensure_users_oidc_sync(sync_conn) -> None:
+    from app.models.user import USER_IDENTITY_CHECK
+
+    # PostgreSQL is the deployed database. SQLite tests create the current schema via metadata.
+    if sync_conn.dialect.name != "postgresql":
+        return
+    for column in ("oidc_issuer", "oidc_subject", "display_name", "email_ref"):
+        sync_conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} TEXT"))
+    sync_conn.execute(text(
+        "ALTER TABLE users ALTER COLUMN username DROP NOT NULL, ALTER COLUMN password_hash DROP NOT NULL"
+    ))
+    if not sync_conn.scalar(text(
+        "SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'users'::regclass AND conname = 'user_identity')"
+    )):
+        sync_conn.execute(text(f"ALTER TABLE users ADD CONSTRAINT user_identity CHECK ({USER_IDENTITY_CHECK})"))
+    sync_conn.execute(text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_oidc_identity ON users (oidc_issuer, oidc_subject)"
+    ))
+
+
 async def init_db(target_engine=None) -> None:
-    """Create missing tables and idempotently migrate new nullable columns."""
+    """Create missing tables and apply idempotent startup migrations."""
     from app.models import invoice as _invoice  # noqa: F401
     from app.models import oidc as _oidc  # noqa: F401
     from app.models import reimbursement_set as _reimbursement_set  # noqa: F401
@@ -70,6 +90,7 @@ async def init_db(target_engine=None) -> None:
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_invoice_columns_sync)
+        await conn.run_sync(_ensure_users_oidc_sync)
 
 
 async def get_db():

@@ -37,7 +37,9 @@ async def bootstrap_admin(db: AsyncSession, username: str, password_hash: str) -
 
 async def reset_admin(db: AsyncSession, username: str, password_hash: str) -> None:
     async with governance_tx(db):
-        user = await db.scalar(select(User).where(User.username == username).with_for_update())
+        user = await db.scalar(select(User).where(
+            User.username == username, User.oidc_issuer.is_(None),
+        ).with_for_update())
         if user is None:
             user = User(username=username, role="admin", password_hash=password_hash)
             db.add(user)

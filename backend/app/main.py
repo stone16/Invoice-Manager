@@ -8,11 +8,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import MutableHeaders
 from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.config import get_settings
 from app.database import async_session_maker, init_db
 from app.models.oidc import OidcLoginAttempt
+from app.models.user import AuthState, User, UserSession
 from app.routers import auth, health, invoices, oidc, reimbursement_sets, settings as settings_router, users
 from app.rate_limit import limiter
 
@@ -105,7 +106,11 @@ async def startup():
         if app.state.login_on_startup:
             public_origin()
         if discovery_url is None:
+            await db.execute(select(AuthState.id).where(AuthState.id == 1).with_for_update())
             await db.execute(delete(OidcLoginAttempt))
+            await db.execute(delete(UserSession).where(
+                UserSession.user_id.in_(select(User.id).where(User.oidc_issuer.is_not(None)))
+            ))
             await db.commit()
     if discovery_url is not None:
         try:

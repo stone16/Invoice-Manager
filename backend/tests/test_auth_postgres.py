@@ -630,8 +630,8 @@ async def test_governance_entry_points_share_one_lock(env, monkeypatch):
     @asynccontextmanager
     async def track(*args, **kwargs):
         calls.append("entered")
-        async with governance(*args, **kwargs):
-            yield
+        async with governance(*args, **kwargs) as actor:
+            yield actor
 
     monkeypatch.setattr(users, "governance_tx", track)
     monkeypatch.setattr(cli, "governance_tx", track)
