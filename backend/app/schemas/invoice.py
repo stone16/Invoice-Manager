@@ -205,6 +205,7 @@ class UploadResponse(BaseModel):
     status: str
     message: str
     duplicate_warning: Optional[str] = None
+    invoice_ids: Optional[List[int]] = None
 
 
 class ResolveDiffRequest(BaseModel):

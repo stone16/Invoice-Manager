@@ -173,11 +173,31 @@ docker compose -f docker-compose.yml -f compose.auth-dev.yml restart backend
 ### 当前已可测范围
 
 - **已覆盖**：`packages/invoice-core` 纯 Python 内核单测（L1）、`backend` 接口/配置/报销集/安全边界单测（L2）、以及合成数电发票的本地脚本与 Docker 全链路 HTTP 闭环（健康检查 → 上传 → 解析 → 查询 → CSV / Excel 导出，L3）。
-- **后续补齐**：`invoice-cli` 命令行整文件夹批量查重与归档测试将在下一里程碑补齐。
+- **命令行**：使用合成 PDF、OFD、XML 和 ZIP 验证安装、批内查重、归档、报销单和四种 A4 拼版。
+
+### 本地批量整理
+
+在仓库根目录执行。使用 Python 3.10–3.13，macOS 需要 13 或更高版本。首次安装下载依赖，批处理在本地运行。
+
+```bash
+python3 -m venv /tmp/im-cli-venv
+/tmp/im-cli-venv/bin/python -m pip install ./packages/invoice-core
+/tmp/im-cli-venv/bin/python scripts/smoke_invoice_cli.py
+/tmp/im-cli-venv/bin/invoice-cli batch ./发票文件夹 --out ./本批整理 --summary-json
+```
+
+Windows 使用 `.venv\Scripts\python.exe` 和 `.venv\Scripts\invoice-cli.exe`，创建虚拟环境时将目标改为 `.venv`。合成试跑使用临时目录，可加 `--out-root` 保留试跑文件。
+
+- 支持同批传入多个文件夹或 PDF、XML、OFD、ZIP 文件。文件夹读取第一层，ZIP 内可读取子目录和嵌套归档。支持数电 XML 和带可读取发票 XML 的 OFD。扫描 PDF 缺少可提取字段时，问题清单提示人工补录。
+- 输出目录须是新目录，且位于输入文件夹之外。其中包含按科目和序号归档的原件、三页签报销单 `报销单.xlsx`、批次明细 `报告.json`，以及有可渲染 PDF 时的打印卷。默认用 200 DPI、2 合 1，每卷最多 100 页。用 `--layout 1up|2up|3up|4up|none`、`--dpi` 和 `--max-pages-per-file` 调整。仅含 XML 或 OFD 的票据保留原件并标记 `PRINT_UNAVAILABLE`。PDF 部分页面渲染失败时，保留已生成页并标记 `PRINT_RENDER_FAILED`。
+- 20 位票号相同的不同格式共享序号，批次总额只计一次。内容完全相同或票号与格式都相同的原件进入问题清单。支持 `--buyer`、`--buyer-tax-id`、`--max-age-days` 和 `--max-amount` 校验。用 `--rules` 传入科目到关键词数组的 JSON 映射。用 `--name-template` 自定义归档名，模板须以序号占位符开头。用 `--no-rename` 在序号后保留原文件名。
+- 终端输出只含批次汇总、问题码和输出目录。逐张字段和原件路径保存在该目录。退出码 `0` 表示完成，`2` 表示已生成报告且有错误项，`1` 表示命令运行失败。查重仅覆盖本批次。
+- 每件原件或归档条目最多 10 MiB。批次最多计入 500 个输入及归档条目、500 MiB 展开数据和 3 层归档，OFD 自身计作一层。归档路径、文件类型或 XML 安全校验失败时，该归档整包拒绝。
+- 网页上传支持 XML、OFD 和 ZIP。同一次上传请求内，同票不同格式复用第一份原件的入库记录。ZIP 上传可在队列中展开为多张票。XML 和 OFD 原件可从详情页下载，网页报销集的合并 PDF 和三件套导出需要 PDF 或图片原件。对隔离的本地 API 可运行 `scripts/smoke_invoice_cli.py --api-url http://127.0.0.1:18080` 验证真实上传和自动清理。
 
 ### L1：纯 Python 内核单测（零 Docker / 零 DB / 零 PaddleOCR）
 
-仅需 Python 3.10+，在仓库外创建干净虚拟环境即可验证 `packages/invoice-core`：
+仅需 Python 3.10–3.13，在仓库外创建干净虚拟环境即可验证 `packages/invoice-core`：
 
 ```bash
 python3 -m venv /tmp/im-l1-venv
@@ -185,7 +205,7 @@ python3 -m venv /tmp/im-l1-venv
 /tmp/im-l1-venv/bin/pytest packages/invoice-core/tests -v
 ```
 
-预期输出摘要：`90 passed`（覆盖字段提取、红字负数票据解析、AI JSON 归一化、双引擎对账、PDF 文本提取与并发渲染、查重与异常风控、3-Sheet Excel 与合并 PDF 导出，以及核心包轻量依赖隔离校验）。
+覆盖字段提取、红字负数票据解析、安全归档解析、双引擎对账、PDF 文本提取与并发渲染、查重与异常校验、CLI 子进程隐私边界、Excel / PDF 导出和核心包轻量依赖隔离。
 
 ### L2：后端单测与兼容层验证
 

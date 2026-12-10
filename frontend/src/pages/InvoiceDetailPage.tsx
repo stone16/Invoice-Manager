@@ -637,6 +637,7 @@ export default function InvoiceDetailPage() {
     invoice.status === InvoiceStatus.PENDING ||
     invoice.status === InvoiceStatus.REVIEWING;
 
+  const hasInlinePreview = ['pdf', 'jpg', 'jpeg', 'png'].includes(invoice.file_type);
   const inlineUrl = getInvoiceFileUrl(invoice.id, { inline: true });
   const downloadUrl = getInvoiceFileUrl(invoice.id, { download: true });
 
@@ -1226,15 +1227,17 @@ export default function InvoiceDetailPage() {
         <div className={styles.rightPanel} data-testid="spatial-preview-panel">
           <div className={styles.previewToolbar}>
             <div className={styles.previewToolbarLeft}>
-              <span className={styles.previewTitle}>原件空间对照</span>
-              <span className={styles.spatialChip} data-testid="spatial-status-chip">
-                {activeZone
-                  ? `已联动定位：${ZONE_LABELS[activeZone] || activeZone}`
-                  : '悬停左侧字段或点击票面联动'}
-              </span>
+              <span className={styles.previewTitle}>{hasInlinePreview ? '原件空间对照' : '发票原件'}</span>
+              {hasInlinePreview && (
+                <span className={styles.spatialChip} data-testid="spatial-status-chip">
+                  {activeZone
+                    ? `已联动定位：${ZONE_LABELS[activeZone] || activeZone}`
+                    : '悬停左侧字段或点击票面联动'}
+                </span>
+              )}
             </div>
 
-            <div className={styles.previewToolbarRight}>
+            <div className={styles.previewToolbarRight} style={hasInlinePreview ? undefined : { display: "none" }}>
               <button
                 type="button"
                 className={`${styles.btn} ${styles.btnSm} ${
@@ -1328,7 +1331,7 @@ export default function InvoiceDetailPage() {
                   }`}
                   data-testid="verified-seal-stamp"
                 >
-                  双引擎已核验
+                  {hasInlinePreview ? '双引擎已核验' : '字段已确认'}
                 </div>
               )}
 
@@ -1340,17 +1343,19 @@ export default function InvoiceDetailPage() {
                   title="发票原件 PDF 预览"
                   data-testid="pdf-preview-iframe"
                 />
-              ) : (
+              ) : hasInlinePreview ? (
                 <img
                   src={inlineUrl}
                   alt="发票原件预览"
                   className={styles.imagePreview}
                   data-testid="image-preview"
                 />
+              ) : (
+                <a href={downloadUrl}>下载 {invoice.file_type.toUpperCase()} 原件</a>
               )}
 
               {/* Spatial Proofreading Bidirectional Hotspot Overlay */}
-              {showHotspots && (
+              {hasInlinePreview && showHotspots && (
                 <div
                   className={styles.hotspotLayer}
                   aria-label="原件字段空间联动定位层"

@@ -12,6 +12,7 @@ from app.services.ocr_service import get_ocr_service, get_field_extractor
 from app.services.llm_service import get_llm_service
 from app.config import get_settings
 from invoice_core.parsers.pdf_text import extract_pdf_field_bboxes, render_pdf_pages
+from invoice_core.parsers.structured import Budget, STRUCTURED_FORMATS, iter_invoices
 from invoice_core.reconcile import (
     COMPARABLE_FIELDS,
     NUMERIC_FIELDS,
@@ -47,6 +48,11 @@ def _run_ocr(file_data: bytes, file_type: str) -> Tuple[str, float, Dict[str, An
     Returns:
         Tuple of (raw_text, confidence, extracted_fields)
     """
+    if file_type in STRUCTURED_FORMATS:
+        budget = Budget(max_file_bytes=settings.max_file_size)
+        source = next(iter_invoices(f"invoice.{file_type}", file_data, budget), None)
+        return "", 1.0, source.fields if source else {}
+
     ocr_service = get_ocr_service()
     extractor = get_field_extractor()
 
@@ -159,13 +165,13 @@ async def process_invoice(invoice_id: int, db: AsyncSession) -> bool:
         ocr_task = loop.run_in_executor(
             _ocr_executor, _run_ocr, invoice.file_data, invoice.file_type
         )
-        llm_task = loop.run_in_executor(
-            _llm_executor, _run_llm_vision, invoice.file_data, invoice.file_type
-        )
-
-        # Wait for both tasks to complete
-        logger.info(f"Running OCR and LLM vision in parallel for invoice {invoice_id}")
-        ocr_result_data, llm_fields = await asyncio.gather(ocr_task, llm_task)
+        if invoice.file_type in STRUCTURED_FORMATS:
+            ocr_result_data, llm_fields = await ocr_task, {}
+        else:
+            llm_task = loop.run_in_executor(
+                _llm_executor, _run_llm_vision, invoice.file_data, invoice.file_type
+            )
+            ocr_result_data, llm_fields = await asyncio.gather(ocr_task, llm_task)
 
         # Unpack OCR results
         raw_text, confidence, ocr_fields = ocr_result_data

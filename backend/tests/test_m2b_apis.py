@@ -14,6 +14,7 @@ from datetime import date
 from decimal import Decimal
 from io import BytesIO
 from typing import Any
+from zipfile import ZipFile
 
 import openpyxl
 import pytest
@@ -145,6 +146,44 @@ def test_env():
     client = TestClient(app)
     yield client, SessionLocal
     engine.dispose()
+
+
+def test_upload_archive_rejects_unsafe_members_and_groups_digital_formats(test_env, monkeypatch):
+    client, sessions = test_env
+
+    async def no_background(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(invoices_router, "process_invoice_background", no_background)
+    number = "0" * 19 + "1"
+    xml = f"<Einvoice><Header><EIid>{number}</EIid></Header></Einvoice>".encode()
+
+    def zipped(entries):
+        data = BytesIO()
+        with ZipFile(data, "w") as archive:
+            for name, payload in entries:
+                archive.writestr(name, payload)
+        return data.getvalue()
+
+    ofd = zipped([
+        ("OFD.xml", b"<OFD><DocBody><DocRoot>Document.xml</DocRoot></DocBody></OFD>"),
+        ("Document.xml", b"<Document><Attachments>Attachments.xml</Attachments></Document>"),
+        ("Attachments.xml", b"<Attachments><Attachment><FileLoc>data.xml</FileLoc></Attachment></Attachments>"),
+        ("data.xml", xml),
+    ])
+    response = client.post("/api/invoices/upload", files=[
+        ("files", ("bad.zip", zipped([("invoice.xml", xml), ("../placeholder.txt", b"")]))),
+        ("files", ("good.zip", zipped([("invoice.xml", xml), ("invoice.ofd", ofd), ("readme.txt", b"skip")]))),
+    ])
+    assert response.status_code == 200
+    rejected, accepted = response.json()
+    assert rejected["status"] == "error" and rejected["id"] == 0
+    assert accepted["status"] == "success" and accepted["invoice_ids"] == [accepted["id"]]
+    with sessions() as session:
+        [invoice] = session.query(Invoice).all()
+        assert invoice.id == accepted["id"] and invoice.file_data == xml
+    download = client.get(f"/api/invoices/{accepted['id']}/file?inline=true")
+    assert download.content == xml and download.headers["content-disposition"].startswith("attachment;")
 
 
 def _seed_sample_invoices(SessionLocal) -> list[int]:

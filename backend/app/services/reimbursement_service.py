@@ -15,7 +15,6 @@ from fastapi import HTTPException
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
-from starlette.concurrency import run_in_threadpool
 
 from app.config import Settings
 from app.models.invoice import Invoice, InvoiceStatus, OcrResult
@@ -23,9 +22,7 @@ from app.models.reimbursement_set import ReimbursementSet, ReimbursementSetItem
 from invoice_core.checks import run_checks
 from invoice_core.export.excel import build_reimbursement_excel
 from invoice_core.export.pdf import CorruptSourceFileError, MergeSource, merge_sources_to_pdf
-from invoice_core.extract import get_field_extractor
 from invoice_core.models import CheckContext, CheckIssue, InvoiceRecord, KnownLedger
-from invoice_core.parsers.pdf_text import extract_pdf_text_layer
 
 _DIGITAL_20_RE = re.compile(r"^\d{20}$")
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -94,23 +91,6 @@ def sanitize_zip_filename(file_name: Optional[str], fallback_ext: str = "") -> s
     return base
 
 
-def extract_candidate_digital_number(content: bytes, file_type: str) -> Optional[str]:
-    """Best-effort fast text-layer extraction of a 20-digit e-invoice number on upload."""
-    if file_type.lower() != "pdf" or not content:
-        return None
-    try:
-        text_layer, has_useful = extract_pdf_text_layer(content)
-        if not has_useful or not text_layer:
-            return None
-        fields = get_field_extractor().extract_fields(text_layer)
-        candidate = (fields.get("invoice_number") or "").strip()
-        if _DIGITAL_20_RE.match(candidate):
-            return candidate
-    except Exception:
-        return None
-    return None
-
-
 async def _compute_sqlite_sha256_for_ids(
     db: AsyncSession,
     invoice_ids: Sequence[int],
@@ -137,14 +117,13 @@ async def _compute_sqlite_sha256_for_ids(
 async def detect_upload_duplicate_warning(
     db: AsyncSession,
     content: bytes,
-    file_type: str,
+    candidate_number: Optional[str],
     batch_seen_hashes: Dict[str, str],
     batch_seen_numbers: Dict[str, str],
     current_file_name: str,
 ) -> Optional[str]:
     """Check whether an uploaded file duplicates an existing invoice (non-blocking warning)."""
     file_hash = compute_sha256(content)
-    candidate_number = await run_in_threadpool(extract_candidate_digital_number, content, file_type)
 
     # 1. Check same-batch upload duplicates first
     if file_hash and file_hash in batch_seen_hashes:

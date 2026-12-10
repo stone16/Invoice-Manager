@@ -154,6 +154,7 @@ export interface UploadResponse {
   status: string;
   message: string;
   duplicate_warning?: string | null;
+  invoice_ids?: number[] | null;
 }
 
 export interface CheckIssue {

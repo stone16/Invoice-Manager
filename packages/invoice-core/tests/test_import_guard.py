@@ -80,6 +80,7 @@ def test_runtime_sys_modules_forbids_backend_and_heavy_imports():
     assert "invoice_core.prompts" in result["loaded"]
     assert "invoice_core.parsers.pdf_text" in result["loaded"]
     assert "invoice_core.parsers.vision" in result["loaded"]
+    assert "invoice_core.parsers.structured" in result["loaded"]
     assert "invoice_core.models" in result["loaded"]
     assert "invoice_core.checks" in result["loaded"]
     assert "invoice_core.checks.dedupe" in result["loaded"]
@@ -89,4 +90,6 @@ def test_runtime_sys_modules_forbids_backend_and_heavy_imports():
     assert "invoice_core.export" in result["loaded"]
     assert "invoice_core.export.excel" in result["loaded"]
     assert "invoice_core.export.pdf" in result["loaded"]
+    assert "invoice_core.export.layout" in result["loaded"]
+    assert "invoice_core.cli" in result["loaded"]
     assert result["hits"] == [], f"Forbidden modules loaded at runtime: {result['hits']}"

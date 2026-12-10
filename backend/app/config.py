@@ -107,7 +107,7 @@ class Settings(BaseSettings):
 
     # File upload
     max_file_size: int = 10 * 1024 * 1024  # 10MB
-    allowed_extensions: list[str] = ["pdf", "jpg", "jpeg", "png"]
+    allowed_extensions: list[str] = ["pdf", "jpg", "jpeg", "png", "ofd", "xml", "zip"]
 
     # Reimbursement bundle export safety limits
     reimbursement_export_max_items: int = 200

@@ -29,6 +29,8 @@ from app.services.reimbursement_service import (
     is_postgresql,
 )
 from app.rate_limit import limiter
+from starlette.concurrency import run_in_threadpool
+from invoice_core.parsers.structured import Budget, InvalidInput, digital_number, iter_invoices
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -82,69 +84,87 @@ async def upload_invoices(
     batch_seen_hashes: dict[str, str] = {}
     batch_seen_numbers: dict[str, str] = {}
 
+    budget = Budget(max_file_bytes=settings.max_file_size)
+    allowed = frozenset(settings.allowed_extensions)
+    batch_formats: dict[str, dict[str, int]] = {}
+
     for file in files:
-        # Validate file type
-        ext = file.filename.split(".")[-1].lower() if file.filename else ""
-        if ext not in settings.allowed_extensions:
-            results.append(UploadResponse(
-                id=0,
-                file_name=file.filename or "unknown",
-                status="error",
-                message=f"不支持的文件类型: {ext}"
-            ))
+        name = file.filename or "unknown"
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if ext not in allowed:
+            results.append(UploadResponse(id=0, file_name=name, status="error",
+                                          message=f"不支持的文件类型: {ext}"))
             continue
 
-        # Read file content
-        content = await file.read()
-
-        # Validate file size
+        content = await file.read(settings.max_file_size + 1)
         if len(content) > settings.max_file_size:
             results.append(UploadResponse(
-                id=0,
-                file_name=file.filename or "unknown",
-                status="error",
-                message=f"文件过大，最大支持 {settings.max_file_size // 1024 // 1024}MB"
+                id=0, file_name=name, status="error",
+                message=f"文件过大，最大支持 {settings.max_file_size // 1024 // 1024}MB",
             ))
             continue
 
-        # Non-blocking duplicate detection (20-digit invoice number or identical SHA-256)
-        duplicate_warning = await detect_upload_duplicate_warning(
-            db=db,
-            content=content,
-            file_type=ext,
-            batch_seen_hashes=batch_seen_hashes,
-            batch_seen_numbers=batch_seen_numbers,
-            current_file_name=file.filename or "unknown",
-        )
+        try:
+            # Fully validate the archive before creating any invoice rows from it.
+            sources = await run_in_threadpool(lambda: list(iter_invoices(name, content, budget, allowed)))
+        except InvalidInput:
+            results.append(UploadResponse(id=0, file_name=name, status="error",
+                                          message="文件格式无效或超出批次安全限额"))
+            continue
+        if not sources:
+            results.append(UploadResponse(id=0, file_name=name, status="error",
+                                          message="未找到支持的发票文件"))
+            continue
 
-        # Create invoice record with UPLOADED status (not yet processed)
-        invoice = Invoice(
-            file_name=file.filename or "unknown",
-            file_type=ext,
-            file_data=content,
-            status=InvoiceStatus.UPLOADED
-        )
-        db.add(invoice)
-        await db.flush()
+        ids = []
+        warnings = []
+        for source in sources:
+            member_name = source.name[:255]
+            number = digital_number(source.fields)
+            formats = batch_formats.setdefault(number, {}) if number else {}
+            # Persistent storage currently has one original per invoice. Within this
+            # request, different formats of the same digital invoice share that row.
+            if formats and source.format not in formats:
+                existing_id = next(iter(formats.values()))
+                formats[source.format] = existing_id
+                ids.append(existing_id)
+                continue
 
-        invoice_ids_to_process.append(invoice.id)
+            duplicate_warning = await detect_upload_duplicate_warning(
+                db=db,
+                content=source.data,
+                candidate_number=number,
+                batch_seen_hashes=batch_seen_hashes,
+                batch_seen_numbers=batch_seen_numbers,
+                current_file_name=member_name,
+            )
+            if duplicate_warning:
+                warnings.append(duplicate_warning)
+            invoice = Invoice(
+                file_name=member_name, file_type=source.format,
+                file_data=source.data, status=InvoiceStatus.UPLOADED,
+            )
+            db.add(invoice)
+            await db.flush()
+            ids.append(invoice.id)
+            invoice_ids_to_process.append(invoice.id)
+            formats.setdefault(source.format, invoice.id)
 
-        # Audit log for upload
-        await log_audit_no_commit(
-            db=db,
-            entity_type="invoice",
-            entity_id=invoice.id,
-            action="upload",
-            new_value={"file_name": invoice.file_name, "file_type": ext, "file_size": len(content)},
-            **client_info,
-        )
+            await log_audit_no_commit(
+                db=db,
+                entity_type="invoice",
+                entity_id=invoice.id,
+                action="upload",
+                new_value={"file_name": member_name, "file_type": source.format, "file_size": len(source.data)},
+                **client_info,
+            )
 
+        ids = list(dict.fromkeys(ids))
         results.append(UploadResponse(
-            id=invoice.id,
-            file_name=invoice.file_name,
-            status="success",
+            id=ids[0], file_name=name, status="success",
             message="上传成功，等待解析",
-            duplicate_warning=duplicate_warning,
+            duplicate_warning=warnings[0] if warnings else None,
+            invoice_ids=ids if ext == "zip" else None,
         ))
 
     await db.commit()
@@ -1131,7 +1151,7 @@ async def get_invoice_file(
     ext = (invoice.file_type or "bin").lower().lstrip(".")
     ascii_fallback = f"invoice_{invoice_id}.{ext}"
     encoded_filename = quote(invoice.file_name or ascii_fallback)
-    disposition = "attachment" if download else "inline"
+    disposition = "attachment" if download or ext in {"xml", "ofd"} else "inline"
 
     return Response(
         content=invoice.file_data,

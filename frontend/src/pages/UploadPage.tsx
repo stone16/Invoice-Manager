@@ -19,7 +19,7 @@ interface QueueItem {
   uid: string;
   file?: File;
   fileName: string;
-  ext: 'PDF' | 'IMG';
+  ext: string;
   sizeText: string;
   stage: 1 | 2 | 3 | 4;
   state: 'staged' | 'running' | 'done' | 'warn' | 'error';
@@ -32,6 +32,8 @@ interface QueueItem {
 
 const STEP_LABELS = ['上传原件', '本地 OCR', 'AI 双重比对', '查重入库'] as const;
 const UPLOAD_BATCH_SIZE = 20;
+const ACCEPTED_EXTENSIONS = ['pdf', 'ofd', 'xml', 'zip', 'jpg', 'jpeg', 'png'];
+const ACCEPTED_LABEL = 'PDF / OFD / XML / ZIP / JPG / PNG';
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -101,19 +103,20 @@ export default function UploadPage() {
           const detail = await getInvoice(invoiceId);
           if (!isMountedRef.current) return;
           const dupWarn = detail.duplicate_warning || initialDupWarn;
+          const structured = ['ofd', 'xml'].includes(detail.file_type);
 
           if (detail.status === InvoiceStatus.UPLOADED) {
             updateItem(uid, {
               stage: 2,
               state: 'running',
-              summary: '已入库，正在启动 PDF 矢量文本提取与本地 OCR...',
+              summary: structured ? '已入库，等待读取票据字段...' : '已入库，等待读取原件...',
               duplicateWarning: dupWarn,
             });
           } else if (detail.status === InvoiceStatus.PROCESSING) {
             updateItem(uid, {
               stage: 3,
               state: 'running',
-              summary: '正在执行双引擎结构化解析与交叉核验...',
+              summary: structured ? '正在读取结构化字段...' : '正在执行双引擎解析与交叉核验...',
               duplicateWarning: dupWarn,
             });
           } else {
@@ -239,26 +242,34 @@ export default function UploadPage() {
               return;
             }
 
-            if (item.ownerPreset && item.ownerPreset.trim()) {
-              void patchInvoice(res.id, { owner: item.ownerPreset.trim() }).catch(() => {});
-            }
-            if (item.setPresetId) {
-              const bucket = setsToAttach.get(item.setPresetId) || [];
-              bucket.push(res.id);
-              setsToAttach.set(item.setPresetId, bucket);
-            }
-
-            updateItem(item.uid, {
-              invoiceId: res.id,
-              stage: 2,
-              state: 'running',
-              duplicateWarning: res.duplicate_warning,
-              summary: res.duplicate_warning
-                ? `上传完成（${res.duplicate_warning}），正在解析字段...`
-                : '上传完成，正在执行本地 OCR 与文本层提取...',
+            const ids = res.invoice_ids || [res.id];
+            ids.forEach((id, index) => {
+              const uid = index === 0 ? item.uid : `${item.uid}_${id}`;
+              if (item.ownerPreset?.trim()) {
+                void patchInvoice(id, { owner: item.ownerPreset.trim() }).catch(() => {});
+              }
+              if (item.setPresetId) {
+                const bucket = setsToAttach.get(item.setPresetId) || [];
+                if (!bucket.includes(id)) bucket.push(id);
+                setsToAttach.set(item.setPresetId, bucket);
+              }
+              const update = {
+                invoiceId: id,
+                stage: 2 as const,
+                state: 'running' as const,
+                duplicateWarning: res.duplicate_warning,
+                summary: res.duplicate_warning
+                  ? `上传完成（${res.duplicate_warning}），正在解析字段...`
+                  : '上传完成，正在解析字段...',
+              };
+              const fileName = ids.length > 1 ? `${item.fileName} · ${index + 1}/${ids.length}` : item.fileName;
+              if (index === 0) {
+                updateItem(uid, { ...update, fileName });
+              } else {
+                setQueue((prev) => [...prev, { ...item, ...update, uid, fileName, file: undefined }]);
+              }
+              startPollingInvoice(uid, id, res.duplicate_warning);
             });
-
-            startPollingInvoice(item.uid, res.id, res.duplicate_warning);
           });
 
           setsToAttach.forEach((invIds, setId) => {
@@ -309,8 +320,8 @@ export default function UploadPage() {
       const validItems: QueueItem[] = [];
       for (const file of incoming) {
         const extRaw = (file.name.split('.').pop() || '').toLowerCase();
-        if (!['pdf', 'jpg', 'jpeg', 'png'].includes(extRaw)) {
-          message.error(`不支持的文件格式：${file.name}（仅支持 PDF / JPG / PNG）`);
+        if (!ACCEPTED_EXTENSIONS.includes(extRaw)) {
+          message.error(`不支持的文件格式：${file.name}（支持 ${ACCEPTED_LABEL}）`);
           continue;
         }
         if (file.size > 10 * 1024 * 1024) {
@@ -322,7 +333,7 @@ export default function UploadPage() {
           uid,
           file,
           fileName: file.name,
-          ext: extRaw === 'pdf' ? 'PDF' : 'IMG',
+          ext: extRaw.toUpperCase(),
           sizeText: formatFileSize(file.size),
           stage: 1,
           state: manualStageMode ? 'staged' : 'running',
@@ -375,7 +386,7 @@ export default function UploadPage() {
             loaded.push({
               uid: `demo_${id}`,
               fileName: inv.file_name,
-              ext: inv.file_type === 'pdf' ? 'PDF' : 'IMG',
+              ext: inv.file_type.toUpperCase(),
               sizeText: '合成演示',
               stage: 4,
               state: hasDup || unresolved > 0 ? 'warn' : 'done',
@@ -485,7 +496,7 @@ export default function UploadPage() {
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".pdf,.jpg,.jpeg,.png"
+              accept={ACCEPTED_EXTENSIONS.map((ext) => `.${ext}`).join(',')}
               style={{ display: 'none' }}
               onChange={(e) => {
                 if (e.target.files) {
@@ -504,7 +515,7 @@ export default function UploadPage() {
             </div>
             <div className={styles.dropTitle}>点击或拖拽发票文件到此处</div>
             <div className={styles.dropSub}>
-              支持数电 PDF、电子专/普票、行程单图片 · 单文件 ≤ 10MB
+              支持 {ACCEPTED_LABEL} · 单文件 ≤ 10MB
             </div>
           </div>
 
@@ -566,8 +577,7 @@ export default function UploadPage() {
           </div>
 
           <div className={styles.strategyNote}>
-            <strong>双引擎策略：</strong>
-            优先无损读取 PDF 矢量文本层并提取字段坐标框，叠加 AI 交叉比对抬头、税额与 20 位全电票号自动查重。
+            XML 和 OFD 直接读取结构化字段。PDF 优先读取文本层，图片走本地识别。
           </div>
         </div>
 
@@ -594,7 +604,7 @@ export default function UploadPage() {
             <div className={styles.emptyQueue}>
               <div className={styles.emptyQueueTitle}>等待拖入发票文件</div>
               <div className={styles.emptyQueueSub}>
-                拖入 PDF / JPG / PNG 后，此处将实时展示「上传 → 本地 OCR → AI 比对 → 查重入库」四阶段流水线，解析完成可直接点击「校对此票 →」
+                拖入发票原件，解析完成后可打开详情校对。
               </div>
             </div>
           ) : (
@@ -680,7 +690,7 @@ export default function UploadPage() {
 
                   {/* 4-Stage Pipeline Bars */}
                   <div className={styles.stageSteps}>
-                    {STEP_LABELS.map((label, idx) => {
+                    {(['OFD', 'XML', 'ZIP'].includes(item.ext) ? ['上传原件', '读取字段', '核对字段', '查重入库'] : STEP_LABELS).map((label, idx) => {
                       const stepNum = (idx + 1) as 1 | 2 | 3 | 4;
                       let barCls = '';
                       let lblCls = '';
