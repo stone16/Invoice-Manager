@@ -82,7 +82,7 @@
 | `POST /{id}/items`、`DELETE /{id}/items/{invoice_id}`、`PUT /{id}/items/order` | `backend/app/routers/reimbursement_sets.py:422`、`450`、`485` | `frontend/src/pages/InvoiceListPage.tsx:348`、`frontend/src/pages/UploadPage.tsx:263`、`frontend/src/pages/ReimbursementSetsPage.tsx:237`、`258` | 编辑 |
 | `DELETE /api/reimbursement-sets/{id}` | `backend/app/routers/reimbursement_sets.py:394` | `frontend/src/pages/ReimbursementSetsPage.tsx:222` | 删除 |
 | `GET /{id}/export/excel`、`/pdf`、`/zip` | `backend/app/routers/reimbursement_sets.py:526`、`548`、`570` | axios blob 下载：`frontend/src/services/api.ts:414-428`、`frontend/src/pages/ReimbursementSetsPage.tsx:272` | 导出 |
-| `GET /api/settings/llm/status` | `backend/app/routers/settings.py:253` | 设置弹窗 | 引擎状态（响应不含 API Key：`backend/app/routers/settings.py:203-229`） |
+| `GET /api/settings/llm/status` | `backend/app/routers/settings.py:253` | 设置弹窗 | 引擎状态（没有单独的 API Key 字段，但当前会返回配置中的 URL，见 `backend/app/routers/settings.py:263-280`） |
 | `GET /api/settings/models` | `backend/app/routers/settings.py:623` | 设置弹窗 | 引擎状态 |
 | `POST /api/settings/llm/configure` | `backend/app/routers/settings.py:304` | `frontend/src/components/LLMConfigModal.tsx:240` | 引擎配置 |
 | `POST /api/settings/llm/disable` | `backend/app/routers/settings.py:379` | `frontend/src/components/LLMConfigModal.tsx:216` | 引擎配置 |
@@ -165,7 +165,7 @@ docker compose -f docker-compose.yml -f compose.auth-dev.yml config --format jso
 | 删除（单张、批量、报销集） | ✅ | ✅ | ❌ | 编辑权已经能把任意字段改成任意值，单独收紧删除收益很低；兜底靠全量审计和备份 |
 | 演示数据写入与清理 | ✅ | ❌ | ❌ | 演示数据写进共享账本会影响所有人 |
 | 识别引擎配置与连通测试 | ✅ | ❌ | ❌ | 会写入共享 API Key，或用已存 Key 发起外呼。开启前后的差异见下表 |
-| 引擎状态与模型列表 | ✅ | ✅ | ✅ | 响应不含 API Key；界面需要它来显示当前引擎 |
+| 引擎状态与模型列表 | ✅ | ✅ | ✅ | 开启登录后，只读和记账员只需看到引擎、模型与配置状态；状态响应省略 `active_base_url` 和每个提供商的 `base_url`，避免 URL 中夹带凭据 |
 | 用户治理（建号、改角色、禁用与启用、重置本地密码） | ✅ | ❌ | ❌ | 经过 2.4 的治理事务，始终保留至少一名启用的本地管理员 |
 | 自己的账号（登出、改本地密码） | ✅ | ✅ | ✅ | 改密码时吊销自己的其他会话 |
 | 自动化与凭据 | 按账号角色 | 按账号角色 | 按账号角色 | 脚本用 `POST /api/auth/login` 换取会话 Cookie，权限等于该账号；一期**不提供**个人 API token。宿主机层（`docker exec`、数据库、`/data/.env`）不在应用 RBAC 之内 |
@@ -292,7 +292,7 @@ docker compose exec app python -m app.cli bootstrap-admin <用户名>
 2. **隔离 upstream**：维护期间应用只发布在代理不指向的回环端口 `127.0.0.1:15999:18080`，即使代理路由被误开，也转发不到维护中的进程。期间任何一次启动或 `docker compose restart app`，代理入口都保持关闭。只有受信运维能访问：在宿主机上直接访问，或经 SSH 隧道（`ssh -L 15999:127.0.0.1:15999 <宿主机>`）访问。
 3. **最后才恢复代理**：新版本已开启登录、旧会话已清空、边界验证通过之后，才把端口改回代理指向的 `127.0.0.1:15173:18080`（代理在同一个 compose 网络里时保持不发布端口），然后重新打开代理路由。
 
-流程里不要求任何没有先备份的删除或改写。
+维护期间需要登录时，受信运维在宿主机配置**独立的临时 HTTPS 监听**，只绑定空闲回环地址和端口（例如 `127.0.0.1:19443`），使用公开域名的有效证书，将请求转发到 `127.0.0.1:15999`。公开路由继续返回维护页或保持关闭。在宿主机用 `curl --noproxy '*' --connect-to '<公开域名>:443:127.0.0.1:19443'` 请求原来的 `https://<公开域名>/api/…`（示例假设标准 HTTPS 端口），保留原域名的证书校验、Origin 和 Secure Cookie 语义。登录及后续写请求带上 `X-Requested-With: invoice-manager`，Origin 使用配置的 HTTPS origin；管理员和只读账号分别使用独立的内存 Cookie 会话（例如在同一 curl 进程中使用内存 cookie engine）。维护验证结束即登出、清除客户端会话、撤下临时监听。
 
 **升级并开启登录**：
 
@@ -301,8 +301,8 @@ docker compose exec app python -m app.cli bootstrap-admin <用户名>
 3. 备份：`docker compose exec db pg_dump -U postgres -Fc invoice_db > invoice_db_before_auth.dump`，并复制 `/data` 卷（里面是 `.env`）。
 4. 换新镜像，端口改为 `127.0.0.1:15999:18080`，配置好 `PUBLIC_BASE_URL` 后启动。此时还没开启登录，只有受信运维能连上。
 5. 执行 `bootstrap-admin`，然后 `docker compose restart app`（让 2.3 的 CORS 设置生效）。
-6. **边界验证**（在宿主机上对 `http://localhost:15999` 执行）：匿名访问 `/api/invoices` 返回 401，`/api/health` 返回 200；只读账号上传返回 403；`Origin` 为同主机其他端口的写请求返回 403；从 `localhost:3000` 发起的预检响应没有 `Access-Control-Allow-Credentials`。同时从另一台机器确认代理入口仍拿不到应用的响应。
-7. 按入口控制第 3 步：端口改回 `127.0.0.1:15173:18080` 并重启 `app`，再打开代理路由。从另一台机器确认：直连 `http://<主机>:15173` 连接失败，`https://<域名>/api/health` 返回 200，匿名访问 `https://<域名>/api/invoices` 返回 401。
+6. **边界验证**：在宿主机上通过 `http://localhost:15999` 匿名访问 `/api/invoices` 返回 401，`/api/health` 返回 200；通过维护 HTTPS 入口以管理员身份创建临时只读验收账号（恢复后可使用已核对角色的专用验收账号），以该账号独立登录，先读账本确认 200，再上传确认 403；管理员禁用本次新建的验收账号；在维护 HTTPS 入口验证 `Origin` 为同主机其他端口的写请求返回 403；从 `localhost:3000` 发起的预检响应没有 `Access-Control-Allow-Credentials`。同时从另一台机器确认代理入口仍拿不到应用的响应。
+7. 按入口控制第 3 步：端口改回 `127.0.0.1:15173:18080`，执行 `docker compose up -d --no-deps --force-recreate app` 并用 `docker compose port app 18080` 确认发布在预期回环端口后，再打开代理路由。从另一台机器确认：直连 `http://<主机>:15173` 连接失败，`https://<域名>/api/health` 返回 200，匿名访问 `https://<域名>/api/invoices` 返回 401。
 
 **回滚到旧镜像**：
 
@@ -313,11 +313,11 @@ docker compose exec app python -m app.cli bootstrap-admin <用户名>
 
 **从回滚状态回升，或从备份恢复数据库之后启动**：
 
-1. 确认代理路由是关闭的（从备份恢复的场景，先按入口控制第 1 步关闭），再 `docker compose stop app`。需要恢复数据库时在这一步恢复。
+1. 确认代理路由是关闭的（从备份恢复的场景，先按入口控制第 1 步关闭），再 `docker compose stop app`。如需用备份覆盖现库，先将停写后的现库单独备份到全新的归档文件（沿用升级第 3 步的 `pg_dump -Fc`，另取唯一文件名）；确认导出成功并用 `pg_restore --list` 检查归档目录；保留该归档及原恢复源，再执行恢复。这样能找回回滚期间写入的数据。
 2. 换新镜像，端口改为 `127.0.0.1:15999:18080` 后启动。
 3. 备份：`docker compose exec db pg_dump -U postgres -Fc invoice_db > invoice_db_before_reopen.dump`。
 4. `docker compose exec db psql -U postgres -d invoice_db -c 'DELETE FROM user_sessions;'`：回滚期间系统处于匿名状态，恢复出来的库里也可能留有旧会话，一律作废。会话只是登录凭据，不是业务数据。
-5. 恢复出来的库如果没有 `auth_state`（例如开启登录之前的备份），先按升级第 5 步执行 `bootstrap-admin` 并重启。然后重做升级第 6 步的边界验证，并在用户管理页核对账号与角色。
+5. 恢复出来的库如果没有 `auth_state`（例如开启登录之前的备份），先按升级第 5 步执行 `bootstrap-admin` 并重启。然后重做升级第 6 步的边界验证，并经维护 HTTPS 入口以管理员会话查询用户列表，核对账号、角色及启用状态。
 6. 全部通过后，按升级第 7 步恢复代理。
 
 **最大影响面**：认证错误可能导致所有人无法访问（用 CLI 或回滚恢复），或者权限判断错误导致越权写入（靠全量审计定位、靠备份恢复）。一期不改动任何现有数据。
@@ -355,6 +355,7 @@ docker compose exec app python -m app.cli bootstrap-admin <用户名>
 - [ ] **PostgreSQL**：用两个连接、独立事务，确认治理事务已持有治理锁且锁操作者行的语句已被阻塞，再让持锁的自行改密事务删除旧会话并提交；另测会话在等行锁时从有效变为过期后才释放锁。两例均须在获锁后的新查询拒绝治理，返回 401，目标账号不变。另测其他管理员先重置密码时旧会话被拒，以及治理先锁住操作者行时改密等它提交后才执行。
 - [ ] `https://` 下签发的 Cookie 带 `Secure; HttpOnly; SameSite=Lax`
 - [ ] 每个写端点都产生一条带 `user_id` 的审计记录；引擎配置的审计里没有 API Key
+- [ ] 配置含合成凭据的引擎 URL 后，以记账员和只读会话读取引擎状态，验证响应没有配置 URL 字段或合成凭据，仍能显示引擎和模型
 - [ ] 用户名不存在和密码错误返回相同的错误文案；超过限流返回 429
 - [ ] 过期会话返回 401；数据库里查不到明文会话令牌；任何响应都不包含 `password_hash`
 - [ ] 用户治理端点和 `reset-admin` 各进入 `governance_tx` 恰好一次
