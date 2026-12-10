@@ -126,3 +126,16 @@ def test_finder_metadata_is_ignored_but_still_validated_and_charged():
         list(iter_invoices("batch.zip", archive(entries), Budget(max_files=3)))
     with pytest.raises(InvalidInput, match="Unsafe archive path"):
         list(iter_invoices("batch.zip", archive(entries + [("__MACOSX/../._x", b"x")]), Budget()))
+
+
+def test_ofd_reference_budget_bounds_repeated_traversal():
+    payload = archive([
+        ("OFD.xml", b"<OFD><DocBody>" + b"<DocRoot>Document.xml</DocRoot>" * 3 + b"</DocBody></OFD>"),
+        ("Document.xml", b"<Document><Attachments>Files.xml</Attachments></Document>"),
+        ("Files.xml", b"<Attachments><Attachment><FileLoc>data.xml</FileLoc></Attachment></Attachments>"),
+        ("data.xml", XML),
+    ])
+    with pytest.raises(InvalidInput, match="OFD reference limit"):
+        list(iter_invoices("invoice.ofd", payload, Budget(max_files=6)))
+    [invoice] = list(iter_invoices("invoice.ofd", payload, Budget(max_files=9)))
+    assert invoice.fields["seller_name"] == "Synthetic seller"

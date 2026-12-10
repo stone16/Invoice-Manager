@@ -1,6 +1,7 @@
 """Rasterize PDF originals into A4 JPEG pages and write bounded PDF volumes."""
 
 from contextlib import closing
+from math import isfinite
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
@@ -29,6 +30,8 @@ def _pdf_images(path, max_width, max_height):
             with _PDFIUM_LOCK:
                 with closing(doc[index]) as page:
                     width, height = page.get_size()
+                    if not all(isfinite(size) and size > 0 for size in (width, height)):
+                        raise CorruptSourceFileError("Invalid PDF page dimensions")
                     target = max(max_width, max_height)
                     scale = _bounded_render_scale(width, height, target / max(width, height))
                     with closing(page.render(scale=scale)) as bitmap:

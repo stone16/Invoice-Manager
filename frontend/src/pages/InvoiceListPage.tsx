@@ -411,7 +411,11 @@ export default function InvoiceListPage() {
     }
     try {
       const resp = await uploadInvoices(files);
-      const ok = resp.filter((r) => r.status === 'success').length;
+      const rejected = resp.filter((r) => r.status !== 'success');
+      const ok = resp.length - rejected.length;
+      if (rejected.length > 0) {
+        message.error(rejected.length === 1 ? rejected[0].message : `${rejected.length} 个文件上传失败：${rejected[0].message}`);
+      }
       if (ok > 0) {
         message.success(`已上传 ${ok} 个文件，后台正在自动解析`);
         await fetchWorkbench();

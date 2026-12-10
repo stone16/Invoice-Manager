@@ -149,3 +149,16 @@ def test_merge_decompression_bomb_and_page_load_failure_raise_corrupt_source(mon
     with pytest.raises(CorruptSourceFileError) as exc_page:
         merge_sources_to_pdf([MergeSource(data=b"%PDF-1.4 broken", file_type="pdf", file_name="tree.pdf")])
     assert exc_page.value.index == 0
+
+
+def test_print_volume_reports_pdf_with_empty_visible_page(tmp_path):
+    from invoice_core.export.layout import write_print_volumes
+
+    source = tmp_path / "empty-visible-page.pdf"
+    with pdfium.PdfDocument.new() as doc:
+        page = doc.new_page(300, 400)
+        page.set_cropbox(500, 500, 600, 600)
+        page.close()
+        doc.save(source)
+    assert write_print_volumes([(3, source)], tmp_path, layout=1, dpi=200, max_pages=10) == [3]
+    assert list(tmp_path.glob("*.pdf")) == [source]

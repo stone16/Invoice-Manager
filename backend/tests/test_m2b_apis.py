@@ -185,6 +185,16 @@ def test_upload_archive_rejects_unsafe_members_and_groups_digital_formats(test_e
     download = client.get(f"/api/invoices/{accepted['id']}/file?inline=true")
     assert download.content == xml and download.headers["content-disposition"].startswith("attachment;")
 
+    second_number = "0" * 19 + "2"
+    unrelated = xml.replace(number.encode(), second_number.encode())
+    mixed = client.post("/api/invoices/upload", files=[
+        ("files", ("mixed.zip", zipped([("duplicate.xml", xml), ("unrelated.xml", unrelated)]))),
+    ]).json()[0]
+    duplicate_id, unrelated_id = mixed["invoice_ids"]
+    assert mixed["duplicate_warning"]
+    assert mixed["duplicate_warnings"] == {str(duplicate_id): mixed["duplicate_warning"]}
+    assert str(unrelated_id) not in mixed["duplicate_warnings"]
+
 
 def _seed_sample_invoices(SessionLocal) -> list[int]:
     pdf_bytes = _make_text_pdf_for_bbox()

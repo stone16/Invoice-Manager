@@ -87,6 +87,7 @@ async def upload_invoices(
     budget = Budget(max_file_bytes=settings.max_file_size)
     allowed = frozenset(settings.allowed_extensions)
     batch_formats: dict[str, dict[str, int]] = {}
+    batch_warnings: dict[int, str] = {}
 
     for file in files:
         name = file.filename or "unknown"
@@ -117,7 +118,6 @@ async def upload_invoices(
             continue
 
         ids = []
-        warnings = []
         for source in sources:
             member_name = source.name[:255]
             number = digital_number(source.fields)
@@ -138,8 +138,6 @@ async def upload_invoices(
                 batch_seen_numbers=batch_seen_numbers,
                 current_file_name=member_name,
             )
-            if duplicate_warning:
-                warnings.append(duplicate_warning)
             invoice = Invoice(
                 file_name=member_name, file_type=source.format,
                 file_data=source.data, status=InvoiceStatus.UPLOADED,
@@ -147,6 +145,8 @@ async def upload_invoices(
             db.add(invoice)
             await db.flush()
             ids.append(invoice.id)
+            if duplicate_warning:
+                batch_warnings[invoice.id] = duplicate_warning
             invoice_ids_to_process.append(invoice.id)
             formats.setdefault(source.format, invoice.id)
 
@@ -163,7 +163,8 @@ async def upload_invoices(
         results.append(UploadResponse(
             id=ids[0], file_name=name, status="success",
             message="上传成功，等待解析",
-            duplicate_warning=warnings[0] if warnings else None,
+            duplicate_warning=batch_warnings.get(ids[0]),
+            duplicate_warnings={id_: batch_warnings[id_] for id_ in ids if id_ in batch_warnings} if ext == "zip" else None,
             invoice_ids=ids if ext == "zip" else None,
         ))
 

@@ -245,6 +245,7 @@ export default function UploadPage() {
 
             const ids = res.invoice_ids || [res.id];
             ids.forEach((id, index) => {
+              const warning = res.invoice_ids ? res.duplicate_warnings?.[id] : res.duplicate_warning;
               const uid = index === 0 ? item.uid : `${item.uid}_${id}`;
               if (item.ownerPreset?.trim()) {
                 void patchInvoice(id, { owner: item.ownerPreset.trim() }).catch(() => {});
@@ -258,9 +259,9 @@ export default function UploadPage() {
                 invoiceId: id,
                 stage: 2 as const,
                 state: 'running' as const,
-                duplicateWarning: res.duplicate_warning,
-                summary: res.duplicate_warning
-                  ? `上传完成（${res.duplicate_warning}），正在解析字段...`
+                duplicateWarning: warning,
+                summary: warning
+                  ? `上传完成（${warning}），正在解析字段...`
                   : '上传完成，正在解析字段...',
               };
               const fileName = ids.length > 1 ? `${item.fileName} · ${index + 1}/${ids.length}` : item.fileName;
@@ -269,7 +270,7 @@ export default function UploadPage() {
               } else {
                 setQueue((prev) => [...prev, { ...item, ...update, uid, fileName, file: undefined }]);
               }
-              startPollingInvoice(uid, id, res.duplicate_warning);
+              startPollingInvoice(uid, id, warning);
             });
           });
 

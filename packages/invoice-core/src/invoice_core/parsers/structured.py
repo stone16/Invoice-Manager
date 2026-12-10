@@ -218,7 +218,13 @@ def _ofd_fields(data, budget, depth):
             raise InvalidInput("OFD reference limit exceeded")
         documents[key] = root.tag, locations
 
+    remaining_references = budget.max_files
+
     def resolve(base, location):
+        nonlocal remaining_references
+        remaining_references -= 1
+        if remaining_references < 0:
+            raise InvalidInput("OFD reference limit exceeded")
         if not location:
             raise InvalidInput("Empty OFD reference")
         if location.startswith("/"):
