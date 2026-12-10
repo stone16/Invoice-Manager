@@ -146,6 +146,15 @@ def run_app(monkeypatch):
     monkeypatch.setattr(main, "init_db", AsyncMock())
     monkeypatch.setattr(main, "async_session_maker", MagicMock())
     monkeypatch.setattr(main, "auth_enabled", AsyncMock(return_value=False))
+    db = main.async_session_maker.return_value.__aenter__.return_value
+    db.begin = MagicMock()
+    db.scalar.return_value = None
+
+    async def override_db():
+        async with main.async_session_maker() as db:
+            yield db
+
+    monkeypatch.setitem(main.app.dependency_overrides, main.auth.get_db, override_db)
 
     def configure(settings, handler):
         monkeypatch.setattr(main, "get_settings", lambda: settings)
@@ -220,6 +229,7 @@ def test_startup_fetches_and_validates_public_discovery_only(run_app, caplog, fa
         assert client.get("/openapi.json").status_code == 200
         assert client.get("/api/auth/oidc/login").status_code == 404
         assert client.get("/api/auth/oidc/callback").status_code == 404
+        assert (main.app.state.oidc_provider is not None) == (failure is None)
     assert requests == [SPLIT_DISCOVERY]
     assert ("OIDC unavailable" in caplog.text) == (failure is not None)
     assert "synthetic-only" not in caplog.text

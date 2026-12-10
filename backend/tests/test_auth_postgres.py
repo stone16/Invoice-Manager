@@ -207,7 +207,10 @@ WRITE = {
     ("DELETE", "/api/reimbursement-sets/{set_id}/items/{invoice_id}"),
     ("PUT", "/api/reimbursement-sets/{set_id}/items/order"),
 }
-PUBLIC = {("GET", "/api/health"), ("GET", "/api/auth/state"), ("POST", "/api/auth/login")}
+PUBLIC = {
+    ("GET", "/api/health"), ("GET", "/api/auth/state"), ("POST", "/api/auth/login"),
+    ("GET", "/api/auth/oidc/login"), ("GET", "/api/auth/oidc/callback"),
+}
 SELF = {("POST", "/api/auth/logout"), ("POST", "/api/auth/password")}
 
 
@@ -241,6 +244,8 @@ async def test_route_inventory_and_authorization_matrix(env, monkeypatch):
         ("GET", "/api/health"): 200,
         ("GET", "/api/auth/state"): 200,
         ("POST", "/api/auth/login"): 401,  # invalid credentials, no session-required marker
+        ("GET", "/api/auth/oidc/login"): 404,
+        ("GET", "/api/auth/oidc/callback"): 404,
     }
     for key in routes:
         method, path = key

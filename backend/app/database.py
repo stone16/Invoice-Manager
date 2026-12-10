@@ -61,6 +61,7 @@ def _ensure_invoice_columns_sync(sync_conn) -> None:
 async def init_db(target_engine=None) -> None:
     """Create missing tables and idempotently migrate new nullable columns."""
     from app.models import invoice as _invoice  # noqa: F401
+    from app.models import oidc as _oidc  # noqa: F401
     from app.models import reimbursement_set as _reimbursement_set  # noqa: F401
 
     from app.models import user as _user  # noqa: F401

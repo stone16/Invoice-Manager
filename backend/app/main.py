@@ -8,10 +8,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import MutableHeaders
 from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy import delete
 
 from app.config import get_settings
 from app.database import async_session_maker, init_db
-from app.routers import auth, health, invoices, reimbursement_sets, settings as settings_router, users
+from app.models.oidc import OidcLoginAttempt
+from app.routers import auth, health, invoices, oidc, reimbursement_sets, settings as settings_router, users
 from app.rate_limit import limiter
 
 from app.services.auth_service import auth_enabled, enforce_policy, public_origin, requires
@@ -73,9 +75,11 @@ class AccessMiddleware:
 
 app.state.login_on_startup = False
 app.add_middleware(AccessMiddleware)
+app.state.oidc_provider = None
 
 # Include routers
 app.include_router(auth.router, prefix="/api/auth", tags=["Authentication"])
+app.include_router(oidc.router, prefix=oidc.PREFIX, tags=["Authentication"])
 app.include_router(users.router, prefix="/api/users", tags=["Users"])
 app.include_router(health.router, prefix="/api", tags=["Health"])
 app.include_router(invoices.router, prefix="/api/invoices", tags=["Invoices"])
@@ -89,6 +93,10 @@ app.include_router(settings_router.router, prefix="/api/settings", tags=["Settin
 
 @app.on_event("startup")
 async def startup():
+    access_log = logging.getLogger("uvicorn.access")
+    access_log.addFilter(oidc.callback_log_filter)
+    logging.getLogger("authlib").setLevel(logging.WARNING)
+    app.state.oidc_provider = None
     settings = get_settings()
     discovery_url = validate_oidc_settings(settings)
     await init_db()
@@ -96,9 +104,13 @@ async def startup():
         app.state.login_on_startup = await auth_enabled(db)
         if app.state.login_on_startup:
             public_origin()
+        if discovery_url is None:
+            await db.execute(delete(OidcLoginAttempt))
+            await db.commit()
     if discovery_url is not None:
         try:
-            await fetch_discovery(settings, discovery_url)
+            metadata = await fetch_discovery(settings, discovery_url)
+            app.state.oidc_provider = oidc.make_provider(settings, metadata)
         except OidcConfigError as exc:
             # A provider outage or invalid metadata must leave local access available.
             logger.warning("OIDC unavailable: %s", exc)
