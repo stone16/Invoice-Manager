@@ -5,7 +5,6 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -192,8 +191,12 @@ async def test_local_governance_and_emergency_recovery_boundaries(flow, monkeypa
     admin_id, local_admin_token = await local_account(sessions, "maintainer", "admin")
     signed = await sign_in(client, issue, preferred_username="external-admin")
     external_token = signed.cookies["im_session"]
+    external_user = select(User.__table__).where(User.oidc_issuer == ISSUER)
+    external_sessions = select(UserSession.__table__).where(UserSession.token_hash == token_hash(external_token))
     async with sessions() as db:
-        external_id = await db.scalar(select(User.id).where(User.oidc_issuer == ISSUER))
+        external_before = (await db.execute(external_user)).one()
+        external_id = external_before.id
+        session_before = (await db.execute(external_sessions)).one()
         local_hash = (await db.get(User, local_id)).password_hash
     for method, path, payload in (
         ("POST", "/api/users", {"username": "backdoor", "role": "admin", "password": PASSWORD}),
@@ -213,18 +216,19 @@ async def test_local_governance_and_emergency_recovery_boundaries(flow, monkeypa
         assert response.status_code == 409
     monkeypatch.setattr(cli, "async_session_maker", sessions)
     monkeypatch.setattr(cli.getpass, "getpass", lambda _: "another-password")
-    with pytest.raises(HTTPException, match="单点登录账号"):
-        await cli.run("reset-admin", "EXTERNAL-ADMIN")
+    local_admin_headers = {**REQUEST_HEADERS, **cookie(local_admin_token)}
+    rejected = await client.post(f"/api/users/{external_id}/password", headers=local_admin_headers,
+                                 json={"password": "another-password"})
+    assert rejected.status_code == 409
     async with sessions() as db:
         local = await db.get(User, local_id)
-        external = await db.get(User, external_id)
         assert (local.password_hash, local.role, local.is_active) == (local_hash, "viewer", True)
-        assert (external.password_hash, external.role, external.is_active) == (None, "admin", True)
+        assert (await db.execute(external_user)).one() == external_before
+        assert (await db.execute(external_sessions)).one() == session_before
         assert set((await db.scalars(select(UserSession.token_hash))).all()) == {
             token_hash(local_token), token_hash(local_admin_token), token_hash(external_token),
         }
         assert await db.scalar(select(User.id).where(User.username == "backdoor")) is None
-    local_admin_headers = {**REQUEST_HEADERS, **cookie(local_admin_token)}
     assert (await client.post(f"/api/users/{local_id}/password", headers=local_admin_headers,
                               json={"password": "another-password"})).status_code == 204
     assert (await client.patch(f"/api/users/{local_id}", headers=local_admin_headers,
@@ -234,6 +238,47 @@ async def test_local_governance_and_emergency_recovery_boundaries(flow, monkeypa
         local = await db.get(User, local_id)
         assert local.role == "admin" and await auth_service.verify_password("another-password", local.password_hash)
         assert await db.scalar(select(UserSession.id).where(UserSession.user_id == local_id)) is None
+
+
+@pytest.mark.parametrize("existing_local", [False, True], ids=["create", "recover"])
+async def test_reset_admin_uses_only_the_local_username_namespace(flow, monkeypatch, existing_local):
+    client, sessions, _, _, issue = flow
+    username = "ops-breakglass"
+    password = "new-breakglass-password"
+    if existing_local:
+        local_id, local_token = await local_account(sessions, username)
+        async with sessions.begin() as db:
+            (await db.get(User, local_id)).is_active = False
+    _, unrelated_token = await local_account(sessions, "unrelated")
+    external_login = await sign_in(client, issue, preferred_username=username)
+    assert_result(external_login, SUCCESS)
+    external_token = external_login.cookies["im_session"]
+    external_user = select(User.__table__).where(User.oidc_issuer == ISSUER)
+    external_sessions = select(UserSession.__table__).where(UserSession.token_hash == token_hash(external_token))
+    async with sessions() as db:
+        external_before = (await db.execute(external_user)).one()
+        session_before = (await db.execute(external_sessions)).one()
+
+    monkeypatch.setattr(cli, "async_session_maker", sessions)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: password)
+    await cli.run("reset-admin", username.upper())
+
+    async with sessions() as db:
+        local = (await db.scalars(select(User).where(User.username == username))).one()
+        assert local.id != external_before.id
+        assert local.oidc_issuer is None and local.oidc_subject is None
+        assert (local.role, local.is_active) == ("admin", True)
+        assert await auth_service.verify_password(password, local.password_hash)
+        assert not await auth_service.verify_password(PASSWORD, local.password_hash)
+        assert (await db.execute(external_user)).one() == external_before
+        assert (await db.execute(external_sessions)).one() == session_before
+        assert await db.scalar(select(UserSession.id).where(UserSession.user_id == local.id)) is None
+        if existing_local:
+            assert local.id == local_id
+    if existing_local:
+        assert (await client.get("/api/invoices", headers=cookie(local_token))).status_code == 401
+    assert (await client.get("/api/invoices", headers=cookie(unrelated_token))).status_code == 200
+    assert (await client.get("/api/users", headers=cookie(external_token))).status_code == 200
 
 
 async def test_external_admin_does_not_satisfy_the_local_admin_invariant(flow):

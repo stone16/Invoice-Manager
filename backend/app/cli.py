@@ -6,7 +6,7 @@ import getpass
 import warnings
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,10 +41,6 @@ async def reset_admin(db: AsyncSession, username: str, password_hash: str) -> No
             User.username == username, User.oidc_issuer.is_(None),
         ).with_for_update())
         if user is None:
-            if await db.scalar(select(User.id).where(
-                User.oidc_issuer.is_not(None), func.lower(User.display_name) == username,
-            ).limit(1)):
-                raise HTTPException(409, "单点登录账号不能通过 reset-admin 恢复")
             user = User(username=username, role="admin", password_hash=password_hash)
             db.add(user)
             await db.flush()
