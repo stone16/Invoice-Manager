@@ -643,3 +643,30 @@ async def test_governance_entry_points_share_one_lock(env, monkeypatch):
     async with sessions() as db:
         await cli.reset_admin(db, "recovered", await hash_password(PASSWORD))
     assert len(calls) == 4
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_reimbursement_exports_start_with_their_own_snapshot(env, enabled):
+    client, sessions, _ = env
+    from app.models.invoice import Invoice
+
+    # Seed against the normal application and exercise the committed exporter SQL
+    # with both the legacy anonymous path and an authenticated read-only session.
+    seeded = await client.post("/api/invoices/demo-seed")
+    assert seeded.status_code == 200
+    async with sessions() as db:
+        invoice_id = await db.scalar(select(Invoice.id).where(Invoice.demo_fixture_id == "demo-yunsan-cloud"))
+        assert invoice_id
+    created = await client.post("/api/reimbursement-sets", json={"name": "Synthetic export", "invoice_ids": [invoice_id]})
+    assert created.status_code == 201
+    set_id = created.json()["id"]
+    token = None
+    if enabled:
+        async with sessions() as db:
+            db.add(AuthState(id=1))
+            await seed_session(db, "admin", "admin")
+            _, token = await seed_session(db, "viewer", "viewer")
+
+    for format, signature in (("excel", b"PK"), ("pdf", b"%PDF-"), ("zip", b"PK")):
+        response = await client.get(f"/api/reimbursement-sets/{set_id}/export/{format}", headers=cookie(token))
+        assert response.status_code == 200
+        assert response.content.startswith(signature)

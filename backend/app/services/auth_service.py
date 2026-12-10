@@ -181,29 +181,32 @@ async def enforce_policy(request: Request, db: AsyncSession = Depends(get_db)) -
     # Leave health independent and keep the SPA shell and public assets available.
     if policy == "anonymous" and route_path in ("/api/health", "/", "/{full_path:path}"):
         return
-    enabled = await auth_enabled(db)
-    request.state.auth_enabled = enabled
-    request.state.actor = None
     request.state.policy_db = db
-    if not enabled:
-        return
-    if policy not in ("anonymous", *ROLE_LEVEL):
-        raise forbidden()
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
-        origin = request.headers.get("Origin")
-        if (
-            request.headers.getlist("X-Requested-With") != ["invoice-manager"]
-            or (origin is not None and request.headers.getlist("Origin") != [public_origin()])
-        ):
-            raise HTTPException(403, "请求来源未通过验证")
-    token_hash = session_hash(request)
-    if token_hash and (policy != "anonymous" or route_path == "/api/auth/state"):
-        actor = (await db.execute(session_query(db, token_hash))).one_or_none()
-        if actor is not None and actor.is_active:
-            request.state.actor = actor
-    if policy != "anonymous":
-        actor = request.state.actor
-        if actor is None:
-            raise session_required()
-        if ROLE_LEVEL[actor.role] < ROLE_LEVEL[policy]:
+    request.state.actor = None
+    # End the authorization read before handlers open their own transactions.
+    # In particular, reimbursement exports set REPEATABLE READ before their first query.
+    async with db.begin():
+        enabled = await auth_enabled(db)
+        request.state.auth_enabled = enabled
+        if not enabled:
+            return
+        if policy not in ("anonymous", *ROLE_LEVEL):
             raise forbidden()
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("Origin")
+            if (
+                request.headers.getlist("X-Requested-With") != ["invoice-manager"]
+                or (origin is not None and request.headers.getlist("Origin") != [public_origin()])
+            ):
+                raise HTTPException(403, "请求来源未通过验证")
+        token_hash = session_hash(request)
+        if token_hash and (policy != "anonymous" or route_path == "/api/auth/state"):
+            actor = (await db.execute(session_query(db, token_hash))).one_or_none()
+            if actor is not None and actor.is_active:
+                request.state.actor = actor
+        if policy != "anonymous":
+            actor = request.state.actor
+            if actor is None:
+                raise session_required()
+            if ROLE_LEVEL[actor.role] < ROLE_LEVEL[policy]:
+                raise forbidden()
