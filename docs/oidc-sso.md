@@ -18,8 +18,8 @@
 | # | 待拍板 | 建议 | 理由 |
 |---|--------|------|------|
 | 1 | 角色从哪来 | **IdP 组正向映射**，未命中即拒绝；应用里不能改 OIDC 账号的角色 | 人员进出由公司 IdP 统一管，应用不再维护第二份名单；缺组默认拒绝（2.6） |
-| 2 | IdP 侧停用多久生效 | 首发**不做**定期复查，OIDC 会话**绝对 12 小时**不续期，直接对接的 IdP 若在停用后立即拒发新授权且没有在途授权，这就是撤权上限；应用内停用立即生效 | OIDC 标准里没有通用的「账号已停用」推送信号。Keycloak 实测停用账号时不发登出通知（2.8） |
-| 3 | 是否首发做 IdP 登出通知（Back-Channel Logout）和「一起退出公司账号」 | 首发不做，作为第 4 步里默认关闭的可选开关 | 要求 IdP 能主动访问到应用，NAS 部署常常做不到；而且它是否覆盖账号停用取决于供应商（2.8） |
+| 2 | 公司停用多久生效 | 本站停用后下一次请求立即被拒；每张本站会话自签发起绝对 12 小时过期 | 公司变更到最后一次可用请求的时限取决于供应商和在途授权，见 2.8 |
+| 3 | 退出范围 | 首发只退出本站 | 公司登录态仍由公司管理。联合登出可在后续单独设计 |
 | 4 | 同邮箱的旧本地用户 | **不自动合并**，首发也不提供升级：SSO 首次登录建一个新的独立 OIDC 账号 | 邮箱不是稳定身份，按邮箱合并等于让 IdP 接管本地账号（1.3） |
 | 5 | 国内平台（飞书、钉钉、企业微信） | 首发**不适配**。没有经核实的桥接之前，继续用一期本地登录 | 读到的官方文档只有专有 OAuth 2.0 登录，没有标准 OIDC 证据（3.3） |
 | 6 | 生产入口何时打开 | 第 1–4 步只允许回环地址（`localhost`）使用 OIDC，第 5 步合并后才解除 | 账号治理和撤销路径没合并前，不能对外暴露登录入口（4.1） |
@@ -72,7 +72,7 @@ sequenceDiagram
     participant I as 公司 IdP
     U->>A: 点击「用公司账号登录」GET /api/auth/oidc/login
     A->>D: 写一次性登录尝试 state_hash、browser_hash、nonce、code_verifier，10 分钟过期
-    A-->>U: 302 到 IdP 授权页，Set-Cookie im_oidc（HttpOnly）
+    A-->>U: 302 到 IdP，写短期 HttpOnly、SameSite=Lax 绑定 Cookie（生产 Secure）
     U->>I: 授权请求 response_type=code、S256 摘要、state、nonce
     I-->>U: 公司登录页（密码和多因素验证由 IdP 负责）
     U->>I: 输入公司账号
@@ -98,27 +98,18 @@ sequenceDiagram
     Note over U,A: 之后每个请求只带 im_session，后端每次实时读取角色和停用状态
     U->>A: 点击「退出」POST /api/auth/logout
     A->>D: 删除本会话
-    opt 可选：一起退出公司账号（RP-initiated logout）
-        A-->>U: 302 到 IdP 的 end_session_endpoint
-        U->>I: IdP 结束自己的登录状态
-    end
-    opt 可选：IdP 主动通知（Back-Channel Logout）
-        I->>A: POST logout_token 到 /api/auth/oidc/backchannel-logout
-        A->>D: 验签后删除对应 (iss, sid) 或 (iss, sub) 的会话
-    end
+    Note over U,I: 首发退出只终止本站会话，公司登录态由 IdP 管理
 ```
 
 | 步骤 | 实际发生什么 |
 |------|-------------|
-| 1–3 | 后端生成 state、nonce、PKCE 原值（`code_verifier`）和一个浏览器绑定值。库里只存 state 和绑定值的 **SHA-256**，以及 nonce 和 `code_verifier`，10 分钟后过期。绑定值原文只放进 `im_oidc` Cookie（HttpOnly，`Path=/api/auth/oidc`）。然后 302 跳到 IdP，查询串里带 `code_challenge=<摘要>&code_challenge_method=S256`。 |
+| 1–3 | 后端生成 state、nonce、PKCE 原值（`code_verifier`）和一个浏览器绑定值。库里只存 state 和绑定值的 **SHA-256**，以及 nonce 和 `code_verifier`，10 分钟后过期。绑定值原文只放进 `im_oidc` Cookie（HttpOnly、SameSite=Lax、生产 Secure、有效期 10 分钟，`Path=/api/auth/oidc`）。然后 302 跳到 IdP，查询串里带 `code_challenge=<摘要>&code_challenge_method=S256`。 |
 | 4–7 | 全在 IdP 上发生：输密码、多因素验证、IdP 自己的会话。应用看不到用户的公司密码。 |
 | 8–10 | 回调先做一条 SQL：state 和浏览器绑定值都对上、且没过期，才删掉并取回这一行。别的浏览器、过期请求、重放的旧回调都消费不到，**也删不掉**合法用户正在进行的那次尝试（2.2）。 |
-| 11–13 | 后端直接请求 IdP 的 token 接口（不经过浏览器），出示 `code_verifier` 和 client secret。拿到 ID Token 后用 JWKS 验签，并逐项校验声明（2.3）。access token 用完即丢，不落库。 |
+| 11–13 | 后端直接请求 IdP 的 token 接口（不经过浏览器），出示 `code_verifier` 和 client secret；授权请求与换票请求使用同一预登记的固定 `redirect_uri`（从 `PUBLIC_BASE_URL` 推导，不接受请求覆盖）。拿到 ID Token 后用 JWKS 验签，并逐项校验声明（2.3）。access token 用完即丢，不落库。 |
 | 14–16 | 进入一期的治理事务：只按 `(iss, sub)` 找账号，再看 `groups`。组缺失、格式不对或一个都没命中，就删掉这个身份已有的全部会话，然后拒绝。这一步只有在 ID Token 已经验证通过时才会走到，伪造的回调吊销不了任何人（2.11）。 |
 | 17–19 | 首次准入就建号；已有绑定就把角色同步成这次的映射结果。再检查管理员有没有在应用里停用他，停用了就不写会话。最后签发和一期同形的 `im_session` Cookie，有效期绝对 12 小时。 |
 | 20–21 | 本地退出：删除应用自己的会话。IdP 的登录状态还在，所以再点 SSO 可能不用输密码就进来了，这是正常的。 |
-| 22–23 | 可选，默认关：退出时顺带把浏览器送到 IdP 的退出地址，结束公司账号的登录状态（2.8）。 |
-| 24–25 | 可选，默认关：IdP 结束会话时主动 POST 一张签名的登出令牌给应用，应用删掉对应会话。**这不等于账号停用通知**（2.8）。 |
 
 ### 1.3 首次登录、已有绑定和同邮箱的旧本地用户
 
@@ -136,15 +127,15 @@ sequenceDiagram
 
 | 动作 | 对应用会话的影响 | 对公司账号登录状态的影响 |
 |------|-----------------|------------------------|
-| 用户在应用里点「退出」 | 删除当前会话 | 不变（除非开了可选的 RP 登出） |
+| 用户在应用里点「退出」 | 删除当前会话 | 公司登录态不变 |
 | 管理员在应用里停用某个 OIDC 账号 | 同一事务里删除它的全部会话，下一次请求即 401 | 不变 |
-| IdP 把用户移出全部授权组 | 已有会话在 12 小时内自然过期；他下次 SSO 时被拒，同时删除他残余的会话 | 不变 |
-| IdP 停用或删除账号 | 已有会话最迟 12 小时后失效；他无法再次登录 | IdP 自己处理 |
-| IdP 管理员把用户「登出」（开了 Back-Channel 时） | 收到登出令牌后删除对应会话 | IdP 自己处理 |
+| IdP 移出授权组 | 收到已验签且反映新组的回调后，更新角色或撤销其全部会话 | 传播与再次授权由 IdP 决定 |
+| IdP 停用或删除账号 | 已签发的每张会话按自己的到期时间失效；紧急撤权需在本站停用 | 已有公司登录态能否再取新授权须按租户验证 |
+| IdP 管理员结束公司会话 | 首发不消费登出通知，本站会话仍按原期限处理 | 由 IdP 结束相应公司会话 |
 
 ### 1.5 边界
 
-- **包含**：单部署、单 IdP；授权码 + PKCE（S256）；首次准入建号；组映射三角色；服务端会话；本地退出；可选的 RP 登出和 Back-Channel Logout（默认关）。
+- **包含**：单部署、单 IdP；授权码 + PKCE（S256）；首次准入建号；组映射三角色；服务端会话；本站退出与停用。
 - **不包含**：见第 0 节「不包含」。特别说明三点：不做多租户；不做 SCIM，所以 IdP 的离职不会主动推给应用；不用 IdP 给的令牌访问任何额外 API，所以拿不到 ID Token 以外的组信息（Entra 组溢出、Google 组都受这一条限制，见 3.2）。
 
 ---
@@ -191,7 +182,7 @@ sequenceDiagram
 
 ### 2.4 全程 HTTPS，开发例外只限回环
 
-- **做法**：`PUBLIC_BASE_URL`（一期接口，依赖）是 `https://` 时，`OIDC_ISSUER` 以及 discovery 里的三个端点都必须是 `https://`，否则拒绝开启 OIDC。证书校验不能关，不提供 `verify=False` 一类配置。请求不跟随重定向，所以降级到 `http` 的 30x 会直接失败。只有 `PUBLIC_BASE_URL` 是回环地址的 `http://`（`localhost`、`127.0.0.1`、`[::1]`）时，才允许 `http` 的 IdP，且须显式选择本机开发。浏览器侧仅允许回环地址；容器内部仅允许开发配置指定的共网 Keycloak 服务及端口。生产校验覆盖发现地址、所有使用的端点（含可选退出端点）、回调和退出回跳，均须 HTTPS。
+- **做法**：`PUBLIC_BASE_URL`（一期接口，依赖）是 `https://` 时，`OIDC_ISSUER` 以及 discovery 里的三个端点都必须是 `https://`，否则拒绝开启 OIDC。证书校验不能关，不提供 `verify=False` 一类配置。请求不跟随重定向，所以降级到 `http` 的 30x 会直接失败。只有 `PUBLIC_BASE_URL` 是回环地址的 `http://`（`localhost`、`127.0.0.1`、`[::1]`）时，才允许 `http` 的 IdP，且须显式选择本机开发。浏览器侧仅允许回环地址；容器内部仅允许开发配置指定的共网 Keycloak 服务及端口。生产校验覆盖发现地址、所有使用的端点及固定登录回调，均须 HTTPS。
 - **为什么**：RFC 9700 §2.6 规定授权响应不得经未加密连接传输。授权码、Cookie 和 client secret 一旦在明文链路上出现，PKCE 和签名都救不回来。
 - **依据**（源码核对）：Authlib 只把调用方显式给出的 `verify`、`follow_redirects` 等参数透传给 httpx（`authlib/integrations/httpx_client/utils.py` 的 `HTTPX_CLIENT_KWARGS`）；httpx 0.26.0 的默认值是 `verify=True`、`follow_redirects=False`。实现时不传这两个参数，并用测试锁住。
 
@@ -215,7 +206,7 @@ sequenceDiagram
 - 组声明的名字由 `OIDC_GROUPS_CLAIM` 指定，默认 `groups`。
 - 值必须是**字符串数组**，与配置做逐字比较。多组命中取最高角色（管理员 > 记账员 > 只读）。
 - **错**（类型不是字符串数组，比如字符串、对象、混合数组）、**缺**（没有这个声明，比如 Entra 组溢出时只给 `_claim_names`）、**未命中**：一律算失去准入。拒绝登录；如果这个身份已有账号，在同一事务里删除它的全部会话；`is_active` 不变。
-- **变化**：应用只在登录时看到组。降级、移出组、换组都在下一次 SSO 登录时生效，最长等到当前会话过期（12 小时）。需要立刻生效时，管理员在应用里停用该账号。
+- **变化**：每个受保护请求读本站当前角色。回调拿到反映降权的新组后，旧 Cookie 的下一次写操作也按新角色判定；验证身份后缺组则在事务内清除全部旧会话。IdP 继续签发旧组时，本站无法观察这项变更。
 - **应用内不能改 OIDC 账号的角色**：接口返回 409，界面置灰并说明「角色由公司 IdP 的组决定」。否则下一次登录又会被组映射覆盖，管理员会以为改成功了。
 
 ### 2.7 服务端会话，浏览器只拿 HttpOnly Cookie
@@ -247,29 +238,15 @@ sequenceDiagram
 - `prompt=none` 静默重登：需要浏览器跳转，各家对已停用账号的返回也不统一（未核实）。
 - SCIM、OpenID Shared Signals / RISC：是另外的协议，不在范围内。Google 的 RISC 也明确不给 Workspace 用户发事件（官方文档）。
 
-**所以首发的有效选择是**：
+**上线承诺与验收**：本站仅保证每张会话从签发起 12 小时绝对过期，手工停用提交后新请求和在途回调都不能获得访问。公司变更可能尚未传播；已有公司浏览器登录态可能继续取得新授权；变更前签出的授权码可能随后兑换；每次获准回调都可能产生新的本站会话。供应商停用后的最后可用时刻没有统一保证。
 
-1. 应用内停用：立即；
-2. 失去组准入：下次 SSO 登录时立即，最长 12 小时；
-3. IdP 停用或删除：已发本站会话最多剩余 12 小时。端到端上限还须计入供应商停用传播和在途授权的有效窗口；部署前用已有公司登录态验收，无法测定时只承诺本站会话上限；
-4. 可选 Back-Channel Logout（第 4 步，默认关）：只覆盖「IdP 会话被结束」。对 Keycloak，管理员需要「停用 + 登出该用户」两步才能让应用立即失效。
-
-**两套验收**：
-
-| 场景 | 不开 Back-Channel（首发默认） | 开 Back-Channel |
-|------|------------------------------|----------------|
-| IdP 停用账号 | 已有会话在到期前仍可用（这是约定行为，写进运维文档）；到期后或再次登录时被拒。用改会话 `expires_at` 的方式验收，不靠干等 12 小时 | 同左。Keycloak 不发通知，**不能**要求「停用后立即 401」 |
-| IdP 管理员登出该用户 | 同上，等到期 | 数秒内收到 `logout_token`，对应会话被删，下一次请求 401 |
-| IdP 把用户移出组 | 下次 SSO 被拒，并删除残余会话 | 同左（移出组不触发通知，已实跑） |
-| 应用内停用 | 下一次请求即 401 | 同左 |
-
-**Back-Channel 的前提**：IdP 必须能主动访问应用的 `https://…/api/auth/oidc/backchannel-logout`。家里或内网 NAS 配云端 IdP 时通常做不到，这也是它默认关闭的原因之一。
+要求从公司变更时起在指定时限内撤权的部署，须按 K8–K10 分别验证已有 Cookie、原公司登录态发起的新授权、在途授权及最后获准会话的到期时间，记录供应商时限依据和实测结果；证据不足时保持 OIDC 关闭。首发既不请求公司登出，也不消费供应商推送。ID Token 仅在后端内存中校验，随回调处理结束释放，不入库、不回浏览器、不进日志。
 
 ### 2.9 管理员应急入口独立
 
 - 本地管理员（一期）是唯一的应急入口。OIDC 管理员组只给 OIDC 账号「管理员」角色，**不产生、不转换、不恢复任何本地账号**。
 - 一期不变量「至少一名启用的本地管理员」只统计本地账号，所以 IdP 配错、宕机、组被清空都不会让部署失去可恢复的管理员。
-- **建议加一条**：本地管理员账号的建号、改密、启停，只能由本地管理员会话或宿主机 CLI 执行，OIDC 管理员不能动。否则 IdP 组被人改了，就能间接拿到一个本地应急账号。
+- **应急渠道的权限边界**：按操作者的认证来源及操作涉及的账号判定。凡创建本地账号，或修改任何本地账号的角色、登录凭证、恢复方式、绑定、启停或删除，Web 仅允许已验证的本地管理员会话；CLI 仅允许受信宿主机操作员通过本机入口执行，禁止从 Web 间接调用。OIDC 管理员只能管理业务和其权限内的 OIDC 账号，不能先改本地普通账号密码再晋升它。所有单条、批量和恢复入口复用同一检查，事务内校验目标；CLI 重置只接受本地目标。
 - 应急恢复全在宿主机上做：设 `LOCAL_LOGIN_ENABLED=true`（一期方案里的开关）→ 重启 → `reset-admin`（一期接口，依赖）→ 本地登录修复 OIDC 配置。应用里不留隐藏后门。
 
 ### 2.10 client secret：只走部署环境变量，有启停和轮换步骤
@@ -284,7 +261,7 @@ sequenceDiagram
 
 | 风险 | 后果 | 对策 | 验收 |
 |------|------|------|------|
-| 身份已验证但缺组，旧会话没撤 | 离职或被移出组的人在会话到期前继续访问 | 回调在治理事务里先删这个身份的全部会话再拒绝；只有 ID Token 校验通过后才走到这一步，伪造回调撤不了别人 | 5.3 N9、N10 |
+| 身份已验证但缺组，旧会话没撤 | 离职或被移出组的人在会话到期前继续访问 | 回调在治理事务里先删这个身份的全部会话再拒绝；只有 ID Token 校验通过后才走到这一步，伪造回调撤不了别人 | 5.3 N11、N17 |
 | 停用和建会话不在同一个可靠事务 | 刚停用的人还拿到新会话 | 回调第 ③ 步和停用共用 `governance_tx`，重查 `is_active` 后再写会话 | 5.1 U13（PostgreSQL） |
 | 反向迁移或回滚后访问没隔离 | 旧版本不认识 OIDC 账号行；回滚期间的旧会话在回升后复活 | 不提供降级迁移，**禁止直接把镜像降到不含 OIDC 的版本**。回滚走：关入口 → 只绑回环 → 备份 → 恢复升级前的备份（会丢失之后的业务改动，需评估）→ `DELETE FROM user_sessions` → 边界验证 → 开放。回升同样先清空会话。只想停用 SSO 时，用同版本的 `OIDC_ENABLED=false`（2.10） | 5.2 K11 |
 | 容器端口没有只绑回环 | 开发用的 `http` 实例和数据库暴露到局域网，Cookie 和授权码可被嗅探 | 开发 compose 的 `backend` `18080`、`db` `5435`、`frontend` `15173` 默认发布在全部网卡上（`docker-compose.yml:12-13`、`36-37`、`58-59`）。**叠加文件直接写 `ports` 只会追加，原来的全网卡映射还在**（已实跑）；必须用 `ports: !override [...]` 替换。`scripts/dev.sh:222` 的 uvicorn 和 `frontend/vite.config.ts:18` 的 Vite 也监听 `0.0.0.0`，用这种方式复现时要另外限制 | 4.2 的 `docker compose config` 检查；5.2 K1 |
@@ -299,9 +276,9 @@ sequenceDiagram
 
 | 产品 | 官方文档里的观察 | 本项目建议 |
 |------|-----------------|-----------|
-| [GitLab](https://docs.gitlab.com/administration/auth/oidc/) | `uid_field` 不填时「`uid` uses the `sub` field」；提供 `pkce` 选项；`required_groups`、`admin_groups` 等用 `groups_attribute` 指定的声明，「GitLab checks these groups on each sign in」；用户离开管理员组后「they lose administrator access」。[OmniAuth 通用设置](https://docs.gitlab.com/integration/omniauth/)里的 `auto_link_user` 按邮箱自动关联已有账号，GitLab 自己说引导式关联「is more secure than `auto_link_user`, which links accounts on email match alone」 | 同样只按 `sub`（加 `iss`）认人；同样每次登录按组重算；**不提供**按邮箱自动关联。GitLab 文档没写组缺失时怎么处理、已有会话怎么办，我们不据此推断，自己定为「拒绝并删会话」 |
+| [GitLab](https://docs.gitlab.com/administration/auth/oidc/) | `uid_field` 不填时「`uid` uses the `sub` field」；提供 `pkce` 选项；`required_groups`、`admin_groups` 等用 `groups_attribute` 指定的声明，「GitLab checks these groups on each sign in」；用户离开管理员组后「they lose administrator access」。[OmniAuth 通用设置](https://docs.gitlab.com/integration/omniauth/)里的 `auto_link_user` 按邮箱自动关联已有账号，GitLab 自己说引导式关联「is more secure than `auto_link_user`, which links accounts on email match alone」 | 本站按签发方与主体共同认人；同样每次登录按组重算；**不提供**按邮箱自动关联。GitLab 对已验证身份缺组，本项目定为「拒绝并删会话」 |
 | [Grafana](https://grafana.com/docs/grafana/latest/setup-grafana/configure-access/configure-authentication/generic-oauth/) | 角色来自 `role_attribute_path`；找不到角色时默认给 `auto_assign_org_role`，`role_attribute_strict = true` 时拒绝；「By default, Grafana extracts user information from ID tokens without validating their cryptographic signatures」，要开 `validate_id_token` 并配 `jwk_set_url`；「Email is required for successful sign-up and login」 | 相当于固定 strict：没映射到角色就拒绝，没有默认角色；**永远验签**，没有关闭开关；不要求邮箱 |
-| [Outline](https://docs.getoutline.com/s/hosting/doc/oidc-8CPBm6uC0I) | 设了 `OIDC_ISSUER_URL` 就从 `/.well-known/openid-configuration` 自动配置；`OIDC_USERNAME_CLAIM` 默认 `preferred_username`；默认 scope 是 `openid profile email`；建议设 `OIDC_DISABLE_REDIRECT` 或 `OIDC_LOGOUT_URI`，否则用户「very difficult … to logout correctly」。文档没写怎么匹配用户、怎么映射组 | 同样只配 issuer、走 discovery；**不自动跳转 IdP**，登录页始终保留本地登录，方便应急；Outline 的账号匹配方式没有公开写明，我们不拿它作对照 |
+| [Outline](https://docs.getoutline.com/s/hosting/doc/oidc-8CPBm6uC0I) | 设了 `OIDC_ISSUER_URL` 就从 `/.well-known/openid-configuration` 自动配置；`OIDC_USERNAME_CLAIM` 默认 `preferred_username`；默认 scope 是 `openid profile email` | 同样只配 issuer、走 discovery；**不自动跳转 IdP**，登录页始终保留本地登录，方便应急；本站的账号关联遵循 1.3 |
 
 ### 2.13 当前库版本与 repo 固定栈
 
@@ -333,7 +310,6 @@ sequenceDiagram
 | `OIDC_ADMIN_GROUPS` / `OIDC_BOOKKEEPER_GROUPS` / `OIDC_VIEWER_GROUPS` | 空 | 完整的「组值 → 角色」映射，逗号分隔，逐字匹配；三组都空则不开启 |
 | `OIDC_ID_TOKEN_ALGS` | `RS256` | 只能从 `RS256/384/512`、`PS256/384/512`、`ES256/384/512`、`EdDSA` 中选；出现 `none` 或 `HS*` 时启动失败 |
 | `OIDC_DISCOVERY_URL` | 由 issuer 推出 | **仅限开发**：`PUBLIC_BASE_URL` 是回环 `http` 时才允许（4.2） |
-| `OIDC_RP_LOGOUT` / `OIDC_BACKCHANNEL_LOGOUT` | `false` / `false` | 第 4 步的可选能力 |
 
 **无论哪家 IdP 都不放宽的规则**：签名、`iss`、`aud`、`exp`、`nonce` 都要校验；组声明缺失、类型不对、溢出或未命中时默认拒绝；不按邮箱绑定；不调用 IdP 的其他 API 去补组信息。
 
@@ -346,12 +322,12 @@ sequenceDiagram
 | IdP | discovery | ID Token | UserInfo | `email_verified` | 来源 |
 |-----|-----------|----------|----------|------------------|------|
 | Keycloak 26.8.2 | 标准：`{issuer}/.well-known/openid-configuration`（已实跑，浏览器侧和容器侧都核对过） | 有；`iss`、`aud`、`azp`、`sub`、`sid`、`groups` 都在（已实跑） | discovery 里声明了；本文没有实际调用 | 有。按账号的「邮箱已验证」标志输出：合成账号设为 `false` 的那个拿到 `false`，其余拿到 `true`（已实跑） | [hostname 文档](https://www.keycloak.org/server/hostname)；实跑见第 6 节 |
-| authentik（文档版本 2026.11） | 每个应用一份：`/application/o/<slug>/.well-known/openid-configuration`。issuer 默认按应用区分，也可选全局一个 | 有（OAuth2/OpenID provider） | 本文未逐项核对：未核实 | 2025.10 之前 `email` scope 总是返回 `True`；2025.10 起默认 `False`，而且「does not itself deny access」 | [OAuth2 provider](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/)、[邮箱验证](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/verify-email-address/) |
+| authentik（文档版本 2026.11） | 默认按提供方设置 issuer 为 `https://host/application/o/<slug>/`，发现地址在此路径下，接入仍须检查实际元数据明示 S256。全局模式 issuer 为 `https://host/`，发现文档仍在应用路径。生产只按 issuer 推导发现地址，因此不接全局模式 | 有（OAuth2/OpenID provider） | `/application/o/userinfo/`（本站不调用） | 2025.10 之前 `email` scope 总是返回 `True`；2025.10 起默认 `False`，而且「does not itself deny access」 | [OAuth2 provider](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/)、[邮箱验证](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/verify-email-address/) |
 | Okta | 组织授权服务器：`https://{域名}/.well-known/openid-configuration`，issuer 是 `https://{域名}`；自定义授权服务器：`/oauth2/{id}/.well-known/openid-configuration`，生产环境需要 API Access Management 附加项 | 有 | `/userinfo` 返回所申请 scope 的全部声明 | 有，`email` scope 下：Okta 主邮箱已验证为 `true` | [授权服务器](https://developer.okta.com/docs/concepts/auth-servers/)、[OAuth/OIDC 概览](https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview/) |
-| Microsoft Entra ID | `https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration`。本站只接受一个逐字相等的 issuer，所以**要用租户专属地址**；用 `common` / `organizations` 时 issuer 能否逐字匹配：未核实，按设计会因不一致被拒 | 有；`sub` 按应用成对生成（pairwise），`oid` 跨应用唯一。用 `(iss, sub)` 即可 | 在 `graph.microsoft.com/oidc/userinfo`，要用 Graph 的 access token；微软建议直接读 ID Token | 读到的文档里**没有** `email_verified`；可选声明 `xms_edov` 表示「邮箱域名所有者已验证」，不是同一个意思。按本站规则不会存邮箱参考 | [OIDC 协议](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)、[ID Token 声明](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference)、[可选声明](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference)、[UserInfo](https://learn.microsoft.com/en-us/entra/identity-platform/userinfo) |
+| Microsoft Entra ID | `https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration`。租户专属元数据返回含租户 GUID 的固定 issuer，但本次读取未声明 S256；微软授权码流程支持 S256，本站严格发现门槛仍拒绝直连。`common`、`organizations` 的元数据返回含字面 `{tenantid}` 的 issuer 模板，与具体租户令牌的 `iss` 不逐字相等 | 有；`sub` 按应用成对生成（pairwise），`oid` 跨应用唯一。用 `(iss, sub)` 即可 | 在 `graph.microsoft.com/oidc/userinfo`，要用 Graph 的 access token；微软建议直接读 ID Token | 读到的文档里**没有** `email_verified`；可选声明 `xms_edov` 表示「邮箱域名所有者已验证」，不是同一个意思。按本站规则不会存邮箱参考 | [租户元数据](https://login.microsoftonline.com/microsoft.com/v2.0/.well-known/openid-configuration)、[授权码与 PKCE](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow)、[OIDC 协议](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)、[ID Token 声明](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference)、[可选声明](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference)、[UserInfo](https://learn.microsoft.com/en-us/entra/identity-platform/userinfo) |
 | Google（含 Workspace） | `https://accounts.google.com/.well-known/openid-configuration`，discovery 里的 `issuer` 是 `https://accounts.google.com`；但文档说 ID Token 的 `iss`「Always `https://accounts.google.com` or `accounts.google.com`」。拿到不带 `https://` 的形式时，本站逐字比较会拒绝：未实跑，未核实是否会出现 | 有；文档要求用 `sub` 当唯一标识，「Don't use the `email` field」 | 有 | 有。限定 Workspace 域时必须检查 ID Token 的 `hd` 声明；请求里的 `hd` 参数只是界面提示 | [Google OIDC](https://developers.google.com/identity/openid-connect/openid-connect)、[discovery](https://accounts.google.com/.well-known/openid-configuration) |
 | 飞书（开放平台「网页应用登录」） | 读到的页面里**没有** discovery。文档原话是「基于 OAuth 2.0 标准协议实现」，不是 OIDC | 读到的 token 接口返回字段里**没有** `id_token` | 专有接口 `GET /open-apis/authen/v1/user_info`（Bearer），用户标识嵌在 `data.open_id` / `union_id` / `user_id` | 未核实 | [登录流程概述](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/authen-v1/login-overview?lang=zh-CN)、[获取 user_access_token](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/get-user-access-token)、[第三方网站免登](https://open.feishu.cn/document/ukTMukTMukTM/uETOwYjLxkDM24SM5AjN?lang=zh-CN) |
-| 钉钉（「登录第三方网站」） | 读到的页面里**没有** discovery。授权请求里的 scope 虽然叫 `openid`，但文档描述的是 authCode → 用户 token → 通讯录个人信息，没有 ID Token | 用户 token 接口返回 `accessToken`、`refreshToken`、`expireIn`、`corpId`，没有 `id_token` | 专有「获取用户通讯录个人信息」接口，返回 `openId`、`unionId` 等；令牌放在哪个请求头：未核实（页面正文没能抓取到） | 未核实 | [网页方式登录应用](https://open.dingtalk.com/document/development/tutorial-obtaining-user-personal-information)、[获取用户 token](https://open.dingtalk.com/document/orgapp-server/obtain-user-token) |
+| 钉钉（「登录第三方网站」） | 读到的页面里**没有** discovery。授权请求里的 scope 虽然叫 `openid`，但文档描述的是 authCode → 用户 token → 通讯录个人信息；该流程的标准 OIDC 能力未核实 | 当前返回字段及是否含 `id_token` 未核实 | 专有「获取用户通讯录个人信息」接口，返回 `openId`、`unionId` 等；令牌放在哪个请求头：未核实（页面正文没能抓取到） | 未核实 | [网页方式登录应用](https://open.dingtalk.com/document/development/tutorial-obtaining-user-personal-information)、[获取用户 token](https://open.dingtalk.com/document/orgapp-server/obtain-user-token) |
 | 企业微信（「网页授权登录」） | 读到的页面里**没有** discovery | 没有。code 要配合**应用级** access token 调 `GET /cgi-bin/auth/getuserinfo?access_token=…&code=…` 换取 `userid` | 专有接口 | 未核实 | [构造网页授权链接](https://developer.work.weixin.qq.com/document/path/91022)、[获取访问用户身份](https://developer.work.weixin.qq.com/document/path/91023) |
 
 飞书的说明：读到的飞书文档只能证明「网页应用登录」这一条专有 OAuth 2.0 流程，**不足以**证明或否定飞书其他产品（比如管理后台的单点登录配置）对 OIDC 的支持。那部分是未核实，不能写成「飞书不支持 OIDC」。另外，读到的 token 接口页标着「本接口已成为历史版本」，指向一个 v3 地址，本文没有读 v3：未核实。
@@ -362,7 +338,7 @@ sequenceDiagram
 |-----|-----------------|---------------|------|
 | Keycloak | `groups`（由客户端上的 Group Membership 协议映射器输出）；打开 full path 后是 `/invoice-admins` 这样的完整路径（已实跑） | Clients → 本客户端 → Client scopes → 专属 scope → Add mapper → Group Membership，打开 Full group path 和 Add to ID token | 映射器的官方文档段落本文没有读到，以上步骤以实跑为准 |
 | authentik | 默认 `profile` scope 映射在 `groups` 里放组**名**（不是路径） | Customization → Property Mappings 新建 Scope Mapping。要去掉组只能整体替换默认的 `profile` 映射 | 组名是否全局唯一：未核实。所以映射配置建议用不会重名的组 |
-| Okta | `groups` | 组织授权服务器：Applications → 应用 → Sign On → OpenID Connect ID Token → groups claim filter（Matches regex），**只能放进 ID Token**。自定义授权服务器：Security → API → 服务器 → Claims → Add Claim，类型 Groups | 匹配超过 100 个组时「the request fails」，所以过滤条件要收窄，比如只匹配 `^invoice-`。自定义授权服务器在生产环境要附加项 |
+| Okta | `groups` | 组织授权服务器：Applications → 应用 → Sign On → OpenID Connect ID Token → groups claim filter（Matches regex），**只能放进 ID Token**。自定义授权服务器：Security → API → 服务器 → Claims → Add Claim，类型 Groups | [自定义授权服务器的 Groups 类型过滤器](https://developer.okta.com/docs/guides/customize-authz-server/-/main/)匹配超过 100 组时请求失败；其他服务器和表达式须分别核实。自定义授权服务器在生产环境要附加项 |
 | Microsoft Entra ID | `groups`，值是组的**对象 ID**；或用应用角色，放在 `roles` | App registrations → Token configuration → 编辑 groups claim；应用角色在 App roles 里定义，再把用户或组分配给应用 | **组溢出**：JWT 里超过 200 个组时不再给 `groups`，只给 `hasgroups` 或带 `groups` 的 `_claim_names`，需要调 Microsoft Graph 才能拿到。本站不调额外 API，溢出按「组声明缺失」拒绝。建议改用应用角色：`OIDC_GROUPS_CLAIM=roles`，三个角色变量填应用角色的值 |
 | Google | **没有**组声明（ID Token 声明表和 discovery 的 `claims_supported` 里都没有） | Workspace 的组要通过 Admin SDK Directory API 或 Cloud Identity Groups API 读取（专有 API；所需权限：未核实） | 首发不能直接用组映射。可以让 Keycloak 作中转：Google 只负责认证，组由 Keycloak 管（3.3） |
 | 飞书 / 钉钉 / 企业微信 | 这些网页登录流程的官方资料未证明能向本站提供 OIDC 组声明，管理后台的声明配置也未核实 | — | 要用必须调专有 API，超出「不访问额外 API」的范围 |
@@ -371,8 +347,8 @@ sequenceDiagram
 
 | IdP | RP 登出（一起退出公司账号） | 服务端通知 | 账号停用对本站已有会话 |
 |-----|---------------------------|-----------|----------------------|
-| Keycloak 26.8.2 | 有 `end_session_endpoint`（已实跑可见） | 支持 Back-Channel Logout。管理员「登出」该用户时发（已实跑） | 停用和删除都**不发**通知（已实跑），会话最长保留到 12 小时到期；要立即失效，需要在应用里停用，或开 Back-Channel 并在 Keycloak 里同时登出该用户 |
-| authentik | `/application/o/<slug>/end-session/` | 前通道和后通道登出：页面标为 2025.8.0+ Preview，单点登出页标为 2025.10.0+ | 文档说停用账号会自动向所有 provider 发 back-channel 登出（官方文档，未实跑）。开了 Back-Channel 且 IdP 访问得到本站时，会话会被删；否则等 12 小时 |
+| Keycloak 26.8.2 | 有 `end_session_endpoint`（已实跑可见） | 支持 Back-Channel Logout。管理员「登出」该用户时发（已实跑） | 停用和删除都**不发**通知（已实跑），会话最长保留到 12 小时到期；要立即失效，需要在应用里停用；首发不接收 IdP 通知 |
+| authentik | `/application/o/<slug>/end-session/` | 前通道和后通道登出：页面标为 2025.8.0+ Preview，单点登出页标为 2025.10.0+ | 文档说停用账号会自动向所有 provider 发 back-channel 登出（官方文档，未实跑）。首发不消费通知，本站手工停用可立即撤权 |
 | Okta | `/v1/logout`，`id_token_hint` 必填，`post_logout_redirect_uri` 要预先登记 | 读到的文档里没有 OIDC Back-Channel Logout：未核实。Global Token Revocation 是外部 IdP 通知 **Okta** 撤销，方向相反 | 文档说停用或删除用户会撤销 Okta 签发的令牌，但本站不持有这些令牌，所以本站会话仍最长 12 小时 |
 | Microsoft Entra ID | 有 `end_session_endpoint`；IdP 会对已登记的**前通道**登出地址发 GET | 读到的文档只写了前通道，后通道：未核实。本站不实现前通道 | 停用账号的行为在读到的文档里没写：未核实。本站会话最长 12 小时 |
 | Google | discovery 里**没有** `end_session_endpoint` | discovery 里没有 back-channel 字段；RISC 事件流「does not currently send security events for Google Workspace」 | 本站会话最长 12 小时 |
@@ -386,8 +362,8 @@ sequenceDiagram
 
 1. **版本**：桥接用 Keycloak 时，版本要不低于 26.3.0。Keycloak 26.7.5 版的发布说明收录了 26.3.0 引入的通用 OAuth 2.0 broker：「The new OAuth 2.0 broker now closes the gap to federate with any OAuth 2.0 provider」，需要配置用户信息端点和各个声明（[发布说明](https://www.keycloak.org/docs/26.7.5/release_notes/index.html#brokering-with-oauth-v2-compliant-authorization-servers)、[管理指南](https://www.keycloak.org/docs/latest/server_admin/index.html#_identity_broker_oauth)）。所以**不能**说「没有 id_token 就一定要自己写桥接」。
 2. **token 交换和用户信息的协议形态**：该 broker 可配的是授权、token、用户信息三个地址，客户端认证方式，以及 ID、用户名、邮箱等声明名（ID 默认取 `sub`）。上游必须提供标准形态的 token 接口，以及「Bearer 令牌 → JSON」的用户信息接口：
-   - 飞书：token 请求字段是标准名（`grant_type`、`client_id`、`client_secret`、`code`），但文档写的是 JSON 请求体，RFC 6749 用的是表单编码，Keycloak 发哪种：未核实。用户 ID 嵌在 `data.open_id` 里，broker 的 ID 声明支不支持嵌套路径：未核实。**结论：未经验证不可推荐**。
-   - 钉钉：token 请求字段是驼峰命名（`clientId`、`clientSecret`、`grantType`），返回 `accessToken`、`expireIn`，不是 RFC 6749 的字段名。按 broker 文档列出的配置项，无法改写这些字段名。**结论：需要专门的适配器，broker 不能直接接**。
+   - 飞书：旧版授权与用户信息资料不足以确认当前 v3 的请求编码、返回结构及 broker 的嵌套 ID 映射。逐项实测后才能推荐。
+   - 钉钉：当前 token 请求及响应字段、用户资料结构与通用 broker 配置的兼容性未核实，尚无直连或必须编写适配器的结论。
    - 企业微信：code 要用应用级 access token 通过 GET 交换，不是 OAuth 2.0 token 接口。**结论：需要专门的适配器**。
 3. **稳定账号 ID 能否保留**：中转后本站看到的 `sub` 是 Keycloak 里的用户 ID，它和上游哪个 ID 一一对应，必须验证。飞书 `open_id` 按应用区分、`union_id` 按开发者区分、`user_id` 按租户区分，选哪个以及它是否稳定：未核实。Keycloak 首次经 broker 登录时，**必须关掉按邮箱自动关联已有用户**（具体流程名：未核实），否则又回到按邮箱合并账号。
 4. **组语义**：上游的部门或角色进不来（除非调专有 API），组只能由 Keycloak 管理员手动维护。这在小团队可以接受，但要写明：**组的权威来源从此是 Keycloak，不是飞书 / 钉钉 / 企业微信**。
@@ -414,8 +390,8 @@ sequenceDiagram
 |------|-------------------|----------------|---------|
 | 1 声明式配置与 discovery | 无（默认关）；多一个离线配置检查命令 | 只有配置和校验函数，没有路由 | `PUBLIC_BASE_URL` |
 | 2 登录、回调与 token 校验 | 仅本机：能跳到 IdP 再回来，回调在 token 校验后**停住**，跳 `/login?error=oidc_not_ready`，**不签发会话** | 没有会话就没有登录入口 | 已开启登录、匿名白名单、`auth_state` |
-| 3 账号与组 / 角色 | 仅本机：能真正登录，签发 12 小时会话 | 生产门仍在 | `users`、`user_sessions`、`governance_tx` |
-| 4 退出与撤销 | 仅本机：关闭 OIDC 时 OIDC 会话即刻失效；可选 RP 登出和 Back-Channel（默认关） | 生产门仍在 | `/api/auth/logout` |
+| 3 账号与组 / 角色 | 仅本机签发有绝对期限的会话；可以本站停用或关闭 OIDC 切断访问 | 生产门保持关闭 | `users`、`user_sessions`、`governance_tx` |
+| 4 本站退出与撤销验收 | 用户主动退出本站；验证停用、关闭及重新开启后的隔离 | 生产门保持关闭 | `/api/auth/logout` |
 | 5 管理界面和文档 | **删除生产门**；登录页出现 SSO 按钮；用户管理能看见和停用 OIDC 账号 | 前 4 步和第 6 步的验收全部通过才合并 | 登录页、用户管理页 |
 | 6 Keycloak Compose | 新增仅供开发的复现文件，生产 compose 和 CI 都不引用 | 与应用代码无关，可以最先合并，供 2–5 步逐步验收 | 无 |
 
@@ -445,7 +421,7 @@ sequenceDiagram
 | 新增（拟） | `backend/tests/test_oidc_callback.py` | 5.1 U5–U10，5.3 N1–N8、N13–N15 |
 
 - **理由**：把最容易出错的协议部分单独评审，而这一步本身发不出会话。
-- **可观察验收**：Keycloak 登录后回到 `oidc_not_ready`，响应里没有 `im_session`；访问日志里回调查询串显示为已脱敏；`oidc_login_attempts` 里对应行已被删除。
+- **可观察验收**：第 2 步起统一使用第 6 步的 Compose 叠加配置，先验证有效端口仅绑回环，再由容器后端换票并取公钥。Keycloak 登录后回到 `oidc_not_ready`，响应里没有 `im_session`；访问日志里回调查询串显示为已脱敏；`oidc_login_attempts` 里对应行已被删除。
 
 **第 3 步：账号与组 / 角色**
 
@@ -454,8 +430,8 @@ sequenceDiagram
 | 修改 | 一期 `users` 模型（依赖） | 加 `oidc_issuer`、`oidc_subject`、`display_name`、`email_ref`；`(oidc_issuer, oidc_subject)` 唯一索引；`CHECK` 约束保证一行要么是本地账号、要么是 OIDC 账号 |
 | 修改 | `backend/app/database.py:58-66` | 在 `_ensure_invoice_columns_sync`（`database.py:28`、`66`）之后、同一个启动事务里，执行新的幂等函数 `_ensure_users_oidc_sync`；约束失败时整个事务回滚，不留半迁移状态 |
 | 修改 | `backend/app/routers/oidc.py`（第 2 步新增） | 回调第 ③ 段：在 `governance_tx` 里完成准入、建号或同步、重查停用、签发 12 小时会话 |
-| 修改 | 一期会话校验、用户治理接口（依赖） | OIDC 账号的角色只读（409）；本地管理员账号只能由本地管理员或 CLI 管理（2.9） |
-| 新增（拟） | `backend/tests/test_oidc_accounts.py` | 5.1 U11–U14，5.3 N9–N12 |
+| 修改 | 一期会话校验、用户治理接口（依赖） | 按 2.9 保护所有本地账号和凭证管理路径；OIDC 角色只读。本站停用、关闭 OIDC 和清理旧会话与首次签发能力同批到位 |
+| 新增（拟） | `backend/tests/test_oidc_accounts.py` | 5.1 U11–U15，5.3 N9–N12、N16 |
 
 - **理由**：账号治理是撤权的基础，必须先于任何生产入口。
 - **可观察验收**：三个合成账号各得到对应角色；不在组里的账号登录后 `users` 表没有新增行；与本地账号同名的 IdP 用户得到一个新的 OIDC 账号，本地账号不变。
@@ -464,14 +440,11 @@ sequenceDiagram
 
 | 类型 | 位置 | 内容 |
 |------|------|------|
-| 修改 | 一期会话校验（依赖） | `OIDC_ENABLED=false` 时拒绝 OIDC 账号的会话 |
-| 修改 | 一期 `user_sessions`（依赖），迁移写在 `_ensure_users_oidc_sync` | 加 `oidc_sid`；加 `id_token_hint`，**只有** `OIDC_RP_LOGOUT=true` 时才写，随会话一起删除，永远不返回前端（这是「不保存 IdP 令牌」的唯一例外，只为 RP 登出时出示，Okta 等要求必填） |
-| 修改 | 一期 `/api/auth/logout`（依赖） | `OIDC_RP_LOGOUT=true` 且会话来自 OIDC 时，返回 IdP 的 `end_session_endpoint`；`post_logout_redirect_uri` 固定为 `{PUBLIC_BASE_URL}/login` |
-| 修改 | `backend/app/routers/oidc.py` | `POST /api/auth/oidc/backchannel-logout`：`OIDC_BACKCHANNEL_LOGOUT=false` 时 404；校验按 Back-Channel Logout 1.0 §2.6（签名与算法允许列表、`iss`、`aud`、`iat`、`exp`、含 `sub` 或 `sid`、`events` 含规定成员、**不得**含 `nonce`），失败返回 400，成功删会话后返回 200。删除是幂等的，同一张令牌重放只会再删一次，所以不单独存 `jti` |
-| 新增（拟） | `backend/tests/test_oidc_logout.py` | 5.1 U15–U16，5.3 N16–N17 |
+| 修改 | 一期 `/api/auth/logout`（依赖） | 校验 CSRF，删除当前服务端会话，清除 Cookie，返回本站登录页 |
+| 新增（拟） | `backend/tests/test_oidc_logout.py` | 5.1 U15–U16；重跑 N16–N17 |
 
-- **理由**：把「谁能让会话失效」集中在一步里评审，并把 2.8 的两套验收落成测试。
-- **可观察验收**：关闭 OIDC 后 OIDC 会话的下一次请求是 401，本地会话不受影响；开 Back-Channel 时，Keycloak 管理员登出该用户后，应用会话数秒内消失。
+- **理由**：集中验收本站退出、停用、关闭与恢复的实际效果。
+- **可观察验收**：退出后重用原 Cookie 得到 401，公司登录态仍独立；停用后所有设备会话立即失效。关闭再开启 OIDC 后旧 Cookie 仍返回 401，本地会话可用。
 
 **第 5 步：管理界面和文档**
 
@@ -485,7 +458,7 @@ sequenceDiagram
 | 修改 | `README.md:302` | 路线图条目 |
 
 - **理由**：界面只是方便，安全边界都在后端，所以界面放在最后；生产门和文档一起解除，运维拿到的是完整说明。
-- **可观察验收**：`npm run build`（`frontend/package.json:8`，含 `tsc`）通过；前端目前没有测试框架（`frontend/package.json:6-10`），不为此新增，界面行为由 5.2 的 Keycloak 全链路覆盖；5.2 全部通过。
+- **可观察验收**：`npm run build`（`frontend/package.json:8`，含 `tsc`）通过；前端目前没有测试框架（`frontend/package.json:6-10`），不为此新增，界面行为由 5.2 的 Keycloak 全链路覆盖；5.2 全部通过，N16 的本地凭证边界通过后才可开放生产。
 
 **第 6 步：Keycloak Compose（仅开发）**
 
@@ -541,10 +514,7 @@ realm 里客户端的关键设置（节选，secret 是示意占位符；部署�
   "directAccessGrantsEnabled": false,
   "redirectUris": ["http://localhost:15173/api/auth/oidc/callback"],
   "attributes": {
-    "pkce.code.challenge.method": "S256",
-    "backchannel.logout.url": "http://backend:18080/api/auth/oidc/backchannel-logout",
-    "backchannel.logout.session.required": "true",
-    "post.logout.redirect.uris": "http://localhost:15173/login"
+    "pkce.code.challenge.method": "S256"
   },
   "protocolMappers": [{
     "name": "groups", "protocol": "openid-connect",
@@ -555,9 +525,9 @@ realm 里客户端的关键设置（节选，secret 是示意占位符；部署�
 }
 ```
 
-探针里 `backchannel.logout.url` 指向的是一个只记录请求的临时接收容器；这里换成了应用将来的地址。
+原探针使用独立接收器观察供应商通知。首发开发配置仅复现本站登录与退出。
 
-后端叠加文件（第 3 步以后才生效）：
+后端叠加文件（第 2 步起统一使用，首次签发本站会话在第 3 步）：
 
 ```yaml
 # deploy/oidc-dev/compose.backend-overlay.yml（拟新增）
@@ -588,7 +558,7 @@ networks:
 
 `OIDC_DISCOVERY_URL` 让拉取地址和 issuer 前缀不一致，偏离了 Discovery §4.3 的字面要求。应用仍然断言文档里的 `issuer` 等于 `OIDC_ISSUER`，所以对 issuer 的信任不变；这个变量只在回环 `http` 下允许（3.1）。
 
-**两侧检查**（已实跑，见第 6 节）：
+**两侧检查**（原探针执行范围见第 6 节；以下命令用于拟新增的开发配置）：
 
 ```bash
 docker network create im-oidc-dev   # 本机地址池用尽时加 --subnet <不冲突的网段>
@@ -610,7 +580,7 @@ docker compose -f docker-compose.yml -f deploy/oidc-dev/compose.backend-overlay.
 
 ## 5. 测试
 
-框架沿用 repo 现有的：`pytest 7.4.4` + `pytest-asyncio 0.23.3` + `fastapi.testclient.TestClient`（Starlette 0.35.1，底层 httpx 0.26.0）+ `monkeypatch`，数据库夹具照 `backend/tests/test_m2b_apis.py:117-147` 的 SQLite `StaticPool` + `dependency_overrides` 写法。要测 `Secure` Cookie 时用 `TestClient(app, base_url="https://testserver")`，因为 httpx 只在 https 下回传 `Secure` Cookie。IdP 一律用桩：`httpx.MockTransport` 通过 Authlib 透传的 `transport` 参数注入（源码核对：`HTTPX_CLIENT_KWARGS` 含 `transport`）；JWKS 和 ID Token 用测试里现场生成的 RSA 密钥签发**合成**数据。并发用例标 `@pytest.mark.postgres`，只在设置了测试数据库地址时运行，依赖一期的 PostgreSQL CI job。
+框架沿用 repo 现有的：`pytest 7.4.4` + `pytest-asyncio 0.23.3` + `fastapi.testclient.TestClient`（Starlette 0.35.1，底层 httpx 0.26.0）+ `monkeypatch`，数据库夹具照 `backend/tests/test_m2b_apis.py:117-147` 的 SQLite `StaticPool` + `dependency_overrides` 写法。要测 `Secure` Cookie 时用 `TestClient(app, base_url="https://testserver")`，因为 httpx 只在 https 下回传 `Secure` Cookie。单元测试中 IdP 用桩：`httpx.MockTransport` 通过 Authlib 透传的 `transport` 参数注入（源码核对：`HTTPX_CLIENT_KWARGS` 含 `transport`）；JWKS 和 ID Token 用测试里现场生成的 RSA 密钥签发**合成**数据。并发用例标 `@pytest.mark.postgres`，只在设置了测试数据库地址时运行，依赖一期的 PostgreSQL CI job。
 
 下面所有用例都是**拟实现**，当前一条都不存在。
 
@@ -621,8 +591,8 @@ docker compose -f docker-compose.yml -f deploy/oidc-dev/compose.backend-overlay.
 | U1 | `PUBLIC_BASE_URL=https://…`，`OIDC_ISSUER=http://…` | 启动校验失败，原因为 issuer 非 HTTPS | `validate_oidc_settings` 参数化，`pytest.raises` |
 | U2 | `OIDC_ID_TOKEN_ALGS` 含 `none` 或 `HS256` | 失败，原因为算法不允许 | 同上 |
 | U3 | 三个角色组都为空；`OIDC_DISCOVERY_URL` 配在 https 部署上；非回环地址 + 生产门未解除 | 各自失败，原因不同 | 同上 |
-| U4 | 桩 discovery：issuer 多一个结尾斜杠；缺 `jwks_uri`；不含 `S256`；端点是 `http` | 各自失败 | `check_discovery(metadata_dict, …)`，纯函数不联网 |
-| U5 | 发起登录 | 302 的 `Location` 含 `response_type=code`、`code_challenge_method=S256`、`nonce`、`state`；库里存的是哈希，Cookie `im_oidc` 带 `HttpOnly`、`Path=/api/auth/oidc` | TestClient，`follow_redirects=False`，查库 |
+| U4 | 桩 discovery：issuer 多一个结尾斜杠；缺 `jwks_uri`；不含 `S256`；端点是 `http`；缺整个 PKCE 方法字段 | 各自失败 | `check_discovery(metadata_dict, …)`，纯函数不联网 |
+| U5 | 发起登录 | 302 的 `Location` 含 `response_type=code`、`code_challenge_method=S256`、`nonce`、`state`；库里存的是哈希，Cookie `im_oidc` 带 `HttpOnly`、`SameSite=Lax`、生产 `Secure`、`Path=/api/auth/oidc` | TestClient，`follow_redirects=False`，查库 |
 | U6 | token 响应没有 `id_token` | 失败页，不建号 | `MockTransport` 返回只有 `access_token` 的 JSON |
 | U7 | 合成 ID Token 的 `aud` 是别的应用、`azp` 是本应用 | 拒绝 | 桩签发，断言 `claims_options` 里有 `aud`。这条专门防 2.3 说的 Authlib 默认行为 |
 | U8 | 组声明是字符串、对象、混合数组；完全缺失 | 都按失去准入处理 | 参数化 |
@@ -633,7 +603,7 @@ docker compose -f docker-compose.yml -f deploy/oidc-dev/compose.backend-overlay.
 | U13 | 停用和回调签发会话并发，两种先后顺序 | 被停用账号的有效会话数都是 0 | `@pytest.mark.postgres`，两个连接，事务中插入 `pg_sleep` 控制顺序（与第 6 节实跑的写法相同） |
 | U14 | 同一 `(iss, sub)` 两个首登并发 | 只有一行账号 | `@pytest.mark.postgres` |
 | U15 | `OIDC_ENABLED=false` 后，持有 OIDC 会话的请求 | 401；本地会话 200 | monkeypatch 设置后重建 app |
-| U16 | 合成 logout token：缺 `events`、含 `nonce`、`aud` 不对、既无 `sub` 也无 `sid` | 400，会话不变；合法令牌返回 200 并删除会话，重放再次 200 | 桩签发 |
+| U16 | 两台设备登录后，一台退出；随后本站停用 | 先仅退出的一台 401，再两台均 401；没有向 IdP 发送退出请求 | TestClient 独立 Cookie jar + MockTransport 请求计数 |
 
 ### 5.2 Keycloak 容器全链路
 
@@ -648,9 +618,9 @@ docker compose -f docker-compose.yml -f deploy/oidc-dev/compose.backend-overlay.
 | K5 | 管理员账号登录 | 用户管理里能看到三个 OIDC 账号，角色只读 | 浏览器 |
 | K6 | 不在任何组的账号登录 | 统一失败页；`users` 表没有新增行 | 浏览器 + `psql` |
 | K7 | 先建本地账号 `dev-bookkeeper`，再让 IdP 的同名账号 SSO | 得到新的 OIDC 账号，本地账号不变 | 同上 |
-| K8 | Keycloak 管理台把记账员移出组 | 已有会话到期前仍可用；再次 SSO 被拒，残余会话被删，`is_active` 不变；加回组后可以登录 | 改会话 `expires_at` 模拟到期 |
-| K9 | Keycloak 停用只读账号 | 不开 Back-Channel：会话到期前仍可用，到期后不能再登录。开 Back-Channel：**仍然**没有通知（与第 6 节一致） | 同上 |
-| K10 | 开 Back-Channel，在 Keycloak 管理台登出管理员账号 | 数秒内应用会话被删，下一次请求 401 | 浏览器 + `psql` |
+| K8 | 保存管理员旧 Cookie；在公司侧降为只读，以已有公司登录态重新授权，再移出所有组 | 记录何时取得新组；同步降权后同一旧 Cookie 写操作 403；确认缺组后其所有旧 Cookie 401 | 两个浏览器会话，分别查角色与写请求 |
+| K9 | 公司停用前保存本站 Cookie 并暂缓一条合法回调；停用后分别完成在途回调、以已有公司浏览器登录态发起全新授权 | 记录两次是否换得令牌、是否新发本站 Cookie 及时间；需要停用 SLA 的部署须证明新授权截止时间、在途窗口及最晚本站会话到期均在约定内 | 合成账号、浏览器、授权服务器记录；每个分支用独立登录尝试，不记录令牌 |
+| K10 | 对 K9 中每个获准会话使用测试短 TTL，持续请求跨过到期点；另建会话后在本站停用 | 每张 Cookie 到期前按当前角色判权，到期后 401；本站停用后下一个请求立即 401，随后合法回调也不能重建 | 测试时钟或短 TTL；保持原到期字段，另行记录 K9 新授权结果 |
 | K11 | 回滚演练：同版本 `OIDC_ENABLED=false`；再按 2.11 走一遍「恢复备份 → 清空会话 → 回升」 | 关闭后 OIDC 会话 401，本地会话正常；回升后旧会话全部失效 | 按步骤记录 |
 | K12 | 前后端实效核对 | `/api/auth/state` 的 `oidc` 与按钮是否显示一致；`im_session` 的属性在浏览器开发者工具里可见；IdP 登记的回调地址等于 `{PUBLIC_BASE_URL}/api/auth/oidc/callback` | 浏览器 + curl `-I` |
 
@@ -667,13 +637,13 @@ docker compose -f docker-compose.yml -f deploy/oidc-dev/compose.backend-overlay.
 | N7 | `alg=none` | 头部 `alg` 为 `none` 的未签名合成样本 | 在交给 Authlib 之前就被允许列表拒绝 | 桩数据 |
 | N8 | issuer 变化 | discovery 的 `issuer` 变了，或 ID Token 的 `iss` 与配置不同，或回调带的 `iss` 参数不同 | 拒绝；discovery 不一致时 OIDC 不可用，本地登录不受影响 | 桩 discovery |
 | N9 | 未验证邮箱 | `email_verified=false`，邮箱与某本地账号相同 | 按 `(iss, sub)` 建新账号；不存邮箱；不关联本地账号 | 查库 |
-| N10 | 邮箱撞已有用户 | `email_verified=true`，邮箱与本地管理员相同 | 同上；本地管理员的会话和角色不变 | 查库 |
-| N11 | 授权组变化 | 已登录用户的组从管理员改为只读，再次 SSO | 角色变为只读；改为无组时拒绝并删除其全部会话 | 桩 IdP 换返回值 |
-| N12 | IdP 停用后在承诺时限内失效 | 停用后会话 `expires_at` 推到过去 | 下一次请求 401；再次 SSO 被拒（K9 实测部分） | 单元改时间 + K9 |
+| N10 | 同邮箱碰撞 | `email_verified=true`，授权组有效，邮箱与本地管理员相同 | 新建独立 OIDC 账号，仅保存参考邮箱；本地账号的凭证、角色和会话不变 | 查库 |
+| N11 | 组变更 | 管理员降为只读，回调获得新组；再让已验证身份缺组 | 用降权前的 Cookie 写操作得到 403；缺组回调后用原 Cookie 读也得到 401 | 桩 IdP + 两个 TestClient |
+| N12 | 已签发会话的绝对期限 | 固定签发时钟，推进至到期前、到期时，期间反复访问 | 到期前按角色判权，到期时 401，访问不延长寿命；公司新授权另测 K9 | monkeypatch 时钟，不改数据库到期字段 |
 | N13 | HTTP | `PUBLIC_BASE_URL=https://…` 而 discovery 端点是 `http://`；token 接口返回 302 指向 `http://` | 不开启 OIDC；重定向不被跟随，登录失败 | 桩 discovery + `MockTransport` 返回 302 |
-| N14 | 回调或登录后跳转被篡改 | 登录请求带 `?next=https://evil.example`；回调带多余的 `redirect_uri` 参数 | 忽略，只跳 `/` 或 `/login?error=oidc` | TestClient 查 `Location` |
+| N14 | 回调或登录后跳转被篡改 | 登录请求带 `?next=https://evil.example`；回调带多余的 `redirect_uri` 参数 | 登录后只跳固定本站位置；授权和换票的 `redirect_uri` 与预登记值完全一致 | TestClient 查 `Location`，MockTransport 对比两次参数 |
 | N15 | 日志泄漏 | 完整回调流程 | 访问日志里回调查询串已脱敏 | `caplog` 捕获 `uvicorn.access` |
-| N16 | 伪造的 Back-Channel 请求 | 用另一把密钥签的 logout token；`OIDC_BACKCHANNEL_LOGOUT=false` 时的任意请求 | 400；关闭时 404；会话不变 | 桩签发 |
+| N16 | 应急渠道隔离（生产门禁） | 外部管理员分别创建本地管理员、晋升本地普通账号、重设其密码后晋升、批量改角色、调用恢复入口；宿主机 CLI 对 OIDC 目标重置 | Web 各入口 403 且状态不变，CLI 拒绝错误目标；合法本地管理员及宿主机操作员可按各自权限维护本地目标 | TestClient 参数化 + CLI 调用，对照凭证哈希、角色及会话；全部通过才开放生产 |
 | N17 | 伪造回调撤会话 | 没有有效登录尝试，直接带着某人的 `sub` 构造回调 | 在原子消费那一步失败，那个人的会话不变 | TestClient |
 
 ### 5.4 两个防御性测试示例（拟实现，未执行：被测模块还不存在）
@@ -756,7 +726,7 @@ def test_wrong_browser_cannot_burn_a_valid_attempt(oidc_client, db, stub_idp):
 
 以下沿用原作者的探针记录。本次文档冻结未重跑容器。
 
-**环境**：macOS arm64；Docker 29.8.2，Docker Compose v5.5.0；`quay.io/keycloak/keycloak:26.8.2`；`postgres:16-alpine`（PostgreSQL 16.16）；`python:3.11-slim-bookworm`（Python 3.11.18）；`curlimages/curl:8.11.1`。所有脚本、容器和临时文件都在仓库以外，跑完已删除，没有提交。和第 4 步示例唯一的偏差：本机默认地址池已用尽，创建共享网络时加了 `--subnet`，网络和 compose 项目也换了一个不与本机其他环境冲突的名字。
+**环境**：macOS arm64；Docker 29.8.2，Docker Compose v5.5.0；`quay.io/keycloak/keycloak:26.8.2`；`postgres:16-alpine`（PostgreSQL 16.16）；`python:3.11-slim-bookworm`（Python 3.11.18）；`curlimages/curl:8.11.1`。所有脚本、容器和临时文件都在仓库以外，跑完已删除，没有提交。和第 6 步网络示例的差异：本机默认地址池已用尽，创建共享网络时加了 `--subnet`，网络和 compose 项目也换了一个不与本机其他环境冲突的名字。
 
 | 检查 | 结果 |
 |------|------|
