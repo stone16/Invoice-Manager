@@ -82,12 +82,12 @@ curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/stone16/Invoice
 
 1. 在原 Compose 项目目录操作，沿用项目名、原有覆盖文件、`.env`、端口和三个命名卷。按上表或目标版本的发布说明下载对应模板到单独文件，比较后合入现有配置。记录原 Compose 配置和当前容器的镜像标签、镜像 ID 与仓库 digest（先用 `docker compose ps -q app` 取容器 ID，再用 `docker inspect` 和 `docker image inspect` 查看）。保存原 digest，避免日后回退时拉到已变动的标签。
 2. 按「接入 HTTPS 与维护隔离」关闭代理入口并阻断应用端口的直接访问，确认普通用户无法进入，再运行 `docker compose stop app`。从原项目目录运行 `docker compose exec -T db pg_dump -U postgres -Fc invoice_db > "$backup_dir/invoice_db_before_upgrade.dump"`，其中 `backup_dir` 指向预先准备的仅运维可读目录。检查导出成功，再用 `docker compose exec -T db pg_restore --list < "$backup_dir/invoice_db_before_upgrade.dump"` 核对归档包含发票数据。发票原件在数据库中，随备份一起保存。可在隔离的临时数据库恢复归档，核对记录数并抽查附件内容。另备份 `/data` 卷和项目 `.env`，确认可读取备份并限制访问，其中可能有密钥。
-3. 把 `INVOICE_IMAGE` 设为目标版本的完整镜像名并保存在项目环境中。若原有项目已显式配置此变量，请更新原配置，也检查终端导出的同名变量和 NAS 环境有没有覆盖它。运行 `docker compose config --images`，确认 app 指向目标版本且端口仅绑定维护回环地址，再运行 `docker compose pull app` 和 `docker compose up -d --no-deps app`。
-4. 在维护入口检查容器实际镜像及 OCI revision、`/api/health`、发票条目和原件下载。已启用登录的实例还需验证匿名读账本返回 401、各角色仍按原权限访问，才能恢复普通入口。NAS 上也可在同一项目更新应用镜像并重建 app，沿用相同的备份与验证步骤。
+3. 把 `INVOICE_IMAGE` 设为目标版本的完整镜像名并保存在项目环境中。若原有项目已显式配置此变量，请更新原配置，也检查终端导出的同名变量和 NAS 环境有没有覆盖它。将 app 原有的端口映射替换为 `127.0.0.1:15999:18080`。运行 `docker compose config` 查看合并后的完整配置，确认 `services.app.image` 为目标镜像，`services.app.ports` 只有一项（`host_ip: 127.0.0.1`、`published: "15999"`、`target: 18080`），且 db 没有发布端口。确认后运行 `docker compose pull app` 和 `docker compose up -d --no-deps app`。
+4. 在维护入口检查容器实际镜像及 OCI revision、`/api/health`、发票条目和原件下载。保持代理普通入口关闭，从另一台机器确认代理仍只提供维护响应或无法连接，且应用端口不可直连。已启用登录的实例还需经维护入口验证匿名读账本返回 401、各角色仍按原权限访问。验收后恢复应用原有的安全端口映射，用 `docker compose up -d --no-deps --force-recreate app` 重建容器。若使用宿主机代理，先用 `docker compose port app 18080` 核对实际绑定与代理配置的回环地址和端口一致，再恢复代理路由，并从另一台机器复核代理健康、直连受阻和已启用的登录边界。NAS 上也可在同一项目更新应用镜像并重建 app，沿用相同的备份与验证步骤。
 
 ### 回退版本
 
-先关闭普通入口并停写，应用仅发布到维护回环端口。恢复原 app 的其他配置，把 `INVOICE_IMAGE` 指向记录的原镜像（优先用实际记录的仓库 digest，例如 v0.4.0 为 `ghcr.io/stone16/invoice-manager@sha256:4a72763514b089edc3951e53629bc9bba3bf99900c45c5a320d4c54d1905a66b`），用 `docker compose config --images` 核对，再拉取并只重建 app。先用现有卷验证镜像版本、健康、票据和原件是否兼容。只有旧版无法读取当前数据或升级破坏数据时，才按后文恢复备份。覆盖前另存停写后的数据库和附件，评估并保留升级后新增的数据。
+先关闭普通入口并停写，应用仅发布到维护回环端口。恢复原 app 的其他配置，把 `INVOICE_IMAGE` 指向记录的原镜像（优先用实际记录的仓库 digest，例如 v0.4.0 为 `ghcr.io/stone16/invoice-manager@sha256:4a72763514b089edc3951e53629bc9bba3bf99900c45c5a320d4c54d1905a66b`），按升级步骤用 `docker compose config` 核对镜像和唯一的维护回环映射，再拉取并只重建 app。先用现有卷验证镜像版本、健康、票据和原件是否兼容。只有旧版无法读取当前数据或升级破坏数据时，才按后文恢复备份。覆盖前另存停写后的数据库和附件，评估并保留升级后新增的数据。
 
 v0.4.0 历史模板自身仍默认 `latest`，使用它时务必显式设置上表中的 `INVOICE_IMAGE` 或对应 digest。若回退版本没有本地登录，保持代理普通入口关闭，应用仅发布到维护回环端口。恢复普通流量前，先回升到登录版并完成权限验收，或使用能强制执行等效角色权限的外置认证与授权层。
 
@@ -154,10 +154,10 @@ ports:
 
 ### 5. Docker 默认地址池用尽怎么办？
 
-若新项目启动时报 `all predefined address pools have been fully subnetted`，先检查 `docker network ls`、`docker network inspect <网络名>` 和宿主机路由，选一个与现有 Docker 网络、局域网和 VPN 都不重叠的 CIDR。以下以 `192.168.240.32/28` 为例，在本项目目录执行：
+若新项目启动时报 `all predefined address pools have been fully subnetted`，先检查 `docker network ls`、`docker network inspect <网络名>` 和宿主机路由，选一个与现有 Docker 网络、局域网和 VPN 都不重叠的 CIDR。示例使用 `10.253.152.0/28`，请按现场检查结果替换为自己的可用 CIDR，再在本项目目录执行：
 
 ```sh
-printf "%s\n" "networks:" "  default:" "    ipam:" "      config:" "        - subnet: 192.168.240.32/28" > compose.network.yml
+printf "%s\n" "networks:" "  default:" "    ipam:" "      config:" "        - subnet: 10.253.152.0/28" > compose.network.yml
 docker compose -f docker-compose.yml -f compose.network.yml config
 ```
 

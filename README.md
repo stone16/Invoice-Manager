@@ -121,7 +121,7 @@ curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/stone16/Invoice
 curl -fsS http://127.0.0.1:15173/api/health
 ```
 
-在新目录执行下载与启动。已有实例请按[指定版本升级步骤](deploy/README.md#升级到指定版本)保留项目配置和数据。应用初始允许匿名访问，仅在可信内网使用。需要登录时，请先按[部署指南](deploy/README.md#启用本地登录)隔离入口，再初始化管理员。
+在新目录执行下载与启动。Windows PowerShell 使用 `curl.exe` 下载和检查健康，确认下载成功后再运行 `docker compose up -d`。已有实例请按[指定版本升级步骤](deploy/README.md#升级到指定版本)保留项目配置和数据。应用初始允许匿名访问，仅在可信内网使用。需要登录时，请先按[部署指南](deploy/README.md#启用本地登录)隔离入口，再初始化管理员。
 
 ### NAS 图形界面部署
 
