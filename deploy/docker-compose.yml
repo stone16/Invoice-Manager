@@ -19,7 +19,7 @@ services:
       start_period: 30s
 
   app:
-    image: ${INVOICE_IMAGE:-ghcr.io/stone16/invoice-manager:0.5.0}
+    image: ${INVOICE_IMAGE:-ghcr.io/stone16/invoice-manager:0.6.0}
     restart: unless-stopped
     depends_on:
       db:

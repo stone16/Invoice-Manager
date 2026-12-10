@@ -13,14 +13,15 @@
 
 | 用途 | Compose 模板 | 应用镜像（`INVOICE_IMAGE`） |
 | --- | --- | --- |
-| 常规安装（支持可选本地登录） | [v0.5.0](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml) | `ghcr.io/stone16/invoice-manager:0.5.0` |
+| 常规安装（支持本地登录和可选 OIDC） | [v0.6.0](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.6.0/deploy/docker-compose.yml) | `ghcr.io/stone16/invoice-manager:0.6.0` |
+| v0.5.0 回退（支持本地登录） | [v0.5.0](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml) | `ghcr.io/stone16/invoice-manager:0.5.0` |
 | v0.4.0 回退（无本地登录） | [v0.4.0](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.4.0/deploy/docker-compose.yml) | `ghcr.io/stone16/invoice-manager:0.4.0` |
 
 初始访问为匿名模式，仅在可信内网使用，勿将端口转发到公网。需要账号或曾启用登录的部署，请在完成下文的登录验收前关闭普通入口。v0.4.0 无本地登录，回退时保持维护隔离。
 
 ### 在 NAS 中粘贴 Compose 启动
 
-复制 [v0.5.0 的 `deploy/docker-compose.yml`](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml) 的全部内容，按以下步骤部署。模板默认使用 `0.5.0`，已有 `INVOICE_IMAGE` 时优先使用该值。已有项目请走下方升级流程。
+复制 [v0.6.0 的 `deploy/docker-compose.yml`](https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.6.0/deploy/docker-compose.yml) 的全部内容，按以下步骤部署。模板默认使用 `0.6.0`，已有 `INVOICE_IMAGE` 时优先使用该值。已有项目请走下方升级流程。
 
 ### 绿联 UGOS Pro
 1. 打开 **Docker** 应用，切换到左侧 **项目**。
@@ -49,7 +50,7 @@
 ### 命令行一键启动（Linux / macOS / Windows）
 
 ```bash
-curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.5.0/deploy/docker-compose.yml &&
+curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/stone16/Invoice-Manager/v0.6.0/deploy/docker-compose.yml &&
   docker compose up -d
 ```
 
@@ -87,7 +88,11 @@ curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/stone16/Invoice
 3. 把 `INVOICE_IMAGE` 设为目标版本的完整镜像名并保存在项目环境中。若原有项目已显式配置此变量，请更新原配置，也检查终端导出的同名变量和 NAS 环境有没有覆盖它。将 app 原有的端口映射替换为 `127.0.0.1:15999:18080`。运行 `docker compose config` 查看合并后的完整配置，确认 `services.app.image` 为目标镜像，`services.app.ports` 只有一项（`host_ip: 127.0.0.1`、`published: "15999"`、`target: 18080`），且 db 没有发布端口。确认后运行 `docker compose pull app` 和 `docker compose up -d --no-deps app`。
 4. 在维护入口检查容器实际镜像及 OCI revision、`/api/health`、发票条目和原件下载。保持代理普通入口关闭，从另一台机器确认代理仍只提供维护响应或无法连接，且应用端口不可直连。已启用登录的实例还需经维护入口验证匿名读账本返回 401、各角色仍按原权限访问。验收后恢复应用原有的安全端口映射，用 `docker compose up -d --no-deps --force-recreate app` 重建容器。若使用宿主机代理，先用 `docker compose port app 18080` 核对实际绑定与代理配置的回环地址和端口一致，再恢复代理路由，并从另一台机器复核代理健康、直连受阻和已启用的登录边界。NAS 上也可在同一项目更新应用镜像并重建 app，沿用相同的备份与验证步骤。
 
+从 v0.5.0 升级到 v0.6.0 时，保留上面核验过的升级前备份和原镜像 digest，先以默认关闭 OIDC 的配置完成升级。已启用本地登录的实例应在维护入口验证本地管理员可登录。需要 SSO 时，再按[开启 OIDC](#开启-oidc)单独验收。
+
 ### 回退版本
+
+从 v0.6.0 回退到 v0.5.0 或更早版本时，按[回滚 OIDC](#回滚-oidc)恢复升级前备份并清空会话。以下镜像切换步骤适用于其余回退场景。
 
 先关闭普通入口并停写，应用仅发布到维护回环端口。恢复原 app 的其他配置，把 `INVOICE_IMAGE` 指向记录的原镜像（优先用实际记录的仓库 digest，例如 v0.4.0 为 `ghcr.io/stone16/invoice-manager@sha256:4a72763514b089edc3951e53629bc9bba3bf99900c45c5a320d4c54d1905a66b`），按升级步骤用 `docker compose config` 核对镜像和唯一的维护回环映射，再拉取并只重建 app。先用现有卷验证镜像版本、健康、票据和原件是否兼容。只有旧版无法读取当前数据或升级破坏数据时，才按后文恢复备份。覆盖前另存停写后的数据库和附件，评估并保留升级后新增的数据。
 
@@ -95,7 +100,7 @@ v0.4.0 历史模板自身仍默认 `latest`，使用它时务必显式设置上�
 
 ## 启用本地登录
 
-使用上表的 `0.5.0` 镜像与对应模板，先运行 `docker compose config --images` 核对 app 镜像。初始化前应用仍允许匿名访问，须先按下文隔离。启用登录后，所有人共用一本账。管理员管理账号、识别引擎和演示数据。记账员可以上传、编辑和删除账本记录。只读账号可以查询、查看原件和导出完整账本。发票的「归属人」仍是筛选标签。
+使用上表的 `0.6.0` 镜像与对应模板，先运行 `docker compose config --images` 核对 app 镜像。初始化前应用仍允许匿名访问，须先按下文隔离。启用登录后，所有人共用一本账。管理员管理账号、识别引擎和演示数据。记账员可以上传、编辑和删除账本记录。只读账号可以查询、查看原件和导出完整账本。发票的「归属人」仍是筛选标签。
 
 ### 接入 HTTPS 与维护隔离
 
@@ -120,13 +125,13 @@ v0.4.0 历史模板自身仍默认 `latest`，使用它时务必显式设置上�
 
 忘记管理员密码时，在部署终端执行 `docker compose exec app python -m app.cli reset-admin <用户名>`。命令会恢复或创建启用的管理员，并吊销该账号原有会话。
 
-回滚到旧镜像时按「回退版本」操作。旧镜像会忽略新增账号表，能访问旧应用的人都拥有完整账本权限。普通 VPN 只限制网络接入。
+回滚到旧镜像时按「回退版本」操作。v0.4.0 无本地登录，能访问该版本的人都拥有完整账本权限。普通 VPN 只限制网络接入。
 
 回升或从备份恢复时，先关闭代理入口并验证，再停止应用。若要覆盖现库，先把停写后的现库另存为新归档，检查 `pg_dump` 执行成功并用 `pg_restore --list` 验证归档。保留现库归档与恢复源，再执行恢复。启动新镜像到维护端口，备份当前数据库，再执行 `docker compose exec db psql -U postgres -d invoice_db -c 'DELETE FROM user_sessions;'` 清空会话。如果恢复的库尚未启用登录，重新执行首次初始化流程。经临时 HTTPS 入口核对用户列表、账号角色、启用状态并验证访问边界，再恢复正常代理入口。
 
 ## 开启 OIDC
 
-OIDC 默认关闭。仅在使用支持 OIDC 的镜像、已完成本地登录初始化并通过 [生产门禁 K1–K12 与 N16](../docs/oidc-sso.md#52-keycloak-容器全链路) 后开启普通入口。保留一名可用的本地管理员。先按「接入 HTTPS 与维护隔离」关闭普通入口，通过有效证书接入 HTTPS，并限制应用端口为回环或代理私有网络。
+v0.6.0 支持可选的 OIDC 单点登录，默认关闭。仅在已完成本地登录初始化并通过 [生产门禁 K1–K12 与 N16](../docs/oidc-sso.md#52-keycloak-容器全链路) 后开启普通入口。保留一名可用的本地管理员。先按「接入 HTTPS 与维护隔离」关闭普通入口，通过有效证书接入 HTTPS，并限制应用端口为回环或代理私有网络。
 
 1. 按 [厂商能力表与部署要求](../docs/oidc-sso.md#3-兼容性与适配点) 在单一 IdP 上创建机密 Web 客户端。允许 Authorization Code + PKCE S256 和 `client_secret_basic`，只登记 `https://invoice.example.com/api/auth/oidc/callback`（按实际域名及端口替换）。启用 ID Token 的组声明。生产 issuer、发现文档与授权、换票和 JWKS 端点均使用 HTTPS，发现地址由 issuer 推导。
 2. 原始 Compose 模板只给容器注入 `app.environment` 中列出的变量。项目 `.env` 主要用于 Compose 插值，应用持久卷的 `/data/.env` 不能向进程注入 OIDC secret。可在部署目录保存以下叠加文件，或在 NAS 项目的 `app.environment` 配置同样的变量。由部署终端或 NAS 的受保护环境配置向容器提供 `OIDC_CLIENT_SECRET`。示例的空映射从 Compose 进程环境继承该变量。
@@ -170,7 +175,7 @@ OIDC 默认关闭。仅在使用支持 OIDC 的镜像、已完成本地登录初
 
 ### 回滚 OIDC
 
-仅停用 SSO 时按应急恢复保留同一镜像。回退到 OIDC 之前的镜像时，按 [OIDC 备份恢复边界](../docs/oidc-sso.md#211-oidc-独有的安全风险) 先关 SSO、隔离应用到维护回环并停写，备份当前数据库和应用卷，再恢复已验证的升级前备份。恢复可能丢失升级后写入的数据，先评估影响。使用登录版库时，在回退启动前和回升接流量前分别清空 `user_sessions`，沿用上节本地登录的恢复命令。经维护 HTTPS 验证匿名拒绝、本地角色和恢复状态后再开放。若旧版没有本地登录，普通入口保持关闭，直到回升并验证登录，或由外置层提供等效认证和权限。
+仅停用 SSO 时按应急恢复保留同一镜像。从 v0.6.0 回退到 v0.5.0 等 OIDC 之前的版本时，按 [OIDC 备份恢复边界](../docs/oidc-sso.md#211-oidc-独有的安全风险) 先关 SSO、隔离应用到维护回环并停写，备份当前数据库和应用卷，再恢复已验证的升级前备份。恢复可能丢失升级后写入的数据，先评估影响。用记录的原镜像 digest 或上表中的固定版本选择回退镜像。使用登录版库时，在回退启动前和回升接流量前分别清空 `user_sessions`，沿用上节本地登录的恢复命令。经维护 HTTPS 验证匿名拒绝、本地角色和恢复状态后再开放。若旧版没有本地登录，普通入口保持关闭，直到回升并验证登录，或由外置层提供等效认证和权限。
 
 ---
 
@@ -186,7 +191,7 @@ ports:
 
 ### 2. 拉取 `ghcr.io` 镜像慢或拉取失败？
 - 可在 NAS 的 Docker 设置中配置网络代理或镜像加速源。
-- 若维护者已开启 Docker Hub 同步，可将 `image:` 替换为对应的 Docker Hub 镜像地址（或设置环境变量 `INVOICE_IMAGE=<namespace>/invoice-manager:0.5.0`）。
+- 若维护者已开启 Docker Hub 同步，可将 `image:` 替换为对应的 Docker Hub 镜像地址（或设置环境变量 `INVOICE_IMAGE=<namespace>/invoice-manager:0.6.0`）。
 
 ### 3. PDF 电子发票能识别，但手机拍的图片 / 扫描件识别失败或进程崩溃？
 这主要与 **x86 架构** 下部分老旧低功耗 NAS CPU（如 Intel J4125、N5105 等赛扬处理器）不支持 AVX 指令集有关，PaddlePaddle 预编译包在 x86 无 AVX 环境下执行图片 OCR 可能会报错或崩溃：
