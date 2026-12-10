@@ -47,15 +47,21 @@ def _url(value: object, field: str, *, allow_query: bool = False) -> SplitResult
     return url
 
 
+def _callback_origin(value: str) -> SplitResult:
+    public_url = _url(value, "PUBLIC_BASE_URL")
+    if public_url.path not in ("", "/") or (
+        public_url.scheme == "http" and (public_url.hostname not in LOOPBACK or not public_url.port)
+    ):
+        raise OidcConfigError("PUBLIC_BASE_URL", "invalid_origin")
+    return public_url
+
+
 def validate_oidc_settings(settings: Settings) -> str | None:
     """Return the discovery URL for an enabled, statically valid configuration."""
     if not settings.oidc_enabled:
         return None
 
-    public_url = _url(settings.public_base_url, "PUBLIC_BASE_URL")
-    if public_url.path not in ("", "/") or (public_url.scheme == "http" and not public_url.port):
-        raise OidcConfigError("PUBLIC_BASE_URL", "invalid_origin")
-
+    public_url = _callback_origin(settings.public_base_url)
     issuer = _url(settings.oidc_issuer, "OIDC_ISSUER")
     if issuer.scheme == "http":
         if public_url.scheme != "http":
@@ -65,7 +71,7 @@ def validate_oidc_settings(settings: Settings) -> str | None:
 
     discovery_url = settings.oidc_issuer.removesuffix("/") + DISCOVERY_PATH
     if settings.oidc_discovery_url:
-        if public_url.scheme != "http" or public_url.hostname not in LOOPBACK:
+        if public_url.scheme != "http":
             raise OidcConfigError("OIDC_DISCOVERY_URL", "development_only")
         override = _url(settings.oidc_discovery_url, "OIDC_DISCOVERY_URL")
         if settings.oidc_discovery_url != discovery_url and (
@@ -101,13 +107,13 @@ def check_discovery(
     metadata: object, *, expected_issuer: str, public_base_url: str,
     discovery_url: str | None = None,
 ) -> dict[str, str]:
+    public = _callback_origin(public_base_url)
     if not isinstance(metadata, dict):
         raise OidcConfigError("OIDC discovery", "invalid_metadata")
     if metadata.get("issuer") != expected_issuer:
         raise OidcConfigError("OIDC discovery issuer", "issuer_mismatch")
 
     issuer = _url(expected_issuer, "OIDC_ISSUER")
-    public = _url(public_base_url, "PUBLIC_BASE_URL")
     discovery = urlsplit(discovery_url) if discovery_url else issuer
     endpoints = {}
     for field in ENDPOINTS:
@@ -137,6 +143,7 @@ def check_discovery(
 
 async def fetch_discovery(settings: Settings, discovery_url: str) -> dict[str, str]:
     # Discovery is public. The HTTP client keeps TLS verification enabled and never follows redirects.
+    _callback_origin(settings.public_base_url)
     try:
         async with httpx.AsyncClient(trust_env=False) as client:
             response = await client.get(discovery_url)

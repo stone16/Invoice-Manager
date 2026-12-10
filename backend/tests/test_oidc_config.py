@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app import main
 from app.config import Settings
-from app.services.oidc_config import OidcConfigError, check_discovery, validate_oidc_settings
+from app.services.oidc_config import OidcConfigError, check_discovery, fetch_discovery, validate_oidc_settings
 
 PRODUCTION = {
     "public_base_url": "https://invoice.example.test",
@@ -72,6 +72,45 @@ def test_development_requires_explicit_safe_settings(override, field):
         validate_oidc_settings(Settings(_env_file=None, **{**DEVELOPMENT, **override}))
 
 
+@pytest.mark.parametrize("origin", [
+    "http://invoice.example.test:15173", "http://192.0.2.10:15173", "http://localhost",
+])
+def test_settings_and_metadata_reject_unsafe_callback_origin(origin):
+    settings = Settings(_env_file=None, **{**PRODUCTION, "public_base_url": origin})
+    with pytest.raises(OidcConfigError, match="PUBLIC_BASE_URL") as config_error:
+        validate_oidc_settings(settings)
+    with pytest.raises(OidcConfigError, match="PUBLIC_BASE_URL") as discovery_error:
+        check_discovery(METADATA, expected_issuer=settings.oidc_issuer, public_base_url=origin)
+    assert config_error.value.reason == discovery_error.value.reason == "invalid_origin"
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_explicit_loopback_callback_port_allows_development(host):
+    origin = f"http://{host}:15173"
+    settings = Settings(_env_file=None, **{**DEVELOPMENT, "public_base_url": origin})
+    assert validate_oidc_settings(settings) == settings.oidc_issuer + "/.well-known/openid-configuration"
+    metadata = {
+        **METADATA,
+        "issuer": settings.oidc_issuer,
+        "authorization_endpoint": "http://localhost:8180/auth",
+        "token_endpoint": "http://localhost:8180/token",
+        "jwks_uri": "http://localhost:8180/certs",
+    }
+    assert check_discovery(metadata, expected_issuer=settings.oidc_issuer,
+                           public_base_url=origin)["issuer"] == settings.oidc_issuer
+
+
+@pytest.mark.asyncio
+async def test_direct_fetch_rejects_unsafe_callback_before_opening_client(monkeypatch):
+    def unexpected_client(*args, **kwargs):
+        pytest.fail("Unsafe callback origin must be rejected before discovery")
+
+    monkeypatch.setattr("app.services.oidc_config.httpx.AsyncClient", unexpected_client)
+    settings = Settings(_env_file=None, **{**PRODUCTION, "public_base_url": "http://invoice.example.test:15173"})
+    with pytest.raises(OidcConfigError, match="PUBLIC_BASE_URL: invalid_origin"):
+        await fetch_discovery(settings, settings.oidc_issuer + "/.well-known/openid-configuration")
+
+
 def test_client_secret_is_process_only(monkeypatch, tmp_path):
     env = tmp_path / ".env"
     env.write_text("OIDC_CLIENT_SECRET=synthetic-dotenv-secret\n")
@@ -132,14 +171,19 @@ def test_default_startup_never_requests_discovery(run_app):
         assert client.get("/api/auth/oidc/callback").status_code == 404
 
 
-def test_production_gate_blocks_startup_before_db_or_discovery(run_app):
+@pytest.mark.parametrize("origin,reason", [
+    (PRODUCTION["public_base_url"], "production_gate"),
+    ("http://invoice.example.test:15173", "invalid_origin"),
+])
+def test_unsafe_or_production_callback_blocks_startup_before_db_or_discovery(run_app, origin, reason):
     def unexpected_request(request):
-        pytest.fail("Production gate must run before discovery")
+        pytest.fail("Callback origin must be checked before discovery")
 
     with pytest.raises(OidcConfigError) as exc:
-        with run_app(Settings(_env_file=None, **PRODUCTION), unexpected_request):
+        settings = Settings(_env_file=None, **{**PRODUCTION, "public_base_url": origin})
+        with run_app(settings, unexpected_request):
             pytest.fail("The production app must not start with OIDC enabled")
-    assert exc.value.reason == "production_gate"
+    assert exc.value.reason == reason
     main.init_db.assert_not_awaited()
 
 
