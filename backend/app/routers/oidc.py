@@ -200,13 +200,15 @@ async def callback(request: Request, db: AsyncSession = Depends(get_db)):
     if not browser:
         return failure
 
+    # Return the two secret columns directly, without ORM primary-key bookkeeping.
+    attempts = OidcLoginAttempt.__table__
     async with db.begin():
         attempt = (await db.execute(
-            delete(OidcLoginAttempt).where(
-                OidcLoginAttempt.state_hash == state_hash,
-                OidcLoginAttempt.browser_hash == digest(browser),
-                OidcLoginAttempt.expires_at > func.now(),
-            ).returning(OidcLoginAttempt.nonce, OidcLoginAttempt.code_verifier)
+            delete(attempts).where(
+                attempts.c.state_hash == state_hash,
+                attempts.c.browser_hash == digest(browser),
+                attempts.c.expires_at > func.now(),
+            ).returning(attempts.c.nonce, attempts.c.code_verifier)
         )).one_or_none()
 
     if attempt is None:

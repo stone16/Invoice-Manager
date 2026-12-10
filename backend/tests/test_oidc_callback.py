@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
@@ -271,10 +272,12 @@ async def test_expired_attempt_cannot_exchange_and_next_login_prunes_it(flow):
     await assert_attempt(sessions, attempt, False)
 
 
-async def test_concurrent_callbacks_only_one_enters_token_endpoint(flow, env):
-    client, sessions, calls, _, issue = flow
+@pytest.mark.parametrize("_iteration", range(int(os.getenv("OIDC_CALLBACK_RACE_REPEATS", "1"))))
+async def test_concurrent_callbacks_only_one_enters_token_endpoint(flow, env, _iteration):
+    client, sessions, calls, provider, issue = flow
     _, _, schema = env
     _, attempt = await start(client)
+    stored = await assert_attempt(sessions, attempt, True)
     issue(attempt["nonce"])
     state_hash = hashlib.sha256(attempt["state"].encode()).hexdigest()
     async with asyncio.TaskGroup() as callbacks:
@@ -289,12 +292,13 @@ async def test_concurrent_callbacks_only_one_enters_token_endpoint(flow, env):
             async with sessions() as observer:
                 await wait_blocked(observer, schema, "DELETE FROM oidc_login_attempts", count=2)
             assert calls == ["openid-configuration"]
+    assert calls == ["openid-configuration", "token", "jwks"]
+    assert provider["form"]["code_verifier"] == [stored.code_verifier]
     responses = {response.headers["location"]: response for response in (task.result() for task in requests)}
     assert responses.keys() == {SUCCESS, FAILURE}
     assert_result(responses[SUCCESS], SUCCESS)
     assert_result(responses[FAILURE], FAILURE)
     assert "set-cookie" not in responses[FAILURE].headers
-    assert calls == ["openid-configuration", "token", "jwks"]
     await assert_attempt(sessions, attempt, False)
 
 
