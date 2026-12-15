@@ -1,6 +1,7 @@
 """Synthetic deliveries against the same isolated PG16 fixture as authorization."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from hashlib import sha256
 from io import BytesIO
 from zipfile import ZipFile
@@ -13,6 +14,7 @@ from app.config import get_settings
 from app.database import init_db
 from app.models.ingestion import IngestionCandidate, IngestionItem, ParseJob
 from app.models.invoice import Invoice, InvoiceStatus, OcrResult, ParsingDiff
+from app.models.reimbursement_set import ReimbursementSetItem
 from app.models.user import AuthState
 from app.services import ingestion, invoice_service, worker
 from invoice_core.parsers.structured import Budget, MAX_FILE_BYTES
@@ -114,6 +116,9 @@ async def test_disabled_auth_recovery_and_stale_generation(env):
     await expire(sessions)
     assert not await worker.claim(sessions)
     await enable(sessions)
+    assert not await worker.claim(sessions)
+    async with sessions.begin() as db:
+        await db.execute(update(ParseJob).values(available_at=func.now()))
     second = await worker.claim(sessions)
     assert second.generation > first.generation
     assert not await worker.finish(sessions, first, parsed)
@@ -155,60 +160,185 @@ async def sign_in(env, monkeypatch):
     return client, sessions
 
 
-@pytest.mark.parametrize("action", ["edit", "confirm", "resolve", "attach", "detach", "delete_set", "delete"])
-async def test_human_change_wins_before_any_ocr_or_diff_is_removed(env, monkeypatch, action):
+@asynccontextmanager
+async def during_parse(monkeypatch, request, *, resume=None):
+    """Stop the first parse after dispatch while other HTTP requests use separate connections."""
+    started = asyncio.Event()
+    resume = resume or asyncio.Event()
+    parse = invoice_service.parse_original
+
+    async def pause(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            await resume.wait()
+        return await parse(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(invoice_service, "parse_original", pause)
+        task = asyncio.create_task(request)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            yield task
+        finally:
+            resume.set()
+            await asyncio.wait_for(task, timeout=5)
+
+
+@pytest.mark.parametrize("preset", ["owner", "batch_owner", "set", "both"])
+async def test_web_upload_presets_keep_running_and_waiting_parses(env, monkeypatch, preset):
     client, sessions = await sign_in(env, monkeypatch)
-    await deliver(sessions, "one")
-    assert await worker.run_once(sessions)
-    await deliver(sessions, "two", b"<Einvoice/>")
-    assert await worker.run_once(sessions)
-    async with sessions.begin() as db:
-        invoice = await db.scalar(select(Invoice).where(Invoice.invoice_number == NUMBER))
-        path = f"/api/invoices/{invoice.id}"
-        old_ocr = await db.scalar(select(OcrResult.id).filter_by(invoice_id=invoice.id))
-        diff = ParsingDiff(invoice_id=invoice.id, field_name="item_name", ocr_value="Test", resolved=1)
-        db.add(diff)
     sets = "/api/reimbursement-sets"
-    payload = {"name": "Test set", "invoice_ids": [invoice.id]}
-    if action in ("detach", "delete_set"):
-        created = await client.post(sets, json=payload)
-        set_url = f"{sets}/{created.json()['id']}"
+    set_id = (await client.post(sets, json={"name": "Test"})).json()["id"]
+    second = XML.replace(NUMBER.encode(), b"00000000000000000002")
+    files = [("files", ("one.xml", XML)), ("files", ("two.xml", second))]
+    async with during_parse(monkeypatch, client.post("/api/invoices/upload", files=files)) as upload:
+        async with sessions() as db:
+            assert (await db.scalars(select(Invoice.status).order_by(Invoice.id))).all() == [
+                InvoiceStatus.PROCESSING, InvoiceStatus.UPLOADED,
+            ]
+        if preset in ("owner", "both"):
+            for i in (1, 2):
+                assert (await client.patch(f"/api/invoices/{i}", json={"owner": "Staff"})).is_success
+        if preset == "batch_owner":
+            payload = {"invoice_ids": [1, 2], "owner": "Staff"}
+            assert (await client.post("/api/invoices/batch-update", json=payload)).is_success
+        if preset in ("set", "both"):
+            assert (await client.post(f"{sets}/{set_id}/items", json={"invoice_ids": [1, 2]})).is_success
+
+    assert [item["id"] for item in upload.result().json()] == [1, 2]
+    async with sessions() as db:
+        rows = (await db.scalars(select(Invoice).order_by(Invoice.id))).all()
+        assert all(row.status == InvoiceStatus.CONFIRMED and row.item_name == "Test" for row in rows)
+        assert [row.owner for row in rows] == [None if preset == "set" else "Staff"] * 2
+        members = await db.scalars(select(ReimbursementSetItem.invoice_id).filter_by(set_id=set_id))
+        assert set(members) == ({1, 2} if preset in ("set", "both") else set())
+        assert await db.scalar(select(func.count(OcrResult.id))) == 2
+        assert await db.scalar(select(func.count(ParseJob.id)).filter_by(state="done")) == 2
+
+
+async def test_batch_reparse_survives_removal_and_deletion_of_reimbursement_set(env, monkeypatch):
+    client, sessions = await sign_in(env, monkeypatch)
+    files = [("files", ("one.xml", XML)), ("files", ("two.xml", XML))]
+    assert (await client.post("/api/invoices/upload", files=files)).is_success
+    payload = {"invoice_ids": [1, 2]}
+    sets = "/api/reimbursement-sets"
+    created = await client.post(sets, json={"name": "Test", **payload})
+    path = f"{sets}/{created.json()['id']}"
+    request = client.post("/api/invoices/batch-reprocess", json=payload)
+    async with during_parse(monkeypatch, request) as batch:
+        assert (await client.delete(path + "/items/1")).is_success
+        assert (await client.delete(path)).is_success
+    assert batch.result().json()["count"] == 2
+    async with sessions() as db:
+        assert not await db.scalar(select(ReimbursementSetItem.id))
+        assert await db.scalar(select(func.count(ParseJob.id)).filter_by(state="done")) == 4
+        assert (await db.scalars(select(Invoice.status))).all() == [InvoiceStatus.CONFIRMED] * 2
+
+
+async def test_field_edits_cancel_upload_without_stranding_processing(env, monkeypatch):
+    client, sessions = await sign_in(env, monkeypatch)
+    files = [("files", ("one.xml", XML)), ("files", ("two.xml", XML))]
+    async with during_parse(monkeypatch, client.post("/api/invoices/upload", files=files)):
+        for i in (1, 2):
+            result = await client.patch(f"/api/invoices/{i}", json={"owner": "Staff", "item_name": "Manual"})
+            assert result.is_success
+    async with sessions() as db:
+        rows = (await db.scalars(select(Invoice))).all()
+        assert len(rows) == 2 and all(row.status == InvoiceStatus.UPLOADED and row.item_name == "Manual" for row in rows)
+        assert not await db.scalar(select(OcrResult.id))
+        assert await db.scalar(select(func.count(ParseJob.id)).filter_by(state="superseded")) == 2
+
+
+@pytest.mark.parametrize("action", ["edit", "confirm", "resolve", "batch_status", "delete"])
+async def test_human_change_wins_during_http_reprocess(env, monkeypatch, action):
+    client, sessions = await sign_in(env, monkeypatch)
+    files = [("files", ("one.xml", XML)), ("files", ("two.xml", b"<Einvoice/>"))]
+    assert (await client.post("/api/invoices/upload", files=files)).is_success
+    path = "/api/invoices/1"
     async with sessions.begin() as db:
-        job_id = await worker.enqueue_reprocess(db, invoice.id)
-    ticket = await worker.claim(sessions)
-    assert ticket.job_id == job_id
-    assert (await client.post(path + "/process")).status_code == 409
-    assert (await client.post("/api/invoices/batch-reprocess", json={"invoice_ids": [2, 1]})).status_code == 409
+        old_ocr = await db.scalar(select(OcrResult.id).filter_by(invoice_id=1))
+        diff = ParsingDiff(invoice_id=1, field_name="item_name", ocr_value="Test", resolved=1)
+        db.add(diff)
+    async with during_parse(monkeypatch, client.post(path + "/process")) as reparse:
+        assert not await worker.claim(sessions)
+        assert (await client.post(path + "/process")).status_code == 409
+        batch = await client.post("/api/invoices/batch-reprocess", json={"invoice_ids": [2, 1]})
+        assert batch.status_code == 409
+        if action == "edit":
+            response = await client.patch(path, json={"item_name": "Manual"})
+        elif action == "confirm":
+            response = await client.post(path + "/confirm")
+        elif action == "resolve":
+            response = await client.post(path + f"/diffs/{diff.id}/resolve",
+                                         json={"source": "custom", "custom_value": "Manual"})
+        elif action == "batch_status":
+            response = await client.post("/api/invoices/batch-update",
+                                         json={"invoice_ids": [1], "status": InvoiceStatus.REIMBURSED.value})
+        else:
+            response = await client.delete(path)
+        assert response.is_success
+    assert reparse.result().status_code == 409
     async with sessions() as db:
         assert (await db.get(Invoice, 2)).status == InvoiceStatus.REVIEWING
-        assert await db.scalar(select(OcrResult.id).filter_by(invoice_id=2))
-    if action == "edit":
-        response = await client.patch(path, json={"item_name": "Manual"})
-    elif action == "confirm":
-        response = await client.post(path + "/confirm")
-    elif action == "resolve":
-        response = await client.post(path + f"/diffs/{diff.id}/resolve", json={"source": "custom", "custom_value": "Manual"})
-    elif action == "attach":
-        response = await client.post(sets, json=payload)
-    elif action == "detach":
-        response = await client.delete(set_url + f"/items/{invoice.id}")
-    elif action == "delete_set":
-        response = await client.delete(set_url)
-    else:
-        response = await client.delete(path)
-    assert response.is_success
-    parsed = await invoice_service.parse_original(b"<Einvoice/>", "xml")
-    assert not await worker.finish(sessions, ticket, parsed)
-    async with sessions() as db:
-        assert (await db.get(ParseJob, job_id)).state == "superseded"
-        current = await db.get(Invoice, invoice.id)
+        assert await db.scalar(select(func.count(ParseJob.id)).filter_by(invoice_id=2)) == 1
+        assert await db.scalar(select(func.count(ParseJob.id)).filter_by(state="superseded")) == 1
+        current = await db.get(Invoice, 1)
         if action == "delete":
             assert not current
             return
-        assert current.status == InvoiceStatus.CONFIRMED
+        assert current.status == (InvoiceStatus.REIMBURSED if action == "batch_status" else InvoiceStatus.CONFIRMED)
         assert current.item_name == ("Manual" if action in ("edit", "resolve") else "Test")
         assert await db.get(OcrResult, old_ocr)
         assert await db.get(ParsingDiff, diff.id)
+
+
+@pytest.mark.parametrize("old_first", [True, False])
+async def test_old_upload_cannot_reset_newer_manual_parse(env, monkeypatch, old_first):
+    client, sessions = await sign_in(env, monkeypatch)
+    request = client.post("/api/invoices/upload", files={"files": ("one.xml", XML)})
+    resume = asyncio.Event()
+    async with during_parse(monkeypatch, request, resume=resume) as upload:
+        await expire(sessions)
+        assert not await worker.claim(sessions)
+        async with during_parse(monkeypatch, client.post("/api/invoices/1/process")) as reparse:
+            if old_first:
+                resume.set()
+                await asyncio.wait_for(upload, timeout=5)
+                async with sessions() as db:
+                    assert (await db.get(Invoice, 1)).status == InvoiceStatus.PROCESSING
+        assert reparse.result().is_success
+    assert upload.result().is_success
+    async with sessions() as db:
+        assert (await db.get(Invoice, 1)).status == InvoiceStatus.CONFIRMED
+        assert (await db.scalars(select(ParseJob.state).order_by(ParseJob.id))).all() == ["superseded", "done"]
+        assert await db.scalar(select(func.count(OcrResult.id))) == 1
+
+
+async def test_candidate_conflict_does_not_wait_behind_batch_edit(env, monkeypatch):
+    client, sessions = await sign_in(env, monkeypatch)
+    files = [("files", ("one.xml", XML)), ("files", ("two.xml", XML))]
+    assert (await client.post("/api/invoices/upload", files=files)).is_success
+    await deliver(sessions, "candidate", XML.replace(b"10.00", b"11.00"))
+    ticket = await worker.claim(sessions)
+    parsed = await invoice_service.parse_original(ticket.data, ticket.file_type)
+    # Hold the higher ID while the batch locks the lower one. Conflict detection
+    # needs only a stable reference to the first invoice, not its mutable fields.
+    async with sessions() as db:
+        await db.scalar(select(Invoice.id).filter_by(id=2).with_for_update(key_share=True))
+        batch = asyncio.create_task(client.post("/api/invoices/batch-update", json={
+            "invoice_ids": [2, 1], "status": InvoiceStatus.REIMBURSED.value,
+        }))
+        try:
+            await wait_blocked(db, env[2], "FROM invoices")
+            assert await asyncio.wait_for(worker.finish(sessions, ticket, parsed), timeout=3)
+        finally:
+            await db.rollback()
+            await batch
+    assert batch.result().is_success
+    async with sessions() as db:
+        candidate = (await db.scalars(select(IngestionCandidate))).one()
+        assert candidate.state == "conflict" and candidate.invoice_id == 1
+        assert (await db.scalars(select(Invoice.status))).all() == [InvoiceStatus.REIMBURSED] * 2
 
 
 async def test_default_offline_even_on_reprocess_but_manual_still_uses_vision(env, monkeypatch):
@@ -366,30 +496,45 @@ async def test_expiry_during_write_rolls_back_publication(env, monkeypatch):
     async with sessions() as db:
         assert not await db.scalar(select(Invoice.id))
         assert await db.scalar(select(IngestionCandidate.file_data)) == XML
-    assert (await worker.claim(sessions)).generation == 2
-
-
-async def test_delete_can_commit_while_reparse_is_waiting_for_invoice(env):
-    _, sessions, schema = env
-    await enable(sessions)
-    await deliver(sessions, "first")
-    assert await worker.run_once(sessions)
-    async with sessions.begin() as db:
-        await worker.enqueue_reprocess(db, 1)
-    async with sessions.begin() as db:
-        await db.scalar(select(Invoice.id).filter_by(id=1).with_for_update())
-        assert not await asyncio.wait_for(worker.claim(sessions), timeout=2)
-    ticket = await worker.claim(sessions)
-    parsed = await invoice_service.parse_original(XML, "xml")
-    async with sessions.begin() as db:
-        row = await db.scalar(select(Invoice).filter_by(id=1).with_for_update())
-        pending = asyncio.create_task(worker.finish(sessions, ticket, parsed))
-        await wait_blocked(db, schema, "FROM invoices")
-        await db.delete(row)
-    assert not await pending
+    assert not await worker.claim(sessions)
     async with sessions() as db:
-        assert not await db.scalar(select(Invoice.id))
-        assert (await db.get(ParseJob, ticket.job_id)).state == "superseded"
+        assert (await db.get(ParseJob, ticket.job_id)).failures == 1
+
+
+async def test_expired_leases_yield_to_healthy_work_and_exhaust_shared_budget(env):
+    _, sessions, _ = env
+    await enable(sessions)
+    await deliver(sessions, "crash")
+    broken = await worker.claim(sessions)
+    await deliver(sessions, "healthy", b"<Einvoice/>")
+    parsed = await invoice_service.parse_original(XML, "xml")
+    for attempt, seconds in enumerate([30, 120, 600, 1800, None], 1):
+        if attempt == 3:
+            assert await worker.fail(sessions, broken)
+        else:
+            await expire(sessions)
+        next_job = await worker.claim(sessions)
+        if attempt == 1:
+            assert next_job and next_job.data == b"<Einvoice/>"
+            assert await worker.finish(sessions, next_job, await invoice_service.parse_original(next_job.data, "xml"))
+        else:
+            assert not next_job
+        assert not await worker.finish(sessions, broken, parsed)
+        assert not await worker.heartbeat(sessions, broken)
+        assert not await worker.fail(sessions, broken)
+        async with sessions.begin() as db:
+            job = await db.get(ParseJob, broken.job_id)
+            assert job.failures == job.generation == attempt
+            assert await db.scalar(select(func.count(Invoice.id))) == 1
+            assert (await db.get(IngestionCandidate, job.candidate_id)).file_data == XML
+            if seconds:
+                remaining = (job.available_at - await db.scalar(select(func.now()))).total_seconds()
+                assert job.state == "queued" and seconds * 0.9 - 2 <= remaining <= seconds * 1.1
+                job.available_at = func.now()
+            else:
+                assert job.state == "failed"
+        broken = await worker.claim(sessions)
+    assert not broken
 
 
 async def test_manual_reparse_keeps_previous_result_when_write_fails(env, monkeypatch):

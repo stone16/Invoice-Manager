@@ -23,25 +23,8 @@ BACKOFF = (30, 120, 600, 1800)
 class Claim:
     job_id: int
     generation: int
-    invoice_id: int | None
     data: bytes
     file_type: str
-
-
-async def enqueue_reprocess(db, invoice_id):
-    """Explicit local reparse request. Never enqueue this for a duplicate delivery."""
-    if not await ingestion.enabled(db):
-        return None
-    invoice = await db.scalar(select(Invoice).filter_by(id=invoice_id).with_for_update())
-    if not invoice or await busy(db, [invoice_id]) or await db.scalar(
-        select(ParseJob.id).filter_by(invoice_id=invoice_id, revision=invoice.revision, state="queued")
-    ):
-        return None
-    job = ParseJob(invoice_id=invoice_id, revision=invoice.revision)
-    db.add(job)
-    await db.flush()
-    await log_audit_no_commit(db, "parse_job", job.id, "queued")
-    return job.id
 
 
 async def retry_failed(db, job_id):
@@ -58,10 +41,10 @@ async def retry_failed(db, job_id):
     return True
 
 
-async def busy(db, ids, *, excluding=None):
+async def busy(db, ids):
     """Called with target invoices locked, in ascending order for batches."""
     return await db.scalar(select(ParseJob.id).where(
-        ParseJob.id != excluding, ParseJob.invoice_id.in_(ids), ParseJob.state.in_(("leased", "manual")),
+        ParseJob.invoice_id.in_(ids), ParseJob.state == "manual",
         ParseJob.lease_until > func.now(),
     ).limit(1))
 
@@ -79,22 +62,18 @@ async def reserve_manual(db, invoice):
 
 
 async def process_manual(db, job_id, *, max_retries=0, user_id=None):
-    """Manual uploads retain configured vision. Imported rows always stay local."""
+    """Return True on success, False on parse failure, None if superseded."""
     for attempt in range(max_retries + 1):
         job = await db.scalar(select(ParseJob).filter_by(id=job_id).execution_options(populate_existing=True))
         if not job or job.state != "manual":
-            return False
+            return None
         invoice = await db.scalar(select(Invoice).filter_by(id=job.invoice_id)
                                   .execution_options(populate_existing=True).with_for_update(key_share=True))
         if not invoice or invoice.revision != job.revision:
-            await _supersede(db, job)
+            await _supersede(db, job, invoice)
             await db.commit()
-            return False
+            return None
         # A batch can wait behind earlier files. Start its timeout at dispatch.
-        if await busy(db, [invoice.id], excluding=job.id):
-            await _supersede(db, job)
-            await db.commit()
-            return False
         job.lease_until = await db.scalar(select(func.clock_timestamp())) + MANUAL_TIMEOUT
         if invoice.status == InvoiceStatus.UPLOADED:
             invoice.status = InvoiceStatus.PROCESSING
@@ -114,9 +93,9 @@ async def process_manual(db, job_id, *, max_retries=0, user_id=None):
         if (not invoice or invoice.revision != job.revision or job.state != "manual"
                 or job.lease_until <= await db.scalar(select(func.clock_timestamp()))):
             if job.state == "manual":
-                await _supersede(db, job)
+                await _supersede(db, job, invoice)
             await db.commit()
-            return False
+            return None
         if parsed:
             number = digital_number(parsed.fields)
             if number:
@@ -144,7 +123,13 @@ async def process_manual(db, job_id, *, max_retries=0, user_id=None):
         return bool(parsed)
 
 
-async def _supersede(db, job):
+async def _supersede(db, job, invoice):
+    # The caller holds the invoice lock. A newer reservation owns PROCESSING,
+    # even if it has not started parsing yet.
+    if invoice and invoice.status == InvoiceStatus.PROCESSING and not await db.scalar(
+        select(ParseJob.id).where(ParseJob.invoice_id == invoice.id, ParseJob.revision > job.revision).limit(1)
+    ):
+        invoice.status = InvoiceStatus.UPLOADED
     job.state = "superseded"
     await log_audit_no_commit(db, "parse_job", job.id, job.state)
 
@@ -157,31 +142,20 @@ async def claim(sessions):
             (ParseJob.state == "queued") & (ParseJob.available_at <= func.now()),
             (ParseJob.state == "leased") & (ParseJob.lease_until <= func.now()),
         )
-        available = select(ParseJob).where(due).order_by(ParseJob.available_at, ParseJob.id)
-        while job := await db.scalar(
-            available
-            .limit(1).with_for_update(skip_locked=True)
-        ):
-            if job.candidate_id:
-                original = await db.get(IngestionCandidate, job.candidate_id)
-            else:
-                # Deletion locks the invoice before nulling the job FK. Never wait
-                # on a locked invoice while holding its job in the reverse order.
-                original = await db.scalar(
-                    select(Invoice).filter_by(id=job.invoice_id).with_for_update(skip_locked=True)
-                )
-                if not original and job.invoice_id is not None:
-                    available = available.where(ParseJob.id != job.id)
-                    continue
-                if not original or original.revision != job.revision or await busy(db, [original.id]):
-                    await _supersede(db, job)
-                    continue
+        available = (
+            select(ParseJob).where(ParseJob.candidate_id.is_not(None), due)
+            .order_by(ParseJob.available_at, ParseJob.id).limit(1).with_for_update(skip_locked=True)
+        )
+        while job := await db.scalar(available):
             if job.state == "leased":
-                await log_audit_no_commit(db, "parse_job", job.id, "recovered")
+                await log_audit_no_commit(db, "parse_job", job.id, "expired")
+                await _record_failure(db, job)
+                continue
+            original = await db.get(IngestionCandidate, job.candidate_id)
             job.state = "leased"
             job.generation += 1
             job.lease_until = await db.scalar(select(func.clock_timestamp())) + LEASE
-            return Claim(job.id, job.generation, job.invoice_id, original.file_data, original.file_type)
+            return Claim(job.id, job.generation, original.file_data, original.file_type)
 
 
 async def _owned(db, ticket):
@@ -189,7 +163,7 @@ async def _owned(db, ticket):
         return None
     job = await db.scalar(select(ParseJob).where(
         ParseJob.id == ticket.job_id, ParseJob.generation == ticket.generation,
-        ParseJob.state == "leased",
+        ParseJob.candidate_id.is_not(None), ParseJob.state == "leased",
     ).with_for_update())
     if job and job.lease_until > await db.scalar(select(func.clock_timestamp())):
         return job
@@ -210,23 +184,28 @@ async def fail(sessions, ticket):
         job = await _owned(db, ticket)
         if not job:
             return False
-        if job.failures < len(BACKOFF):
-            delay = BACKOFF[job.failures] * uniform(0.9, 1.1)
-            job.available_at = await db.scalar(select(func.clock_timestamp())) + timedelta(seconds=delay)
-            job.state = "queued"
-        else:
-            job.state = "failed"
-        job.failures += 1
-        await log_audit_no_commit(db, "parse_job", job.id, job.state)
+        await _record_failure(db, job)
         return True
 
 
-async def _conflict(db, number, exclude_id=None):
+async def _record_failure(db, job):
+    job.lease_until = None
+    if job.failures < len(BACKOFF):
+        delay = BACKOFF[job.failures] * uniform(0.9, 1.1)
+        job.available_at = await db.scalar(select(func.clock_timestamp())) + timedelta(seconds=delay)
+        job.state = "queued"
+    else:
+        job.state = "failed"
+    job.failures += 1
+    await log_audit_no_commit(db, "parse_job", job.id, job.state)
+
+
+async def _conflict(db, number):
     if not number:
         return None
     await ingestion.lock_key(db, number)
     return await db.scalar(
-        select(Invoice.id).where(func.trim(Invoice.invoice_number) == number, Invoice.id != exclude_id)
+        select(Invoice.id).where(func.trim(Invoice.invoice_number) == number)
         .order_by(Invoice.id).limit(1).with_for_update(read=True, key_share=True)
     )
 
@@ -269,25 +248,10 @@ async def _publish(db, job, parsed):
 
 async def finish(sessions, ticket, parsed):
     async with sessions.begin() as db:
-        invoice = None
-        if ticket.invoice_id is not None:
-            invoice = await db.scalar(
-                select(Invoice).filter_by(id=ticket.invoice_id).with_for_update(key_share=True)
-            )
         job = await _owned(db, ticket)
         if not job:
             return False
-        if job.candidate_id:
-            await _publish(db, job, parsed)
-        else:
-            if not invoice or invoice.id != job.invoice_id or invoice.revision != job.revision or await _conflict(
-                db, digital_number(parsed.fields), invoice.id,
-            ):
-                await _supersede(db, job)
-                return False
-            if job.lease_until <= await db.scalar(select(func.clock_timestamp())):
-                return False
-            await invoice_service.store_parsed(db, invoice, parsed)
+        await _publish(db, job, parsed)
         await db.flush()
         # Locks, including a conflicting manual edit, can outlast the lease.
         if job.lease_until <= await db.scalar(select(func.clock_timestamp())):

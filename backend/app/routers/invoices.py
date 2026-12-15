@@ -1095,7 +1095,9 @@ async def _do_update_invoice(
 
     # Capture old values for audit
     update_dict = update_data.model_dump(exclude_unset=True)
-    invoice.revision += 1
+    # Owner presets are independent of the fields replaced by parsing.
+    if update_dict.keys() - {"owner"}:
+        invoice.revision += 1
     number = digital_number(update_dict)
     if number:
         await ingestion.lock_key(db, number)
@@ -1185,7 +1187,10 @@ async def batch_update_invoices(
     db: AsyncSession = Depends(get_db)
 ):
     """批量更新发票状态/归属人"""
-    query = select(Invoice).where(Invoice.id.in_(batch_request.invoice_ids)).order_by(Invoice.id).with_for_update()
+    query = (
+        _select_invoice_meta().where(Invoice.id.in_(batch_request.invoice_ids))
+        .order_by(Invoice.id).with_for_update(key_share=True)
+    )
     result = await db.execute(query)
     invoices = result.scalars().all()
 
@@ -1197,12 +1202,12 @@ async def batch_update_invoices(
         if batch_request.status is not None:
             old_values["status"] = invoice.status.value if invoice.status else None
             invoice.status = batch_request.status
+            invoice.revision += 1
             new_values["status"] = batch_request.status.value
         if batch_request.owner is not None:
             old_values["owner"] = invoice.owner
             invoice.owner = batch_request.owner
             new_values["owner"] = batch_request.owner
-        invoice.revision += 1
         updated_count += 1
 
         # Audit log for each invoice
@@ -1280,7 +1285,7 @@ async def batch_reprocess_invoices(
     if not batch_request.invoice_ids:
         raise HTTPException(status_code=400, detail="请选择要重新解析的发票")
     query = _select_invoice_meta().where(Invoice.id.in_(batch_request.invoice_ids)).order_by(Invoice.id)
-    invoices = (await db.execute(query.with_for_update())).scalars().all()
+    invoices = (await db.execute(query.with_for_update(key_share=True))).scalars().all()
     if not invoices:
         raise HTTPException(status_code=404, detail="未找到要重新解析的发票")
     if await worker.busy(db, [invoice.id for invoice in invoices]):
@@ -1303,7 +1308,7 @@ async def process_invoice(
     db: AsyncSession = Depends(get_db)
 ):
     """处理发票：运行OCR解析"""
-    query = select(Invoice).where(Invoice.id == invoice_id).with_for_update()
+    query = _select_invoice_meta().where(Invoice.id == invoice_id).with_for_update(key_share=True)
     result = await db.execute(query)
     invoice = result.scalar_one_or_none()
 
@@ -1316,6 +1321,8 @@ async def process_invoice(
     await db.commit()
     success = await worker.process_manual(db, job_id, user_id=get_client_info(request)["user_id"])
 
+    if success is None:
+        raise HTTPException(status_code=409, detail="发票已变更或解析已过期，请刷新后重试")
     if success:
         await log_audit_no_commit(db, "invoice", invoice_id, "process", **get_client_info(request))
         await db.commit()
