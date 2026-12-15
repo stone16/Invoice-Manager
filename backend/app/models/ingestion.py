@@ -83,5 +83,3 @@ class HistoryLine(Base):
     status = Column(String(16))
     fields = Column(JSON)
     expires_at = Column(DateTime(timezone=True), index=True)
-    destination = Column(String(64))
-    consent_until = Column(DateTime(timezone=True))

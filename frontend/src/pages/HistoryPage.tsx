@@ -18,7 +18,7 @@ type Plan = Batch & { count: number; rejected: number; duplicates: number; same_
 type Item = {
   id: number; name: string; invoice_id: number | null; target: number | null; number: string | null;
   status: string; result: string; amount: string; reason: string; stored: boolean; expires: string | null;
-  failures: number; next: string | null; consent_until: string | null;
+  failures: number; next: string | null;
 };
 type Receipt = Batch & { volume_paused: boolean; admin_active: boolean; counts: Record<string, number>; amount: string; items: Item[]; total: number };
 type Index = {
@@ -181,9 +181,8 @@ export default function HistoryPage() {
                   return <Space wrap>
                     {row.invoice_id && <Link to={'/invoices/' + row.invoice_id}>票据 #{row.invoice_id}</Link>}
                     {row.stored && <a href={'/api' + url + path}>下载原件</a>}
-                    {row.consent_until && <Button onClick={() => act(path, 'revoke')}>撤回授权</Button>}
-                    {ready && row.result === 'failed' && <>
-                      <Button disabled={busy} onClick={() => act(path, 'retry')}>重试</Button>
+                    {ready && row.result === 'failed' && row.stored && <>
+                      {row.reason !== 'ocr_disabled' && <Button disabled={busy} onClick={() => act(path, 'retry')}>重试</Button>}
                       <Button onClick={() => setSupplement(row)}>补录</Button>
                     </>}
                     {ready && row.result === 'conflict' && <>

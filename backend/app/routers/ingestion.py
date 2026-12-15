@@ -1,7 +1,7 @@
 """Administrative history imports. No source path or archive name enters the shared ledger."""
 
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from hashlib import sha256
 from secrets import token_hex
@@ -42,8 +42,6 @@ router = APIRouter(dependencies=[Depends(guard)])
 
 async def audit(db, request, batch, action, item_id=None):
     detail = {"item_id": item_id} if item_id else {}
-    if action == "grant":
-        detail["destination"] = get_settings().history_destination
     await log_audit_no_commit(db, "history_batch", batch.id, action,
                               user_id=str(request.state.actor.id), new_value=detail or None)
     await db.commit()
@@ -68,8 +66,7 @@ async def index(request: Request, page: int = Query(1, ge=1, le=1000000), db=Dep
     batches = (await db.scalars(select(HistoryBatch).order_by(HistoryBatch.id.desc())
                                 .offset((page - 1) * 25).limit(25))).all()
     result = {"batches": [summary(b) for b in batches], "capacity": await history.capacity(db),
-              "backfill": bool(await db.scalar(select(Invoice.id).filter_by(file_sha256=None).limit(1))),
-              "external_enabled": False}
+              "backfill": bool(await db.scalar(select(Invoice.id).filter_by(file_sha256=None).limit(1)))}
     await db.rollback()
     try:
         result["directories"] = await run_in_threadpool(history.directories)
@@ -217,9 +214,7 @@ async def receipt(token: str, request: Request, page: int = Query(1, ge=1, le=50
                       "status": line.status, "amount": str(line.amount) if line.amount is not None else None,
                       "invoice_id": item.invoice_id, "target": target, "number": number, "format": fmt,
                       "stored": stored, "failures": failures, "next": available if job == "queued" else None,
-                      "expires": line.expires_at, "consent_until": line.consent_until,
-                      "consent": bool(line.consent_until and line.consent_until > now
-                                      and line.destination == get_settings().history_destination)})
+                      "expires": line.expires_at})
     result = {**summary(batch), "counts": counts, "amount": str(total), "total": len(items),
               "volume_paused": (history.volume_free() or 0) < 1024**3,
               "admin_active": bool(await history.active_admin(db, batch.actor_id)),
@@ -292,9 +287,9 @@ class Supplement(BaseModel):
 @router.post("/{token}/items/{item_id}")
 @requires("admin")
 async def resolve(token: str, item_id: int, request: Request,
-                  action: Literal["retry", "merge", "release", "recheck", "supplement", "grant", "revoke"],
+                  action: Literal["retry", "merge", "release", "recheck", "supplement"],
                   target: int | None = Query(None, gt=0, le=2147483647),
-                  destination: str | None = None, db=Depends(get_db)):
+                  db=Depends(get_db)):
     fields = None
     if action == "supplement":
         await db.rollback()
@@ -312,17 +307,11 @@ async def resolve(token: str, item_id: int, request: Request,
         raise HTTPException(404, "未找到可操作的任务")
     batch, line = await history.context(db, job.candidate_id)
     now = await db.scalar(select(func.clock_timestamp()))
-    if action == "revoke":
-        line.destination = line.consent_until = None
-    elif not await history.runnable(db, batch) or (line.expires_at and now >= line.expires_at):
+    if not await history.runnable(db, batch) or (line.expires_at and now >= line.expires_at):
         raise HTTPException(409, "任务已暂停或过期")
-    elif action == "grant":
-        if (not destination or destination != get_settings().history_destination
-                or job.state not in ("queued", "failed")):
-            raise HTTPException(409, "部署未授权或任务已启动")
-        line.destination = destination
-        line.consent_until = now + timedelta(hours=1)
-    elif action == "retry":
+    if action == "retry":
+        if line.reason == "ocr_disabled":
+            raise HTTPException(409, "栅格 OCR 未启用，请按原件补录")
         if not await worker.retry_failed(db, job.id):
             raise HTTPException(409, "仅可重试失败的任务")
         line.reason = line.expires_at = None

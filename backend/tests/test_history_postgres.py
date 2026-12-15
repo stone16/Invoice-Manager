@@ -362,9 +362,8 @@ async def test_volume_unavailable_pauses_before_reservation_and_before_publicati
     assert await worker.run_once(sessions)
 
 
-async def test_grant_expiry_and_revoke_never_enable_unverified_egress_or_raster(env, monkeypatch):
+async def test_local_only_raster_refusal_allows_supplement_without_egress_or_backoff(env, monkeypatch):
     import httpx
-    from app.models.audit_log import AuditLog
     from test_reimbursement_sets import _make_png
 
     client, sessions = await admin_session(env, monkeypatch)
@@ -375,29 +374,35 @@ async def test_grant_expiry_and_revoke_never_enable_unverified_egress_or_raster(
     calls = []
     monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: calls.append("network"))
     monkeypatch.setattr(invoice_service, "_run_llm_vision", lambda *a: calls.append("vision"))
+    attempts = []
+    original = invoice_service._run_ocr
+
+    def observe(data, kind, local_only):
+        attempts.append(local_only)
+        return original(data, kind, local_only)
+
+    monkeypatch.setattr(invoice_service, "_run_ocr", observe)
     data = archive([("one.png", _make_png((1, 2, 3)))])
     plan = await preview(client, data)
     assert (await confirm(client, plan, data)).is_success
     url = ROOT + "/" + plan["id"]
     action = url + "/items/1?action="
-    assert (await client.post(action + "grant&destination=example")).status_code == 409
-    monkeypatch.setattr(settings, "history_destination", "example")
-    assert (await client.post(action + "grant&destination=example")).is_success
-    assert (await client.get(url)).json()["items"][0]["consent"]
-    async with sessions.begin() as db:
-        await db.execute(update(HistoryLine).values(consent_until=func.now() - timedelta(seconds=1)))
-    assert not (await client.get(url)).json()["items"][0]["consent"]
-    assert (await client.post(action + "grant&destination=example")).is_success
+    for removed in ("grant", "revoke"):
+        assert (await client.post(action + removed)).status_code == 422
     assert await worker.run_once(sessions)
-    assert (await client.get(url)).json()["items"][0]["reason"] == "ocr_disabled"
-    assert (await client.post(action + "revoke")).is_success
-    assert not (await client.get(url)).json()["items"][0]["consent"]
-    assert (await client.post(action + "retry")).is_success
-    assert await worker.run_once(sessions)
+    row = (await client.get(url)).json()["items"][0]
+    assert row["reason"] == "ocr_disabled" and row["expires"] and row["failures"] == 0
+    assert (await client.post(action + "retry")).status_code == 409
+    assert (await client.post(action + "supplement", json=SUPPLEMENT)).is_success
+    monkeypatch.setattr("app.database.async_session_maker", sessions)
+    response = await client.post("/api/invoices/1/process")
+    assert response.status_code == 409 and "人工核对" in response.text
+    assert (await client.post("/api/invoices/batch-reprocess", json={"invoice_ids": [1]})).is_success
     async with sessions() as db:
-        events = (await db.scalars(select(AuditLog.action).where(
-            AuditLog.entity_type == "history_batch", AuditLog.user_id == "1").order_by(AuditLog.id))).all()
-        assert events == ["preview", "confirm", "grant", "grant", "revoke", "retry"]
+        invoice = await db.get(Invoice, 1)
+        assert invoice.status == InvoiceStatus.REIMBURSED and invoice.invoice_number == "01234567"
+        assert (await db.scalars(select(ParseJob.state).where(ParseJob.invoice_id == 1))).all() == ["failed"] * 2
+    assert attempts == [True, True, True]
     assert not calls
 
 

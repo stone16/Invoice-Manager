@@ -14,6 +14,7 @@ from sqlalchemy import select, func, or_, text
 from decimal import Decimal
 
 from app.services import ingestion, worker
+from app.services.ocr_service import RasterDisabled
 from app.services.auth_service import requires, forbidden, session_required
 from app.database import get_db
 from app.models.invoice import Invoice, OcrResult, LlmResult, ParsingDiff, InvoiceStatus
@@ -190,6 +191,8 @@ async def process_invoice_background(job_ids: list[int], max_retries: int = 3, *
             try:
                 async with async_session_maker() as db:
                     await worker.process_manual(db, job_id, max_retries=max_retries, user_id=user_id)
+            except RasterDisabled:
+                continue
             except Exception:
                 # Even if final failure recording is unavailable, dispatch the rest.
                 logger.error("Unable to finish manual parse job %s", job_id)
@@ -1353,7 +1356,10 @@ async def process_invoice(
         raise HTTPException(status_code=409, detail="发票正在解析，请稍后重试")
     job_id = await worker.reserve_manual(db, invoice)
     await db.commit()
-    success = await worker.process_manual(db, job_id, user_id=get_client_info(request)["user_id"])
+    try:
+        success = await worker.process_manual(db, job_id, user_id=get_client_info(request)["user_id"])
+    except RasterDisabled:
+        raise HTTPException(409, "栅格 OCR 未启用，请人工核对票据") from None
 
     if success is None:
         raise HTTPException(status_code=409, detail="发票已变更或解析已过期，请刷新后重试")

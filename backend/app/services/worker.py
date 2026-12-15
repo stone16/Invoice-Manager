@@ -100,9 +100,10 @@ async def _manual_target(db, job_id, *, expired=False):
 
 
 async def process_manual(db, job_id, *, max_retries=0, user_id=None):
-    """Return True on success, False on failure, None if superseded."""
+    """Return True, False or None (superseded). Surface permanent raster refusals separately."""
     parsed = None
     expired = False
+    raster_disabled = False
     for attempt in range(max_retries + 1):
         try:
             if parsed is None:
@@ -141,6 +142,9 @@ async def process_manual(db, job_id, *, max_retries=0, user_id=None):
                                       user_id=user_id, new_value={"attempts": attempt + 1})
             await db.commit()
             return True
+        except RasterDisabled:
+            raster_disabled = True
+            break
         except Exception:
             await db.rollback()
             if attempt < max_retries:
@@ -156,6 +160,8 @@ async def process_manual(db, job_id, *, max_retries=0, user_id=None):
     await log_audit_no_commit(db, "invoice", invoice.id, "process_failed",
                               user_id=user_id, new_value={"attempts": attempt + 1})
     await db.commit()
+    if raster_disabled:
+        raise RasterDisabled
     return False
 
 
@@ -438,7 +444,7 @@ async def cleanup(sessions):
         for job, digest in jobs:
             batch, line = await history.context(db, job.candidate_id)
             line.reason = "cancelled" if batch.state == "cancelled" else "expired"
-            line.fields = line.expires_at = line.consent_until = line.destination = None
+            line.fields = line.expires_at = None
             job.state = "superseded"
             await db.execute(update(IngestionCandidate).filter_by(id=job.candidate_id).values(
                 file_data=None, number=None, invoice_id=None,

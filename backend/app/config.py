@@ -2,7 +2,7 @@ import os
 from functools import lru_cache
 from typing import Any, Optional
 
-from pydantic import Field, field_validator
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.provider_presets import (
@@ -115,7 +115,6 @@ class Settings(BaseSettings):
     history_db_volume: str = ""
     history_daily_bytes: int = 256 * 1024 * 1024
     history_staging_bytes: int = 128 * 1024 * 1024
-    history_destination: str = Field("", pattern=r"^[a-zA-Z0-9_.-]{0,64}$")
 
     # Reimbursement bundle export safety limits
     reimbursement_export_max_items: int = 200
