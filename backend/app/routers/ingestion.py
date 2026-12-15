@@ -184,9 +184,9 @@ async def receipt(token: str, request: Request, page: int = Query(1, ge=1, le=50
     rows = await db.execute(
         select(IngestionItem, HistoryLine, ParseJob.state, ParseJob.failures, ParseJob.available_at,
                IngestionCandidate.number, IngestionCandidate.invoice_id, IngestionCandidate.file_type,
-               IngestionCandidate.file_data.is_not(None))
+               IngestionCandidate.file_data.is_not(None), IngestionCandidate.state)
         .join(HistoryLine, HistoryLine.item_id == IngestionItem.id)
-        .outerjoin(IngestionCandidate, IngestionCandidate.id == HistoryLine.candidate_id)
+        .outerjoin(IngestionCandidate, IngestionCandidate.id == IngestionItem.candidate_id)
         .outerjoin(ParseJob, ParseJob.candidate_id == HistoryLine.candidate_id)
         .where(IngestionItem.source_id == token).order_by(IngestionItem.id)
     )
@@ -194,8 +194,13 @@ async def receipt(token: str, request: Request, page: int = Query(1, ge=1, le=50
     total = Decimal("0.00")
     items = []
     now = await db.scalar(select(func.clock_timestamp()))
-    for item, line, job, failures, available, number, target, fmt, stored in rows:
+    for item, line, job, failures, available, number, target, fmt, stored, candidate_state in rows:
         result = job if item.state == "queued" else item.state
+        if item.candidate_id and not line.candidate_id:
+            # A byte match alone cannot promise an invoice or grant control of its original.
+            if not item.invoice_id:
+                result = "waiting" if stored and candidate_state in ("pending", "conflict") else "reimport"
+            stored, number, target, fmt = False, None, None, None
         if line.reason in ("merge", "expired", "cancelled"):
             result = line.reason
         elif batch.state == "cancelled" and result in ("queued", "leased", "failed", "conflict"):

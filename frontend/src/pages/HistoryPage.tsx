@@ -7,6 +7,7 @@ const root = '/ingestion';
 const modes: Record<string, string> = { reimbursed: '历史已报销', confirmed: '待报销', review: '待校对' };
 const labels: Record<string, string> = {
   queued: '等待解析', leased: '解析中', posted: '已入账', duplicate: '重复', rejected: '已拒绝',
+  waiting: '等待原件入账', reimport: '无可用原件，请重新导入',
   conflict: '同号待裁决', merge: '已归并', expired: '已过期，请重新导入', failed: '未入账，待补录', cancelled: '已取消',
   preview: '待确认', paused: '已暂停', running: '已确认导入', volume: '磁盘余量不足或未知',
   daily: '达到当日额度', staging: '暂存已满', ocr_disabled: '栅格 OCR 未启用', incomplete: '票号、日期或合计缺失或无效',
@@ -71,7 +72,7 @@ export default function HistoryPage() {
         const { data } = await api.get<Receipt>(root + '/' + token, { params: { page, state: filter } });
         if (!active) return;
         setReceipt(data);
-        if (data.state === 'running' && data.admin_active && (data.counts.queued || data.counts.leased)) {
+        if (data.state === 'running' && data.admin_active && (data.counts.queued || data.counts.leased || data.counts.waiting)) {
           timer = window.setTimeout(load, 4000);
         }
       } catch (e) {
@@ -124,7 +125,7 @@ export default function HistoryPage() {
         {index?.directories === null && <Alert type="warning" message="目录不可用，请检查只读挂载" />}
         {index?.backfill && <Alert type="warning" message="正在等待旧票摘要回填，完成后才能确认" />}
         {cap && <Typography.Text type="secondary">
-          今日已预留 {size(cap.daily)} / {size(cap.daily_limit)}　暂存 {size(cap.staged)} / {size(cap.staging_limit)}　
+          今日已预留 {size(cap.daily)} / {size(cap.daily_limit)}　暂存及归并附件 {size(cap.staged)} / {size(cap.staging_limit)}{'　'}
           数据卷可用 {cap.free === null ? '未知，暂停入库' : size(cap.free)}
         </Typography.Text>}
       </Space>

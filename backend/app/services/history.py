@@ -189,9 +189,8 @@ async def capacity(db):
     used = await db.scalar(select(func.sum(HistoryBatch.reserved_bytes)).where(
         HistoryBatch.confirmed_at >= func.date_trunc("day", func.clock_timestamp())
     )) or 0
-    staged = await db.scalar(select(func.sum(func.octet_length(IngestionCandidate.file_data))).where(
-        IngestionCandidate.state.in_(("pending", "conflict"))
-    )) or 0
+    # Merged attachments still occupy space, including after the primary is deleted.
+    staged = await db.scalar(select(func.sum(func.octet_length(IngestionCandidate.file_data)))) or 0
     return {"daily": used, "daily_limit": settings.history_daily_bytes,
             "staged": staged, "staging_limit": settings.history_staging_bytes, "free": volume_free()}
 

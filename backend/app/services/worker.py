@@ -413,16 +413,29 @@ async def cleanup(sessions):
     async with sessions.begin() as db:
         if not await ingestion.enabled(db):
             return
-        jobs = await db.scalars(
-            select(ParseJob).join(HistoryLine, HistoryLine.candidate_id == ParseJob.candidate_id)
+        jobs = (await db.execute(
+            select(ParseJob, IngestionCandidate.file_sha256)
+            .join(IngestionCandidate, IngestionCandidate.id == ParseJob.candidate_id)
+            .join(HistoryLine, HistoryLine.candidate_id == ParseJob.candidate_id)
             .join(IngestionItem, IngestionItem.id == HistoryLine.item_id)
             .join(HistoryBatch, HistoryBatch.token == IngestionItem.source_id)
             .where(ParseJob.state != "superseded", IngestionItem.state.in_(("queued", "conflict")),
                    or_(HistoryBatch.state == "cancelled", HistoryLine.expires_at <= func.clock_timestamp()))
             .order_by(ParseJob.id).limit(32).with_for_update(skip_locked=True, of=ParseJob)
-        )
+        )).all()
+        if not jobs:
+            return
+        # Match confirmation order. A manual upload may have posted the bytes in the meantime.
         await ingestion.lock_key(db, "multi-original")
-        for job in jobs:
+        digests = sorted({digest for _, digest in jobs})
+        for digest in digests:
+            await ingestion.lock_key(db, digest)
+        existing = {}
+        for digest, invoice_id in await db.execute(select(Invoice.file_sha256, Invoice.id).where(
+            Invoice.file_sha256.in_(digests)
+        ).order_by(Invoice.id).with_for_update(read=True, key_share=True)):
+            existing.setdefault(digest, invoice_id)
+        for job, digest in jobs:
             batch, line = await history.context(db, job.candidate_id)
             line.reason = "cancelled" if batch.state == "cancelled" else "expired"
             line.fields = line.expires_at = line.consent_until = line.destination = None
@@ -430,6 +443,10 @@ async def cleanup(sessions):
             await db.execute(update(IngestionCandidate).filter_by(id=job.candidate_id).values(
                 file_data=None, number=None, invoice_id=None,
             ))
+            invoice_id = existing.get(digest)
+            await db.execute(update(IngestionItem).filter_by(
+                candidate_id=job.candidate_id, state="duplicate", invoice_id=None,
+            ).values(state="duplicate" if invoice_id else "rejected", invoice_id=invoice_id))
             await log_audit_no_commit(db, "parse_job", job.id, line.reason)
 
 
