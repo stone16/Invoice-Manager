@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from hashlib import sha256
 from io import BytesIO
 from zipfile import ZipFile
@@ -484,18 +485,23 @@ async def test_expiry_during_write_rolls_back_publication(env, monkeypatch):
     ticket = await worker.claim(sessions)
     parsed = await invoice_service.parse_original(XML, "xml")
     store = invoice_service.store_parsed
+    entered = False
 
-    async def delay(db, invoice, result):
+    async def expire_in_store(db, invoice, result):
+        nonlocal entered
         await store(db, invoice, result)
-        await db.execute(text("SELECT pg_sleep(0.15)"))
+        entered = True
+        job = await db.get(ParseJob, ticket.job_id)
+        job.lease_until = await db.scalar(select(func.clock_timestamp()))
 
-    monkeypatch.setattr(invoice_service, "store_parsed", delay)
-    async with sessions.begin() as db:
-        await db.execute(text("UPDATE parse_jobs SET lease_until = clock_timestamp() + interval '100 ms'"))
+    monkeypatch.setattr(invoice_service, "store_parsed", expire_in_store)
     assert not await worker.finish(sessions, ticket, parsed)
+    assert entered
     async with sessions() as db:
         assert not await db.scalar(select(Invoice.id))
         assert await db.scalar(select(IngestionCandidate.file_data)) == XML
+    # The forced deadline was rolled back with the publication.
+    await expire(sessions)
     assert not await worker.claim(sessions)
     async with sessions() as db:
         assert (await db.get(ParseJob, ticket.job_id)).failures == 1
@@ -555,3 +561,161 @@ async def test_manual_reparse_keeps_previous_result_when_write_fails(env, monkey
         assert await db.get(OcrResult, old)
         assert (await db.get(Invoice, 1)).status == InvoiceStatus.CONFIRMED
         assert not await worker.busy(db, [1])
+
+
+@pytest.mark.parametrize("failures,expected", [(1, "done"), (4, "failed"), (5, "manual")])
+async def test_upload_dispatch_failure_does_not_drop_remaining_files(env, monkeypatch, failures, expected):
+    client, sessions = await sign_in(env, monkeypatch)
+    commit = sessions.class_.commit
+    attempts = 0
+    sleep = asyncio.sleep
+    delays = []
+
+    async def skip_backoff(seconds):
+        if seconds in (2, 4, 8):
+            delays.append(seconds)
+        else:
+            await sleep(seconds)
+
+    async def interrupt_dispatch(db):
+        nonlocal attempts
+        for row in db.dirty:
+            if isinstance(row, ParseJob) and row.invoice_id == 1 and row.state in ("manual", "failed"):
+                attempts += 1
+                if attempts <= failures:
+                    raise RuntimeError("dispatch interrupted")
+        await commit(db)
+
+    monkeypatch.setattr(sessions.class_, "commit", interrupt_dispatch)
+    monkeypatch.setattr(worker.asyncio, "sleep", skip_backoff)
+    files = [("files", ("one.xml", XML)), ("files", ("two.xml", XML))]
+    response = await client.post("/api/invoices/upload", files=files)
+    assert response.is_success and attempts == min(failures + 1, 5)
+    assert delays == [2, 4, 8][:failures]
+    async with sessions() as db:
+        assert (await db.scalars(select(ParseJob.state).order_by(ParseJob.id))).all() == [expected, "done"]
+        assert (await db.get(Invoice, 2)).status == InvoiceStatus.CONFIRMED
+        assert bool(await worker.busy(db, [1, 2])) == (expected == "manual")
+    if expected == "manual":
+        # Even failure recording was interrupted. A lost callback cannot block recovery forever.
+        await expire(sessions)
+        assert (await client.post("/api/invoices/1/process")).is_success
+
+
+@pytest.mark.parametrize("outcome", ["retry", "edit", "exhaust"])
+async def test_batch_write_retry_rechecks_ownership_without_repeating_parse(env, monkeypatch, outcome):
+    client, sessions = await sign_in(env, monkeypatch)
+    assert (await client.post("/api/invoices/upload", files={"files": ("one.xml", XML)})).is_success
+    async with sessions() as db:
+        original = await db.scalar(select(OcrResult.id))
+    store = invoice_service.store_parsed
+    parse = invoice_service.parse_original
+    parses = writes = 0
+
+    async def count_parse(*args, **kwargs):
+        nonlocal parses
+        parses += 1
+        return await parse(*args, **kwargs)
+
+    async def interrupt_write(db, invoice, parsed):
+        nonlocal writes
+        writes += 1
+        await store(db, invoice, parsed)
+        await db.flush()
+        if writes == 1 or outcome == "exhaust":
+            await db.execute(text("SELECT 1 / 0"))
+
+    async def backoff(seconds):
+        if outcome == "edit" and seconds == 2:
+            response = await client.patch("/api/invoices/1", json={"item_name": "Manual"})
+            assert response.is_success
+
+    monkeypatch.setattr(invoice_service, "store_parsed", interrupt_write)
+    monkeypatch.setattr(invoice_service, "parse_original", count_parse)
+    monkeypatch.setattr(worker.asyncio, "sleep", backoff)
+    assert (await client.post("/api/invoices/batch-reprocess", json={"invoice_ids": [1]})).is_success
+    assert parses == 1 and writes == {"retry": 2, "edit": 1, "exhaust": 4}[outcome]
+    async with sessions() as db:
+        job = await db.get(ParseJob, 2)
+        assert job.state == {"retry": "done", "edit": "superseded", "exhaust": "failed"}[outcome]
+        assert (await db.get(Invoice, 1)).item_name == ("Manual" if outcome == "edit" else "Test")
+        assert (await db.scalar(select(OcrResult.id)) == original) == (outcome != "retry")
+        assert await db.scalar(select(func.count(OcrResult.id))) == 1
+
+
+@pytest.mark.parametrize("running_upload", [True, False])
+async def test_explicit_processing_status_survives_superseded_parse(env, monkeypatch, running_upload):
+    client, sessions = await sign_in(env, monkeypatch)
+    files = {"files": ("one.xml", XML)}
+    request = client.post("/api/invoices/upload", files=files)
+    if not running_upload:
+        assert (await request).is_success
+        request = client.post("/api/invoices/1/process")
+    async with during_parse(monkeypatch, request) as task:
+        status = InvoiceStatus.PROCESSING.value
+        if running_upload:
+            result = await client.patch("/api/invoices/1", json={"status": status})
+        else:
+            result = await client.post("/api/invoices/batch-update", json={"invoice_ids": [1], "status": status})
+        assert result.is_success
+    assert task.result().status_code == (200 if running_upload else 409)
+    async with sessions() as db:
+        assert (await db.get(Invoice, 1)).status == InvoiceStatus.PROCESSING
+        assert await db.scalar(select(func.count(ParseJob.id)).filter_by(state="superseded")) == 1
+
+
+async def test_manual_expiry_inside_store_returns_conflict_and_preserves_result(env, monkeypatch):
+    client, sessions = await sign_in(env, monkeypatch)
+    assert (await client.post("/api/invoices/upload", files={"files": ("one.xml", XML)})).is_success
+    async with sessions() as db:
+        original = await db.scalar(select(OcrResult.id))
+    store = invoice_service.store_parsed
+    entered = False
+
+    async def expire_in_store(db, invoice, parsed):
+        nonlocal entered
+        await store(db, invoice, parsed)
+        entered = True
+        job = await db.scalar(select(ParseJob).filter_by(state="manual"))
+        job.lease_until = await db.scalar(select(func.clock_timestamp()))
+
+    monkeypatch.setattr(invoice_service, "store_parsed", expire_in_store)
+    response = await client.post("/api/invoices/1/process")
+    assert entered and response.status_code == 409
+    async with sessions() as db:
+        assert await db.get(OcrResult, original)
+        assert (await db.get(ParseJob, 2)).state == "superseded"
+
+
+async def test_manual_busy_check_uses_time_after_lock_wait(env, monkeypatch):
+    client, sessions = await sign_in(env, monkeypatch)
+    assert (await client.post("/api/invoices/upload", files={"files": ("one.xml", XML)})).is_success
+    async with sessions.begin() as db:
+        await worker.reserve_manual(db, await db.get(Invoice, 1))
+    async with sessions() as db:
+        await db.scalar(select(Invoice.id).with_for_update())
+        request = asyncio.create_task(client.post("/api/invoices/1/process"))
+        try:
+            await wait_blocked(db, env[2], "FROM invoices")
+            await db.execute(update(ParseJob).where(ParseJob.state == "manual").values(lease_until=func.clock_timestamp()))
+            await db.commit()
+        finally:
+            await db.rollback()
+            await request
+    assert request.result().is_success
+
+
+async def test_waiting_upload_stays_reserved_while_first_file_runs(env, monkeypatch):
+    client, sessions = await sign_in(env, monkeypatch)
+    files = [("files", ("one.xml", XML)), ("files", ("two.xml", XML))]
+    monkeypatch.setattr(worker, "MANUAL_TIMEOUT", timedelta(seconds=1))
+    async with during_parse(monkeypatch, client.post("/api/invoices/upload", files=files)):
+        async with sessions() as db:
+            deadline = await db.scalar(select(ParseJob.lease_until).filter_by(id=2))
+            await db.execute(text("SELECT pg_sleep(1.1)"))
+            assert await db.scalar(select(func.clock_timestamp())) > deadline
+        assert (await client.post("/api/invoices/2/process")).status_code == 409
+    async with sessions() as db:
+        assert (await db.get(ParseJob, 1)).state == "superseded"
+        assert (await db.get(ParseJob, 2)).state == "done"
+        assert (await db.get(Invoice, 2)).status == InvoiceStatus.CONFIRMED

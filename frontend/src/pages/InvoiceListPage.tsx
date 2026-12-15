@@ -255,7 +255,7 @@ export default function InvoiceListPage() {
     if (!selectedIds.length) return;
     Modal.confirm({
       title: '确认重新解析所选发票',
-      content: `将清除选中的 ${selectedIds.length} 张发票旧解析结果并重新运行 OCR/AI 解析。`,
+      content: `将安排重新解析选中的 ${selectedIds.length} 张发票。每张发票解析成功后才会替换旧结果。`,
       okText: '确认重新解析',
       cancelText: '取消',
       onOk: async () => {

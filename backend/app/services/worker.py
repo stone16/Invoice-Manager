@@ -1,6 +1,7 @@
 """One durable parse at a time. Only an explicit caller can run this worker."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from random import uniform
@@ -11,9 +12,11 @@ from app.models.ingestion import IngestionCandidate, IngestionItem, ParseJob
 from app.models.invoice import Invoice, InvoiceStatus
 from app.services import ingestion, invoice_service
 from app.services.audit_service import log_audit_no_commit
+from app.services.reimbursement_service import is_postgresql
 from invoice_core.parsers.structured import Source, digital_number
 
 
+logger = logging.getLogger(__name__)
 LEASE = timedelta(minutes=2)
 MANUAL_TIMEOUT = timedelta(minutes=15)
 BACKOFF = (30, 120, 600, 1800)
@@ -41,11 +44,15 @@ async def retry_failed(db, job_id):
     return True
 
 
+def _clock(db):
+    return func.clock_timestamp() if is_postgresql(db) else func.now()
+
+
 async def busy(db, ids):
     """Called with target invoices locked, in ascending order for batches."""
     return await db.scalar(select(ParseJob.id).where(
         ParseJob.invoice_id.in_(ids), ParseJob.state == "manual",
-        ParseJob.lease_until > func.now(),
+        ParseJob.lease_until > _clock(db),
     ).limit(1))
 
 
@@ -54,84 +61,111 @@ async def reserve_manual(db, invoice):
     invoice.revision += 1
     job = ParseJob(
         invoice_id=invoice.id, revision=invoice.revision, state="manual",
-        lease_until=await db.scalar(select(func.now())) + MANUAL_TIMEOUT,
+        lease_until=await db.scalar(select(_clock(db))) + MANUAL_TIMEOUT,
     )
     db.add(job)
     await db.flush()
     return job.id
 
 
+async def mark_fields_edited(db, invoice):
+    """Release the current parse's placeholder before a field edit fences it."""
+    if invoice.status == InvoiceStatus.PROCESSING and await db.scalar(select(ParseJob.id).filter_by(
+        invoice_id=invoice.id, revision=invoice.revision, state="manual",
+    )):
+        invoice.status = InvoiceStatus.UPLOADED
+    invoice.revision += 1
+
+
+async def _manual_target(db, job_id, *, expired=False):
+    # Follow the routes' lock order. Re-read both rows after each commit or retry.
+    invoice = await db.scalar(select(Invoice).join(ParseJob).where(ParseJob.id == job_id)
+                              .execution_options(populate_existing=True).with_for_update(of=Invoice, key_share=True))
+    job = await db.scalar(select(ParseJob).filter_by(id=job_id)
+                          .execution_options(populate_existing=True).with_for_update(key_share=True))
+    if not job or job.state != "manual":
+        return None
+    if invoice and invoice.revision == job.revision:
+        if not expired and job.lease_until > await db.scalar(select(_clock(db))):
+            return invoice, job
+        if invoice.status == InvoiceStatus.PROCESSING:
+            invoice.status = InvoiceStatus.UPLOADED
+    job.state = "superseded"
+    await log_audit_no_commit(db, "parse_job", job.id, job.state)
+    await db.commit()
+    return None
+
+
 async def process_manual(db, job_id, *, max_retries=0, user_id=None):
-    """Return True on success, False on parse failure, None if superseded."""
+    """Return True on success, False on failure, None if superseded."""
+    parsed = None
+    expired = False
     for attempt in range(max_retries + 1):
-        job = await db.scalar(select(ParseJob).filter_by(id=job_id).execution_options(populate_existing=True))
-        if not job or job.state != "manual":
-            return None
-        invoice = await db.scalar(select(Invoice).filter_by(id=job.invoice_id)
-                                  .execution_options(populate_existing=True).with_for_update(key_share=True))
-        if not invoice or invoice.revision != job.revision:
-            await _supersede(db, job, invoice)
-            await db.commit()
-            return None
-        # A batch can wait behind earlier files. Start its timeout at dispatch.
-        job.lease_until = await db.scalar(select(func.clock_timestamp())) + MANUAL_TIMEOUT
-        if invoice.status == InvoiceStatus.UPLOADED:
-            invoice.status = InvoiceStatus.PROCESSING
-        data, file_type, local_only = invoice.file_data, invoice.file_type, invoice.local_only
-        await db.commit()
         try:
-            parsed = await invoice_service.parse_original(data, file_type, allow_external_llm=not local_only)
-        except Exception:
-            if attempt < max_retries:
-                await asyncio.sleep(2 ** (attempt + 1))
-                continue
-            parsed = None
-        invoice = await db.scalar(select(Invoice).filter_by(id=job.invoice_id)
-                                  .execution_options(populate_existing=True).with_for_update(key_share=True))
-        job = await db.scalar(select(ParseJob).filter_by(id=job_id)
-                              .execution_options(populate_existing=True).with_for_update(key_share=True))
-        if (not invoice or invoice.revision != job.revision or job.state != "manual"
-                or job.lease_until <= await db.scalar(select(func.clock_timestamp()))):
-            if job.state == "manual":
-                await _supersede(db, job, invoice)
-            await db.commit()
-            return None
-        if parsed:
+            if parsed is None:
+                target = await _manual_target(db, job_id)
+                if not target:
+                    return None
+                invoice, job = target
+                job.lease_until = await db.scalar(select(_clock(db))) + MANUAL_TIMEOUT
+                if invoice.status == InvoiceStatus.UPLOADED:
+                    invoice.status = InvoiceStatus.PROCESSING
+                data, file_type, local_only = invoice.file_data, invoice.file_type, invoice.local_only
+                await db.commit()
+                parsed = await invoice_service.parse_original(data, file_type, allow_external_llm=not local_only)
+
+            # Retry storage from the parsed result without another provider call.
+            target = await _manual_target(db, job_id)
+            if not target:
+                return None
+            invoice, job = target
             number = digital_number(parsed.fields)
             if number:
                 await ingestion.lock_key(db, number)
-            try:
-                async with db.begin_nested():
-                    await invoice_service.store_parsed(db, invoice, parsed)
-                    await db.flush()
-                    if job.lease_until <= await db.scalar(select(func.clock_timestamp())):
-                        raise TimeoutError
-                job.state = "done"
-            except Exception:
-                # Keep the previous result if a provider returned unstoreable fields.
-                await db.refresh(invoice)
-                parsed = None
-        if not parsed:
-            if invoice.status == InvoiceStatus.PROCESSING:
-                invoice.status = InvoiceStatus.UPLOADED
-            job.state = "failed"
-        await log_audit_no_commit(
-            db, "invoice", invoice.id, "process_complete" if parsed else "process_failed",
-            user_id=user_id, new_value={"attempts": attempt + 1},
-        )
-        await db.commit()
-        return bool(parsed)
+            await invoice_service.store_parsed(db, invoice, parsed)
+            await db.flush()
+            if job.lease_until <= await db.scalar(select(_clock(db))):
+                expired = True
+                await db.rollback()
+                break
+            job.state = "done"
+            await log_audit_no_commit(db, "invoice", invoice.id, "process_complete",
+                                      user_id=user_id, new_value={"attempts": attempt + 1})
+            await db.commit()
+            return True
+        except Exception:
+            await db.rollback()
+            if attempt < max_retries:
+                await asyncio.sleep(2 ** (attempt + 1))
 
-
-async def _supersede(db, job, invoice):
-    # The caller holds the invoice lock. A newer reservation owns PROCESSING,
-    # even if it has not started parsing yet.
-    if invoice and invoice.status == InvoiceStatus.PROCESSING and not await db.scalar(
-        select(ParseJob.id).where(ParseJob.invoice_id == invoice.id, ParseJob.revision > job.revision).limit(1)
-    ):
+    target = await _manual_target(db, job_id, expired=expired)
+    if not target:
+        return None
+    invoice, job = target
+    if invoice.status == InvoiceStatus.PROCESSING:
         invoice.status = InvoiceStatus.UPLOADED
-    job.state = "superseded"
-    await log_audit_no_commit(db, "parse_job", job.id, job.state)
+    job.state = "failed"
+    await log_audit_no_commit(db, "invoice", invoice.id, "process_failed",
+                              user_id=user_id, new_value={"attempts": attempt + 1})
+    await db.commit()
+    return False
+
+
+async def keep_waiting(sessions, pending):
+    """Renew only undispatched reservations while the sequential batch is alive."""
+    while pending:
+        await asyncio.sleep(MANUAL_TIMEOUT.total_seconds() / 3)
+        if not pending:
+            return
+        try:
+            async with sessions.begin() as db:
+                now = await db.scalar(select(_clock(db)))
+                await db.execute(update(ParseJob).where(
+                    ParseJob.id.in_(list(pending)), ParseJob.state == "manual",
+                    ParseJob.lease_until > _clock(db), ParseJob.lease_until < now + MANUAL_TIMEOUT,
+                ).values(lease_until=now + MANUAL_TIMEOUT))
+        except Exception:
+            logger.warning("Unable to renew waiting parse reservations")
 
 
 async def claim(sessions):

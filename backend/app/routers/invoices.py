@@ -1,3 +1,5 @@
+import asyncio
+from collections import deque
 from typing import Dict, Optional, List, Sequence
 from io import BytesIO
 from datetime import date
@@ -171,18 +173,30 @@ async def upload_invoices(
 
     await db.commit()
 
-    # Schedule background processing for each uploaded invoice
-    for job_id in jobs:
-        background_tasks.add_task(process_invoice_background, job_id, user_id=client_info["user_id"])
+    if jobs:
+        background_tasks.add_task(process_invoice_background, jobs, user_id=client_info["user_id"])
 
     return results
 
 
-async def process_invoice_background(job_id: int, max_retries: int = 3, *, user_id: str | None = None):
+async def process_invoice_background(job_ids: list[int], max_retries: int = 3, *, user_id: str | None = None):
     from app.database import async_session_maker
 
-    async with async_session_maker() as db:
-        await worker.process_manual(db, job_id, max_retries=max_retries, user_id=user_id)
+    pending = deque(job_ids)
+    renewal = asyncio.create_task(worker.keep_waiting(async_session_maker, pending)) if len(pending) > 1 else None
+    try:
+        while pending:
+            job_id = pending.popleft()
+            try:
+                async with async_session_maker() as db:
+                    await worker.process_manual(db, job_id, max_retries=max_retries, user_id=user_id)
+            except Exception:
+                # Even if final failure recording is unavailable, dispatch the rest.
+                logger.error("Unable to finish manual parse job %s", job_id)
+    finally:
+        if renewal:
+            renewal.cancel()
+            await asyncio.gather(renewal, return_exceptions=True)
 
 
 _PENDING_STATUSES = (
@@ -1097,7 +1111,10 @@ async def _do_update_invoice(
     update_dict = update_data.model_dump(exclude_unset=True)
     # Owner presets are independent of the fields replaced by parsing.
     if update_dict.keys() - {"owner"}:
-        invoice.revision += 1
+        if "status" in update_dict:
+            invoice.revision += 1
+        else:
+            await worker.mark_fields_edited(db, invoice)
     number = digital_number(update_dict)
     if number:
         await ingestion.lock_key(db, number)
@@ -1292,11 +1309,12 @@ async def batch_reprocess_invoices(
         raise HTTPException(status_code=409, detail="发票正在解析，请稍后重试")
 
     client_info = get_client_info(request)
+    jobs = []
     for invoice in invoices:
-        job_id = await worker.reserve_manual(db, invoice)
+        jobs.append(await worker.reserve_manual(db, invoice))
         await log_audit_no_commit(db, "invoice", invoice.id, "reprocess", **client_info)
-        background_tasks.add_task(process_invoice_background, job_id, user_id=client_info["user_id"])
     await db.commit()
+    background_tasks.add_task(process_invoice_background, jobs, user_id=client_info["user_id"])
     return {"message": f"正在重新解析 {len(invoices)} 张发票", "count": len(invoices)}
 
 
@@ -1415,7 +1433,7 @@ async def resolve_diff(
     diff.resolved = 1
 
     # Update the invoice field based on field_name
-    invoice.revision += 1
+    await worker.mark_fields_edited(db, invoice)
     field_name = diff.field_name
     if field_name == "invoice_number" and (number := digital_number({"invoice_number": final_value})):
         await ingestion.lock_key(db, number)
