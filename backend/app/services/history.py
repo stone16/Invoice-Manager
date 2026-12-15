@@ -29,7 +29,9 @@ def _directory(name, parent=None):
 
 def _names(fd):
     with os.scandir(fd) as entries:
-        names = [entry.name for entry in islice(entries, 501)]
+        visible = (e.name for e in entries if not e.name.startswith(".")
+                   and e.name not in {"@eaDir", "#recycle", "#snapshot"})
+        names = list(islice(visible, 501))
     if len(names) > 500:
         raise InvalidInput("Directory limit")
     return sorted(names)
@@ -53,7 +55,7 @@ def _choices(root, fd):
     result = {}
     for name in _names(fd):
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if not name.startswith(".") and stat.S_ISDIR(info.st_mode):
+        if stat.S_ISDIR(info.st_mode):
             key = sha256(repr((root, name, info.st_dev, info.st_ino)).encode()).hexdigest()
             result[key] = name
     return result
@@ -90,18 +92,20 @@ def snapshot(directory, upload):
         if depth > 12:
             raise InvalidInput("Directory depth")
         before = _identity(os.fstat(fd))
-        fingerprint.update(repr(before).encode())
+        # Directory times include hidden metadata churn. Keep the inode and all visible children.
+        fingerprint.update(repr((prefix, before[:2])).encode())
         for name in _names(fd):
             visited += 1
             path = prefix + name
             if visited > 500 or len(path) > 1024 or any(ord(c) < 32 for c in name):
                 raise InvalidInput("Directory limit")
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            fingerprint.update(repr((path, _identity(info))).encode())
             if stat.S_ISDIR(info.st_mode):
                 with _directory(name, fd) as child:
                     visit(child, path + "/", depth + 1)
-            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > budget.max_file_bytes:
+                continue
+            fingerprint.update(repr((path, _identity(info))).encode())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > budget.max_file_bytes:
                 lines.append((path, None))
             else:
                 file_fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)

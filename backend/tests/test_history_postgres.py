@@ -85,6 +85,31 @@ async def test_confirm_replay_and_receipt_do_not_change_reimbursed_ledger(env, m
     assert receipt["amount"] == "10.00" and receipt["items"][0]["invoice_id"] is None
 
 
+async def test_hidden_and_metadata_entries_are_excluded_before_budget_and_fingerprinting(env, monkeypatch, tmp_path):
+    client, sessions = await admin_session(env, monkeypatch)
+    monkeypatch.setattr(get_settings(), "history_root", str(tmp_path))
+    folder = tmp_path / "first" / "sub"
+    folder.mkdir(parents=True)
+    (folder / "invoice.xml").write_bytes(XML)
+    for base in (tmp_path, folder):
+        for name in (".hidden", "@eaDir", "#recycle", "#snapshot"):
+            (base / name).mkdir()
+            (base / name / "copy.xml").write_bytes(XML.replace(b"10.00", b"20.00"))
+    for index in range(501):
+        (folder / f"._{index}.xml").touch()
+    directories = (await client.get(ROOT)).json()["directories"]
+    [key] = directories
+    assert directories[key] == "first"
+    plan = await preview(client, b"", directory=key)
+    assert plan["count"] == 1 and plan["rejected"] == 0
+    (folder / ".DS_Store").touch()
+    response = await confirm(client, plan, b"")
+    assert response.is_success and response.json()["bytes"] == len(XML)
+    assert await worker.run_once(sessions) and not await worker.run_once(sessions)
+    receipt = (await client.get(f"{ROOT}/{plan['id']}")).json()
+    assert receipt["counts"] == {"posted": 1} and receipt["amount"] == "10.00"
+
+
 async def test_directory_snapshot_denies_links_and_detects_replacement(env, monkeypatch, tmp_path):
     client, sessions = await admin_session(env, monkeypatch)
     monkeypatch.setattr(get_settings(), "history_root", str(tmp_path))
