@@ -55,8 +55,8 @@ def extract_pdf_text_layer(pdf_data: bytes) -> tuple[str, bool]:
 
         return combined_text, has_useful
 
-    except Exception as e:
-        logger.warning(f"PDF text layer extraction failed: {e}")
+    except Exception:
+        logger.warning("PDF text layer extraction failed")
         return "", False
 
 
@@ -192,8 +192,8 @@ def extract_pdf_field_bboxes(
                     ]
 
             return bboxes
-    except Exception as e:
-        logger.debug("PDF field bbox extraction skipped: %s", e)
+    except Exception:
+        logger.debug("PDF field bbox extraction skipped")
         return {}
 
 

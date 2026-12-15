@@ -301,8 +301,6 @@ class FieldExtractor:
             if sellers:
                 result['seller_name'] = sellers[0]
 
-            logger.info(f"Label-based extraction: buyer={result['buyer_name']}, seller={result['seller_name']}")
-
         tax_id_pattern = r'(?:纳税人识别号|统一社会信用代码|税号)[：:]\s*([A-Z0-9]{15,20})'
         if not result['buyer_tax_id'] and not result['seller_tax_id']:
             for line in text.splitlines():
@@ -443,7 +441,6 @@ class FieldExtractor:
         if len(name_matches) >= 2:
             result['buyer_name'] = self._clean_chinese_spaces(name_matches[0])
             result['seller_name'] = self._clean_chinese_spaces(name_matches[1])
-            logger.info(f"Position-based fallback: buyer={result['buyer_name']}, seller={result['seller_name']}")
         elif len(name_matches) == 1:
             cleaned_name = self._clean_chinese_spaces(name_matches[0])
             # Try to determine from context
@@ -472,7 +469,6 @@ class FieldExtractor:
             if len(simple_matches) >= 2:
                 result['buyer_name'] = self._clean_chinese_spaces(simple_matches[0])
                 result['seller_name'] = self._clean_chinese_spaces(simple_matches[1])
-                logger.info(f"Ultimate fallback: buyer={result['buyer_name']}, seller={result['seller_name']}")
 
         return result
 
@@ -487,9 +483,6 @@ class FieldExtractor:
             Dictionary of extracted fields
         """
         fields = {}
-
-        # Log OCR text for debugging (first 500 chars)
-        logger.debug(f"OCR text (first 500 chars): {text[:500]}")
 
         is_chinese = self._is_chinese_invoice(text)
 
@@ -518,8 +511,8 @@ class FieldExtractor:
                     fields[field_name] = self._clean_value(value, field_name) if value else None
                 else:
                     fields[field_name] = None
-            except Exception as e:
-                logger.warning(f"Failed to extract {field_name}: {e}")
+            except Exception:
+                logger.warning("Field extraction failed")
                 fields[field_name] = None
 
         # For Chinese invoices, use position-based extraction for buyer/seller
@@ -529,9 +522,6 @@ class FieldExtractor:
             fields['buyer_tax_id'] = buyer_seller['buyer_tax_id']
             fields['seller_name'] = buyer_seller['seller_name']
             fields['seller_tax_id'] = buyer_seller['seller_tax_id']
-
-        # Log extraction results for debugging
-        logger.info(f"OCR extracted: buyer={fields.get('buyer_name')}, seller={fields.get('seller_name')}")
 
         return fields
 

@@ -58,8 +58,9 @@ def is_postgresql(db: AsyncSession) -> bool:
     return getattr(getattr(bind, "dialect", None), "name", "") == "postgresql"
 
 
-def _pg_sha256_hex(column):
-    return func.encode(func.sha256(column), "hex")
+def _pg_sha256_hex():
+    # Historical rows may still be waiting for the incremental backfill.
+    return func.coalesce(Invoice.file_sha256, func.encode(func.sha256(Invoice.file_data), "hex"))
 
 
 def compute_sha256(data: Optional[bytes]) -> Optional[str]:
@@ -159,7 +160,7 @@ async def detect_upload_duplicate_warning(
                     select(Invoice.id, Invoice.file_name)
                     .where(
                         func.length(Invoice.file_data) == content_len,
-                        _pg_sha256_hex(Invoice.file_data) == file_hash,
+                        _pg_sha256_hex() == file_hash,
                     )
                     .order_by(Invoice.id.asc())
                     .limit(1)
@@ -250,7 +251,7 @@ async def compute_duplicate_warnings_for_invoices(
                 select(
                     Invoice.id,
                     func.length(Invoice.file_data).label("file_len"),
-                    _pg_sha256_hex(Invoice.file_data).label("file_sha256"),
+                    _pg_sha256_hex().label("file_sha256"),
                 ).where(Invoice.id.in_(remaining_ids))
             )
         ).all()
@@ -265,11 +266,11 @@ async def compute_duplicate_warnings_for_invoices(
                     select(
                         Invoice.id,
                         Invoice.file_name,
-                        _pg_sha256_hex(Invoice.file_data).label("file_sha256"),
+                        _pg_sha256_hex().label("file_sha256"),
                     )
                     .where(
                         func.length(Invoice.file_data).in_(target_lengths),
-                        _pg_sha256_hex(Invoice.file_data).in_(target_hashes),
+                        _pg_sha256_hex().in_(target_hashes),
                     )
                     .order_by(Invoice.id.asc())
                 )
@@ -380,7 +381,7 @@ async def count_global_duplicate_invoices(db: AsyncSession) -> int:
                 select(
                     Invoice.id,
                     func.length(Invoice.file_data).label("file_len"),
-                    _pg_sha256_hex(Invoice.file_data).label("file_sha256"),
+                    _pg_sha256_hex().label("file_sha256"),
                 ).where(func.length(Invoice.file_data) > 0)
             )
         ).all()
@@ -552,7 +553,7 @@ async def _build_known_ledger(
         ReimbursementSet.name.label("other_set_name"),
     ]
     if use_pg:
-        columns.append(_pg_sha256_hex(Invoice.file_data).label("file_sha256"))
+        columns.append(_pg_sha256_hex().label("file_sha256"))
 
     stmt = (
         select(*columns)
@@ -646,7 +647,7 @@ async def load_set_snapshot(
             func.coalesce(func.length(Invoice.file_data), 0).label("file_size"),
         ]
         if use_pg:
-            select_cols.append(_pg_sha256_hex(Invoice.file_data).label("file_sha256"))
+            select_cols.append(_pg_sha256_hex().label("file_sha256"))
         stmt = (
             select(*select_cols)
             .join(Invoice, Invoice.id == ReimbursementSetItem.invoice_id)

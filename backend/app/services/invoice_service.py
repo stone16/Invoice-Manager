@@ -3,9 +3,9 @@
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Dict, Any, Tuple
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete
+from sqlalchemy import delete
 
 from app.models.invoice import Invoice, OcrResult, LlmResult, ParsingDiff, InvoiceStatus
 from app.services.ocr_service import get_ocr_service, get_field_extractor
@@ -38,7 +38,7 @@ def _reset_extracted_fields(invoice: Invoice) -> None:
         setattr(invoice, field_name, None)
 
 
-def _run_ocr(file_data: bytes, file_type: str) -> Tuple[str, float, Dict[str, Any]]:
+def _run_ocr(file_data: bytes, file_type: str, offline: bool) -> Tuple[str, float, Dict[str, Any]]:
     """Run OCR processing in a separate thread.
 
     Args:
@@ -57,9 +57,9 @@ def _run_ocr(file_data: bytes, file_type: str) -> Tuple[str, float, Dict[str, An
     extractor = get_field_extractor()
 
     if file_type == 'pdf':
-        raw_text, confidence, ocr_lines = ocr_service.process_pdf(file_data)
+        raw_text, confidence, ocr_lines = ocr_service.process_pdf(file_data, offline=offline)
     else:
-        raw_text, confidence, ocr_lines = ocr_service.process_image(file_data)
+        raw_text, confidence, ocr_lines = ocr_service.process_image(file_data, offline=offline)
 
     ocr_fields = extractor.extract_fields(raw_text, ocr_lines)
     return raw_text, confidence, ocr_fields
@@ -127,167 +127,60 @@ def _has_meaningful_fields(fields: Dict[str, Any]) -> bool:
     return False
 
 
-async def process_invoice(invoice_id: int, db: AsyncSession) -> bool:
-    """Process an invoice: run OCR and LLM vision in parallel, then compare results.
+@dataclass
+class ParsedInvoice:
+    raw_text: str
+    ocr: dict
+    llm: dict
+    fields: dict
+    diffs: list
+    bboxes: dict
 
-    This function runs OCR and LLM vision parsing in parallel for better performance
-    and more accurate results. The LLM analyzes the image directly instead of
-    relying on OCR text.
 
-    Args:
-        invoice_id: ID of the invoice to process
-        db: Database session
+async def parse_original(data, file_type, *, allow_external_llm=False):
+    """Compute without an open database transaction. External vision is opt-in."""
+    loop = asyncio.get_running_loop()
+    ocr = loop.run_in_executor(_ocr_executor, _run_ocr, data, file_type, not allow_external_llm)
+    if allow_external_llm and file_type not in STRUCTURED_FORMATS:
+        vision = loop.run_in_executor(_llm_executor, _run_llm_vision, data, file_type)
+        (raw, _, fields), llm = await asyncio.gather(ocr, vision)
+    else:
+        (raw, _, fields), llm = await ocr, {}
+    if not _has_meaningful_fields(llm):
+        llm = {}
+    final, diffs = _compare_and_resolve(fields, llm, bool(llm))
+    boxes = {}
+    if file_type == "pdf" and data:
+        boxes = await loop.run_in_executor(_ocr_executor, extract_pdf_field_bboxes, data, final)
+    return ParsedInvoice(raw, fields, llm, final, diffs, boxes)
 
-    Returns:
-        True if processing succeeded, False otherwise
-    """
-    try:
-        # Get invoice
-        query = select(Invoice).where(Invoice.id == invoice_id)
-        result = await db.execute(query)
-        invoice = result.scalar_one_or_none()
 
-        if not invoice:
-            logger.error(f"Invoice {invoice_id} not found")
-            return False
-
-        # Delete existing OCR, LLM, and diff results for reprocessing
-        await db.execute(delete(ParsingDiff).where(ParsingDiff.invoice_id == invoice_id))
-        await db.execute(delete(LlmResult).where(LlmResult.invoice_id == invoice_id))
-        await db.execute(delete(OcrResult).where(OcrResult.invoice_id == invoice_id))
-        logger.info(f"Cleared existing processing results for invoice {invoice_id}")
-
-        # Run OCR and LLM vision in PARALLEL using separate thread pools
-        loop = asyncio.get_running_loop()
-
-        # Create tasks for parallel execution
-        # OCR uses CPU-bound pool, LLM uses I/O-bound pool
-        ocr_task = loop.run_in_executor(
-            _ocr_executor, _run_ocr, invoice.file_data, invoice.file_type
-        )
-        if invoice.file_type in STRUCTURED_FORMATS:
-            ocr_result_data, llm_fields = await ocr_task, {}
-        else:
-            llm_task = loop.run_in_executor(
-                _llm_executor, _run_llm_vision, invoice.file_data, invoice.file_type
-            )
-            ocr_result_data, llm_fields = await asyncio.gather(ocr_task, llm_task)
-
-        # Unpack OCR results
-        raw_text, confidence, ocr_fields = ocr_result_data
-        has_llm = _has_meaningful_fields(llm_fields)
-
-        logger.info(f"OCR completed: {len(ocr_fields)} fields extracted")
-        logger.info(f"LLM vision completed: {len(llm_fields)} fields extracted (has_llm={has_llm})")
-
-        # Save OCR result
-        ocr_result = OcrResult(
-            invoice_id=invoice_id,
-            raw_text=raw_text,
-            invoice_number=ocr_fields.get('invoice_number'),
-            issue_date=ocr_fields.get('issue_date'),
-            buyer_name=ocr_fields.get('buyer_name'),
-            buyer_tax_id=ocr_fields.get('buyer_tax_id'),
-            seller_name=ocr_fields.get('seller_name'),
-            seller_tax_id=ocr_fields.get('seller_tax_id'),
-            item_name=ocr_fields.get('item_name'),
-            total_with_tax=ocr_fields.get('total_with_tax'),
-            amount=ocr_fields.get('amount'),
-            tax_amount=ocr_fields.get('tax_amount'),
-            tax_rate=ocr_fields.get('tax_rate'),
-        )
-        db.add(ocr_result)
-
-        # Save LLM result if available
-        if has_llm:
-            llm_result = LlmResult(
-                invoice_id=invoice_id,
-                invoice_number=llm_fields.get('invoice_number'),
-                issue_date=llm_fields.get('issue_date'),
-                buyer_name=llm_fields.get('buyer_name'),
-                buyer_tax_id=llm_fields.get('buyer_tax_id'),
-                seller_name=llm_fields.get('seller_name'),
-                seller_tax_id=llm_fields.get('seller_tax_id'),
-                item_name=llm_fields.get('item_name'),
-                total_with_tax=llm_fields.get('total_with_tax'),
-                amount=llm_fields.get('amount'),
-                tax_amount=llm_fields.get('tax_amount'),
-                tax_rate=llm_fields.get('tax_rate'),
-            )
-            db.add(llm_result)
-        else:
-            logger.info(f"LLM vision not available - invoice {invoice_id} using OCR-only flow")
-
-        # Compare OCR and LLM results, create diffs
-        final_fields, diffs = _compare_and_resolve(ocr_fields, llm_fields, has_llm)
-
-        # Clear extracted fields so missing values don't keep stale data
-        _reset_extracted_fields(invoice)
-
-        # Save parsing diffs
-        for diff in diffs:
-            parsing_diff = ParsingDiff(
-                invoice_id=invoice_id,
-                field_name=diff['field_name'],
-                ocr_value=diff['ocr_value'],
-                llm_value=diff['llm_value'],
-                final_value=diff['final_value'],
-                source=diff['source'],
-                resolved=0 if diff['needs_review'] else 1,
-            )
-            db.add(parsing_diff)
-
-        # Update invoice with final data
-        _update_invoice_from_fields(invoice, final_fields)
-
-        # Extract normalized field bounding boxes for spatial proofreading on PDF invoices
-        if invoice.file_type == 'pdf' and invoice.file_data:
-            try:
-                bboxes = await loop.run_in_executor(
-                    _ocr_executor,
-                    extract_pdf_field_bboxes,
-                    invoice.file_data,
-                    final_fields,
-                )
-                if bboxes:
-                    invoice.field_bboxes = bboxes
-            except Exception as bbox_err:
-                logger.debug(f"Skipping bbox extraction for invoice {invoice_id}: {bbox_err}")
-
-        # Set status based on whether review is needed
-        # Check for conflicts in diffs
-        has_conflicts = any(d['needs_review'] for d in diffs)
-
-        # Check for missing critical fields (these require review)
-        critical_fields = [
-            'invoice_number',
-            'issue_date',
-            'total_with_tax',
-            'buyer_name',
-            'buyer_tax_id',
-            'seller_name',
-            'seller_tax_id',
-            'item_name',
-        ]
-        missing_fields = [f for f in critical_fields if not final_fields.get(f)]
-        missing_critical = bool(missing_fields)
-        if missing_critical:
-            logger.warning(f"Invoice {invoice_id} missing critical fields: {missing_fields}")
-
-        needs_review = has_conflicts or missing_critical
-        if needs_review:
-            invoice.status = InvoiceStatus.REVIEWING
-        else:
-            invoice.status = InvoiceStatus.CONFIRMED
-
-        await db.commit()
-        logger.info(f"Invoice {invoice_id} processed successfully (needs_review={needs_review})")
-        return True
-
-    except Exception as e:
-        logger.error(f"Failed to process invoice {invoice_id}: {e}")
-        await db.rollback()
-        return False
+async def store_parsed(db, invoice, parsed):
+    """Caller holds the invoice lock and has checked lease and business revision."""
+    invoice_id = invoice.id
+    for model in (ParsingDiff, LlmResult, OcrResult):
+        await db.execute(delete(model).where(model.invoice_id == invoice_id))
+    db.add(OcrResult(invoice_id=invoice_id, raw_text=parsed.raw_text,
+                     **{key: parsed.ocr.get(key) for key in COMPARABLE_FIELDS}))
+    if parsed.llm:
+        db.add(LlmResult(invoice_id=invoice_id, **{key: parsed.llm.get(key) for key in COMPARABLE_FIELDS}))
+    for diff in parsed.diffs:
+        db.add(ParsingDiff(
+            invoice_id=invoice_id, field_name=diff["field_name"], ocr_value=diff["ocr_value"],
+            llm_value=diff["llm_value"], final_value=diff["final_value"], source=diff["source"],
+            resolved=0 if diff["needs_review"] else 1,
+        ))
+    _reset_extracted_fields(invoice)
+    _update_invoice_from_fields(invoice, parsed.fields)
+    if parsed.bboxes:
+        invoice.field_bboxes = parsed.bboxes
+    critical = (
+        "invoice_number", "issue_date", "total_with_tax", "buyer_name",
+        "buyer_tax_id", "seller_name", "seller_tax_id", "item_name",
+    )
+    review = any(d["needs_review"] for d in parsed.diffs) or any(not parsed.fields.get(k) for k in critical)
+    invoice.status = InvoiceStatus.REVIEWING if review else InvoiceStatus.CONFIRMED
+    invoice.revision += 1
 
 
 def _update_invoice_from_fields(invoice: Invoice, fields: dict) -> None:

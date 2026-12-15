@@ -3,6 +3,7 @@
 import logging
 import threading
 from io import BytesIO
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -23,6 +24,18 @@ class OCRService:
     def __init__(self):
         self._ocr = None
         self._init_lock = threading.Lock()
+
+    def _engine(self, offline):
+        # PaddleOCR 2.7 downloads missing weights on first use. Fail closed on
+        # local-only work, including manual retries of imported originals.
+        if offline and self._ocr is None:
+            root = Path.home() / ".paddleocr/whl"
+            models = ("det/ch/ch_PP-OCRv4_det_infer", "rec/ch/ch_PP-OCRv4_rec_infer",
+                      "cls/ch_ppocr_mobile_v2.0_cls_infer")
+            if not all((root / model / file).is_file() for model in models
+                       for file in ("inference.pdmodel", "inference.pdiparams")):
+                raise RuntimeError("Local OCR weights unavailable")
+        return self.ocr
 
     @property
     def ocr(self):
@@ -94,7 +107,7 @@ class OCRService:
             return []
         return sorted(lines, key=lambda item: (round(item["min_y"] / 10), item["min_x"]))
 
-    def process_image(self, image_data: bytes) -> Tuple[str, float, List[Dict[str, Any]]]:
+    def process_image(self, image_data: bytes, *, offline=False) -> Tuple[str, float, List[Dict[str, Any]]]:
         """Process image bytes and extract text.
 
         Args:
@@ -108,7 +121,7 @@ class OCRService:
             image_array = np.array(image)
 
             # PaddleOCR v2.x uses ocr() method
-            result = self.ocr.ocr(image_array, cls=True)
+            result = self._engine(offline).ocr(image_array, cls=True)
             if result and result[0]:
                 result = result[0]
 
@@ -119,15 +132,15 @@ class OCRService:
 
             return combined_text, avg_confidence, line_items
 
-        except Exception as e:
-            logger.error(f"OCR processing failed: {e}")
+        except Exception:
+            logger.error("OCR processing failed")
             raise
 
     def _extract_pdf_text_layer(self, pdf_data: bytes) -> tuple[str, bool]:
         """Try to extract embedded text from PDF using invoice_core."""
         return extract_pdf_text_layer(pdf_data)
 
-    def process_pdf(self, pdf_data: bytes) -> Tuple[str, float, List[Dict[str, Any]]]:
+    def process_pdf(self, pdf_data: bytes, *, offline=False) -> Tuple[str, float, List[Dict[str, Any]]]:
         """Process PDF and extract text from all pages.
 
         First tries to extract embedded text layer (faster, more accurate for digital PDFs),
@@ -164,7 +177,7 @@ class OCRService:
                 image_array = np.array(image)
 
                 # PaddleOCR v2.x uses ocr() method
-                result = self.ocr.ocr(image_array, cls=True)
+                result = self._engine(offline).ocr(image_array, cls=True)
                 if result and result[0]:
                     result = result[0]
 
@@ -179,8 +192,8 @@ class OCRService:
 
             return combined_text, avg_confidence, all_lines
 
-        except Exception as e:
-            logger.error(f"PDF processing failed: {e}")
+        except Exception:
+            logger.error("PDF processing failed")
             raise
 
 

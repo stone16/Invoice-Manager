@@ -2,8 +2,8 @@ from datetime import datetime, date
 from decimal import Decimal
 from enum import Enum
 from sqlalchemy import (
-    Column, Integer, String, DateTime, Date, Numeric,
-    Text, LargeBinary, ForeignKey, Enum as SQLEnum, JSON
+    Boolean, Column, Integer, String, DateTime, Date, Numeric,
+    Text, LargeBinary, ForeignKey, Enum as SQLEnum, JSON, false
 )
 from sqlalchemy.orm import relationship
 
@@ -32,6 +32,10 @@ class Invoice(Base):
     file_name = Column(String(255), nullable=False)
     file_type = Column(String(20), nullable=False)  # pdf, jpg, png
     file_data = Column(LargeBinary, nullable=False)
+
+    file_sha256 = Column(String(64), index=True)
+    revision = Column(Integer, nullable=False, server_default="0")
+    local_only = Column(Boolean, nullable=False, server_default=false())
 
     # Required fields (NOT NULL)
     invoice_number = Column(String(50), nullable=True)  # 发票号码

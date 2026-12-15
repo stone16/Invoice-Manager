@@ -53,6 +53,7 @@ class Source:
     data: bytes
     fields: dict
     text: str = ""
+    member_path: tuple[str, ...] = ()
 
 
 def _finder_metadata(parts):
@@ -84,6 +85,8 @@ def _members(data, budget, depth):
             # Validate the whole directory before returning any members.
             for entry in entries:
                 name = entry.orig_filename
+                if not name:
+                    raise InvalidInput("Empty archive path")
                 directory = entry.is_dir()
                 key = _member_path(name[:-1] if directory else name)
                 mode = stat.S_IFMT(entry.external_attr >> 16)
@@ -281,11 +284,13 @@ def parse_pdf(data):
     return (get_field_extractor().extract_fields(text) if useful else {}), text
 
 
-def _invoices(name, data, budget, formats, depth):
+def _invoices(name, data, budget, formats, depth, path, extract_pdf):
     fmt = filename_extension(name)
     if fmt == "zip":
         for member, payload in _members(data, budget, depth + 1):
-            yield from _invoices(member, payload, budget, formats, depth + 1)
+            yield from _invoices(
+                member, payload, budget, formats, depth + 1, path + (_member_path(member),), extract_pdf,
+            )
     elif fmt in formats:
         text = ""
         if fmt == "xml":
@@ -295,17 +300,17 @@ def _invoices(name, data, budget, formats, depth):
             fields = _invoice_fields(root)
         elif fmt == "ofd":
             fields = _ofd_fields(data, budget, depth + 1)
-        elif fmt == "pdf":
+        elif fmt == "pdf" and extract_pdf:
             fields, text = parse_pdf(data)
         else:
             fields = {}
-        yield Source(PurePosixPath(name).name, fmt, data, fields, text)
+        yield Source(PurePosixPath(name).name, fmt, data, fields, text, path)
 
 
-def iter_invoices(name, data, budget, formats=INVOICE_FORMATS):
+def iter_invoices(name, data, budget, formats=INVOICE_FORMATS, *, extract_pdf=True):
     """Yield invoice files without extracting any archive paths to disk."""
     budget.charge(len(data))
-    yield from _invoices(name, data, budget, formats, depth=0)
+    yield from _invoices(name, data, budget, formats, depth=0, path=(), extract_pdf=extract_pdf)
 
 
 def digital_number(fields):

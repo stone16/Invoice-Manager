@@ -11,6 +11,7 @@ from sqlalchemy.orm import defer
 from sqlalchemy import select, func, or_, text
 from decimal import Decimal
 
+from app.services import ingestion, worker
 from app.services.auth_service import requires
 from app.database import get_db
 from app.models.invoice import Invoice, OcrResult, LlmResult, ParsingDiff, InvoiceStatus
@@ -30,7 +31,7 @@ from app.services.reimbursement_service import (
 )
 from app.rate_limit import limiter
 from starlette.concurrency import run_in_threadpool
-from invoice_core.parsers.structured import Budget, InvalidInput, digital_number, filename_extension, iter_invoices
+from invoice_core.parsers.structured import Budget, InvalidInput, digital_number, filename_extension
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -79,7 +80,7 @@ async def upload_invoices(
 ):
     """上传发票文件 (支持多文件)，上传后异步触发OCR解析"""
     results = []
-    invoice_ids_to_process = []
+    jobs = []
     client_info = get_client_info(request)
     batch_seen_hashes: dict[str, str] = {}
     batch_seen_numbers: dict[str, str] = {}
@@ -89,6 +90,8 @@ async def upload_invoices(
     batch_formats: dict[str, dict[str, int]] = {}
     batch_warnings: dict[int, str] = {}
 
+    if len(files) > 1 or any(filename_extension(f.filename or "") == "zip" for f in files):
+        await ingestion.lock_key(db, "multi-original")
     for file in files:
         name = file.filename or "unknown"
         ext = filename_extension(name)
@@ -107,7 +110,7 @@ async def upload_invoices(
 
         try:
             # Fully validate the archive before creating any invoice rows from it.
-            sources = await run_in_threadpool(lambda: list(iter_invoices(name, content, budget, allowed)))
+            sources = await run_in_threadpool(lambda: list(ingestion.sources(name, content, budget)))
         except InvalidInput:
             results.append(UploadResponse(id=0, file_name=name, status="error",
                                           message="文件格式无效或超出批次安全限额"))
@@ -130,6 +133,7 @@ async def upload_invoices(
                 ids.append(existing_id)
                 continue
 
+            digest = await ingestion.lock_original(db, source.data)
             duplicate_warning = await detect_upload_duplicate_warning(
                 db=db,
                 content=source.data,
@@ -138,16 +142,13 @@ async def upload_invoices(
                 batch_seen_numbers=batch_seen_numbers,
                 current_file_name=member_name,
             )
-            invoice = Invoice(
-                file_name=member_name, file_type=source.format,
-                file_data=source.data, status=InvoiceStatus.UPLOADED,
-            )
+            invoice = ingestion.new_invoice(source, digest, local_only=False)
             db.add(invoice)
             await db.flush()
             ids.append(invoice.id)
             if duplicate_warning:
                 batch_warnings[invoice.id] = duplicate_warning
-            invoice_ids_to_process.append(invoice.id)
+            jobs.append(await worker.reserve_manual(db, invoice))
             formats.setdefault(source.format, invoice.id)
 
             await log_audit_no_commit(
@@ -171,106 +172,17 @@ async def upload_invoices(
     await db.commit()
 
     # Schedule background processing for each uploaded invoice
-    for invoice_id in invoice_ids_to_process:
-        background_tasks.add_task(process_invoice_background, invoice_id, user_id=client_info["user_id"])
+    for job_id in jobs:
+        background_tasks.add_task(process_invoice_background, job_id, user_id=client_info["user_id"])
 
     return results
 
 
-async def process_invoice_background(invoice_id: int, max_retries: int = 3, *, user_id: str | None = None):
-    """Background task to process an invoice with OCR/LLM.
-
-    Implements exponential backoff retry logic for transient failures.
-    Total attempts = 1 (initial) + max_retries, with delays of 2, 4, 8 seconds
-    between retries.
-
-    Args:
-        invoice_id: ID of the invoice to process
-        max_retries: Maximum number of retries after the initial attempt (default: 3,
-            resulting in up to 4 total attempts)
-    """
-    from app.services.invoice_service import process_invoice as do_process
+async def process_invoice_background(job_id: int, max_retries: int = 3, *, user_id: str | None = None):
     from app.database import async_session_maker
-    from app.services.audit_service import log_audit
-    import logging
-    import asyncio
-    logger = logging.getLogger(__name__)
 
-    retry_count = 0
-    last_error = None
-
-    while retry_count <= max_retries:
-        async with async_session_maker() as db:
-            try:
-                # Update status to PROCESSING
-                query = select(Invoice).where(Invoice.id == invoice_id)
-                result = await db.execute(query)
-                invoice = result.scalar_one_or_none()
-
-                if not invoice:
-                    logger.error(f"Invoice {invoice_id} not found")
-                    return
-
-                invoice.status = InvoiceStatus.PROCESSING
-                await db.commit()
-
-                logger.info(f"Background processing invoice {invoice_id} (attempt {retry_count + 1}/{max_retries + 1})")
-                success = await do_process(invoice_id, db)
-
-                if success:
-                    logger.info(f"Invoice {invoice_id} processing completed successfully")
-                    # Log successful processing
-                    await log_audit(
-                        db=db,
-                        entity_type="invoice",
-                        entity_id=invoice_id,
-                        action="process_complete",
-                        user_id=user_id,
-                        new_value={"status": "success", "attempts": retry_count + 1}
-                    )
-                    return
-                else:
-                    last_error = "Processing returned false"
-                    logger.warning(f"Invoice {invoice_id} processing returned false")
-
-            except Exception as e:
-                last_error = str(e)
-                logger.error(f"Failed to process invoice {invoice_id} (attempt {retry_count + 1}): {e}")
-                await db.rollback()
-
-        retry_count += 1
-
-        if retry_count <= max_retries:
-            # Exponential backoff: 2^retry_count seconds (2, 4, 8 seconds)
-            delay = 2 ** retry_count
-            logger.info(f"Retrying invoice {invoice_id} in {delay} seconds...")
-            await asyncio.sleep(delay)
-
-    # All retries exhausted - mark as failed
     async with async_session_maker() as db:
-        try:
-            query = select(Invoice).where(Invoice.id == invoice_id)
-            result = await db.execute(query)
-            invoice = result.scalar_one_or_none()
-
-            if invoice:
-                # Set status back to UPLOADED so user can retry manually
-                invoice.status = InvoiceStatus.UPLOADED
-                await db.commit()
-
-                # Log failed processing
-                await log_audit(
-                    db=db,
-                    entity_type="invoice",
-                    entity_id=invoice_id,
-                    action="process_failed",
-                    user_id=user_id,
-                    new_value={"error": last_error, "attempts": max_retries + 1}
-                )
-
-            logger.error(f"Invoice {invoice_id} processing failed after {max_retries + 1} attempts: {last_error}")
-        except Exception as e:
-            logger.error(f"Failed to update invoice {invoice_id} status after retry exhaustion: {e}")
+        await worker.process_manual(db, job_id, max_retries=max_retries, user_id=user_id)
 
 
 _PENDING_STATUSES = (
@@ -672,6 +584,7 @@ async def seed_demo_invoices(
 
     created_ids: List[int] = []
     try:
+        await ingestion.lock_key(db, "multi-original")
         for spec in specs:
             pdf_bytes = _build_demo_pdf(
                 invoice_number=spec["invoice_number"],
@@ -683,7 +596,10 @@ async def seed_demo_invoices(
                 tax_amount=f"{spec['tax_amount']:.2f}",
                 tax_rate=spec["tax_rate"],
             )
+            digest = await ingestion.lock_original(db, pdf_bytes)
+            await ingestion.lock_key(db, spec["invoice_number"])
             inv = Invoice(
+                file_sha256=digest,
                 file_name=spec["file_name"],
                 file_type="pdf",
                 file_data=pdf_bytes,
@@ -1170,7 +1086,7 @@ async def _do_update_invoice(
     request: Request,
     db: AsyncSession,
 ) -> InvoiceResponse:
-    query = _select_invoice_meta().where(Invoice.id == invoice_id)
+    query = _select_invoice_meta().where(Invoice.id == invoice_id).with_for_update(key_share=True)
     result = await db.execute(query)
     invoice = result.scalar_one_or_none()
 
@@ -1179,6 +1095,10 @@ async def _do_update_invoice(
 
     # Capture old values for audit
     update_dict = update_data.model_dump(exclude_unset=True)
+    invoice.revision += 1
+    number = digital_number(update_dict)
+    if number:
+        await ingestion.lock_key(db, number)
     old_values = {key: getattr(invoice, key) for key in update_dict.keys()}
     for key, value in old_values.items():
         if hasattr(value, 'value'):
@@ -1265,7 +1185,7 @@ async def batch_update_invoices(
     db: AsyncSession = Depends(get_db)
 ):
     """批量更新发票状态/归属人"""
-    query = select(Invoice).where(Invoice.id.in_(batch_request.invoice_ids))
+    query = select(Invoice).where(Invoice.id.in_(batch_request.invoice_ids)).order_by(Invoice.id).with_for_update()
     result = await db.execute(query)
     invoices = result.scalars().all()
 
@@ -1282,6 +1202,7 @@ async def batch_update_invoices(
             old_values["owner"] = invoice.owner
             invoice.owner = batch_request.owner
             new_values["owner"] = batch_request.owner
+        invoice.revision += 1
         updated_count += 1
 
         # Audit log for each invoice
@@ -1316,7 +1237,7 @@ async def batch_delete_invoices(
         raise HTTPException(status_code=400, detail="请选择要删除的发票")
 
     # Query invoices to delete
-    query = select(Invoice).where(Invoice.id.in_(batch_request.invoice_ids))
+    query = select(Invoice).where(Invoice.id.in_(batch_request.invoice_ids)).order_by(Invoice.id).with_for_update()
     result = await db.execute(query)
     invoices = result.scalars().all()
 
@@ -1355,68 +1276,23 @@ async def batch_reprocess_invoices(
     batch_request: BatchDeleteRequest,  # Reuse for invoice_ids
     db: AsyncSession = Depends(get_db)
 ):
-    """批量重新解析发票（清除旧的OCR/LLM结果，重新处理）"""
-    import logging
-    logger = logging.getLogger(__name__)
-
+    """批量重新解析发票，整批预约成功后再调度。"""
     if not batch_request.invoice_ids:
         raise HTTPException(status_code=400, detail="请选择要重新解析的发票")
-
-    # Query invoices to reprocess
-    query = select(Invoice).where(Invoice.id.in_(batch_request.invoice_ids))
-    result = await db.execute(query)
-    invoices = result.scalars().all()
-
+    query = _select_invoice_meta().where(Invoice.id.in_(batch_request.invoice_ids)).order_by(Invoice.id)
+    invoices = (await db.execute(query.with_for_update())).scalars().all()
     if not invoices:
         raise HTTPException(status_code=404, detail="未找到要重新解析的发票")
+    if await worker.busy(db, [invoice.id for invoice in invoices]):
+        raise HTTPException(status_code=409, detail="发票正在解析，请稍后重试")
 
     client_info = get_client_info(request)
-    # Clear old parsing results and reset invoice fields
     for invoice in invoices:
-        # Delete old OCR results
-        ocr_query = select(OcrResult).where(OcrResult.invoice_id == invoice.id)
-        ocr_result = await db.execute(ocr_query)
-        for ocr in ocr_result.scalars().all():
-            await db.delete(ocr)
-
-        # Delete old LLM results
-        llm_query = select(LlmResult).where(LlmResult.invoice_id == invoice.id)
-        llm_result = await db.execute(llm_query)
-        for llm in llm_result.scalars().all():
-            await db.delete(llm)
-
-        # Delete old parsing diffs
-        diff_query = select(ParsingDiff).where(ParsingDiff.invoice_id == invoice.id)
-        diff_result = await db.execute(diff_query)
-        for diff in diff_result.scalars().all():
-            await db.delete(diff)
-
-        # Reset invoice fields
-        invoice.invoice_number = None
-        invoice.issue_date = None
-        invoice.buyer_name = None
-        invoice.buyer_tax_id = None
-        invoice.seller_name = None
-        invoice.seller_tax_id = None
-        invoice.item_name = None
-        invoice.total_with_tax = None
-        invoice.amount = None
-        invoice.tax_amount = None
-        invoice.tax_rate = None
-        invoice.status = InvoiceStatus.UPLOADED
+        job_id = await worker.reserve_manual(db, invoice)
         await log_audit_no_commit(db, "invoice", invoice.id, "reprocess", **client_info)
-
+        background_tasks.add_task(process_invoice_background, job_id, user_id=client_info["user_id"])
     await db.commit()
-    logger.info(f"Cleared old parsing results for {len(invoices)} invoices, scheduling reprocess")
-
-    # Schedule background processing
-    for invoice in invoices:
-        background_tasks.add_task(process_invoice_background, invoice.id, user_id=client_info["user_id"])
-
-    return {
-        "message": f"已清除 {len(invoices)} 张发票的旧解析结果，正在重新解析",
-        "count": len(invoices)
-    }
+    return {"message": f"正在重新解析 {len(invoices)} 张发票", "count": len(invoices)}
 
 
 @router.post("/{invoice_id}/process")
@@ -1427,16 +1303,18 @@ async def process_invoice(
     db: AsyncSession = Depends(get_db)
 ):
     """处理发票：运行OCR解析"""
-    from app.services.invoice_service import process_invoice as do_process
-
-    query = select(Invoice).where(Invoice.id == invoice_id)
+    query = select(Invoice).where(Invoice.id == invoice_id).with_for_update()
     result = await db.execute(query)
     invoice = result.scalar_one_or_none()
 
     if not invoice:
         raise HTTPException(status_code=404, detail="发票不存在")
 
-    success = await do_process(invoice_id, db)
+    if await worker.busy(db, [invoice_id]):
+        raise HTTPException(status_code=409, detail="发票正在解析，请稍后重试")
+    job_id = await worker.reserve_manual(db, invoice)
+    await db.commit()
+    success = await worker.process_manual(db, job_id, user_id=get_client_info(request)["user_id"])
 
     if success:
         await log_audit_no_commit(db, "invoice", invoice_id, "process", **get_client_info(request))
@@ -1454,7 +1332,7 @@ async def delete_invoice(
     db: AsyncSession = Depends(get_db)
 ):
     """删除发票"""
-    query = select(Invoice).where(Invoice.id == invoice_id)
+    query = select(Invoice).where(Invoice.id == invoice_id).with_for_update()
     result = await db.execute(query)
     invoice = result.scalar_one_or_none()
 
@@ -1491,6 +1369,10 @@ async def resolve_diff(
     from datetime import datetime
     from decimal import Decimal as Dec
 
+    invoice = await db.scalar(_select_invoice_meta().where(Invoice.id == invoice_id).with_for_update(key_share=True))
+    if not invoice:
+        raise HTTPException(status_code=404, detail="发票不存在")
+
     # Get the diff
     diff_query = select(ParsingDiff).where(
         ParsingDiff.id == diff_id,
@@ -1525,16 +1407,11 @@ async def resolve_diff(
     diff.source = resolve_request.source
     diff.resolved = 1
 
-    # Get the invoice and update the corresponding field
-    invoice_query = select(Invoice).where(Invoice.id == invoice_id)
-    invoice_result = await db.execute(invoice_query)
-    invoice = invoice_result.scalar_one_or_none()
-
-    if not invoice:
-        raise HTTPException(status_code=404, detail="发票不存在")
-
     # Update the invoice field based on field_name
+    invoice.revision += 1
     field_name = diff.field_name
+    if field_name == "invoice_number" and (number := digital_number({"invoice_number": final_value})):
+        await ingestion.lock_key(db, number)
     if final_value is not None:
         if field_name == 'issue_date':
             try:
@@ -1595,7 +1472,7 @@ async def confirm_invoice(
 ):
     """确认发票，标记所有差异为已解决。"""
     # Get invoice
-    invoice_query = _select_invoice_meta().where(Invoice.id == invoice_id)
+    invoice_query = _select_invoice_meta().where(Invoice.id == invoice_id).with_for_update(key_share=True)
     invoice_result = await db.execute(invoice_query)
     invoice = invoice_result.scalar_one_or_none()
 
@@ -1651,6 +1528,7 @@ async def confirm_invoice(
             diff.resolved = 1
 
     # Update invoice status
+    invoice.revision += 1
     old_status = invoice.status.value if invoice.status else None
     invoice.status = InvoiceStatus.CONFIRMED
 

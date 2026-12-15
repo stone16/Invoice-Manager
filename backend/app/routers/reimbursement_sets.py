@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -147,9 +147,8 @@ async def _attach_invoices_to_set(
         return
 
     # 1. Verify every requested invoice exists
-    existing_ids = set(
-        (await db.execute(select(Invoice.id).where(Invoice.id.in_(unique_ids)))).scalars().all()
-    )
+    ids = select(Invoice.id).where(Invoice.id.in_(unique_ids)).order_by(Invoice.id).with_for_update()
+    existing_ids = set((await db.execute(ids)).scalars().all())
     missing_ids = [inv_id for inv_id in unique_ids if inv_id not in existing_ids]
     if missing_ids:
         raise HTTPException(
@@ -201,6 +200,7 @@ async def _attach_invoices_to_set(
         )
     ) or 0
 
+    await db.execute(update(Invoice).where(Invoice.id.in_(to_add)).values(revision=Invoice.revision + 1))
     for offset, inv_id in enumerate(to_add, start=1):
         db.add(
             ReimbursementSetItem(
@@ -403,7 +403,7 @@ async def delete_reimbursement_set(
 ):
     """删除报销集（仅解除关联，不删除发票本身）"""
     rset = (
-        await db.execute(select(ReimbursementSet).where(ReimbursementSet.id == set_id))
+        await db.execute(select(ReimbursementSet).where(ReimbursementSet.id == set_id).with_for_update())
     ).scalar_one_or_none()
     if not rset:
         raise HTTPException(status_code=404, detail="报销集不存在")
@@ -417,6 +417,8 @@ async def delete_reimbursement_set(
         old_value={"name": rset.name},
         **client_info,
     )
+    members = select(ReimbursementSetItem.invoice_id).where(ReimbursementSetItem.set_id == set_id)
+    await db.execute(update(Invoice).where(Invoice.id.in_(members)).values(revision=Invoice.revision + 1))
     await db.delete(rset)
     await db.commit()
     return {"message": "报销集已删除"}
@@ -483,6 +485,7 @@ async def remove_item_from_reimbursement_set(
     if not item:
         raise HTTPException(status_code=404, detail="该发票不在此报销集中")
 
+    await db.execute(update(Invoice).where(Invoice.id == invoice_id).values(revision=Invoice.revision + 1))
     await db.delete(item)
     await db.flush()
     await _compact_positions(db, set_id)
