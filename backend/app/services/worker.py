@@ -4,15 +4,18 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
+from hashlib import sha256
 from random import uniform
 
 from sqlalchemy import func, or_, select, update
 
-from app.models.ingestion import IngestionCandidate, IngestionItem, ParseJob
-from app.models.invoice import Invoice, InvoiceStatus
-from app.services import ingestion, invoice_service
+from app.models.ingestion import HistoryBatch, HistoryLine, IngestionCandidate, IngestionItem, ParseJob
+from app.config import get_settings
+from app.models.invoice import normalized_number, Invoice, InvoiceStatus
+from app.services import history, ingestion, invoice_service
 from app.services.audit_service import log_audit_no_commit
 from app.services.reimbursement_service import is_postgresql
+from app.services.ocr_service import RasterDisabled
 from invoice_core.parsers.structured import Source, digital_number
 
 
@@ -122,7 +125,12 @@ async def process_manual(db, job_id, *, max_retries=0, user_id=None):
             if not target:
                 return None
             invoice, job = target
+            paid = invoice.local_only and invoice.status == InvoiceStatus.REIMBURSED
+            if paid and not history.valid_fields(parsed.fields):
+                break
             await invoice_service.store_parsed(db, invoice, parsed)
+            if paid:
+                invoice.status = InvoiceStatus.REIMBURSED
             await db.flush()
             if job.lease_until <= await db.scalar(select(_clock(db))):
                 expired = True
@@ -176,11 +184,23 @@ async def claim(sessions):
             (ParseJob.state == "queued") & (ParseJob.available_at <= func.now()),
             (ParseJob.state == "leased") & (ParseJob.lease_until <= func.now()),
         )
+        # The enabled consumer may only claim jobs linked to an authorized batch.
+        eligible = ((HistoryBatch.state == "running") & HistoryBatch.actor_id.in_(history.admin_ids())
+                    if get_settings().history_enabled else HistoryLine.item_id.is_(None))
         available = (
-            select(ParseJob).where(ParseJob.candidate_id.is_not(None), due)
-            .order_by(ParseJob.available_at, ParseJob.id).limit(1).with_for_update(skip_locked=True)
+            select(ParseJob)
+            .outerjoin(HistoryLine, HistoryLine.candidate_id == ParseJob.candidate_id)
+            .outerjoin(IngestionItem, IngestionItem.id == HistoryLine.item_id)
+            .outerjoin(HistoryBatch, HistoryBatch.token == IngestionItem.source_id)
+            .where(ParseJob.candidate_id.is_not(None), due, eligible)
+            .order_by(ParseJob.available_at, ParseJob.id).limit(1)
+            .with_for_update(skip_locked=True, of=ParseJob)
         )
         while job := await db.scalar(available):
+            context = await history.context(db, job.candidate_id)
+            if context and not await history.runnable(db, context[0]):
+                await pause(db, job)
+                return None
             if job.state == "leased":
                 await log_audit_no_commit(db, "parse_job", job.id, "expired")
                 await _record_failure(db, job)
@@ -192,15 +212,25 @@ async def claim(sessions):
             return Claim(job.id, job.generation, original.file_data, original.file_type)
 
 
+async def pause(db, job):
+    if job.state == "leased":
+        job.state = "queued"
+        job.lease_until = None
+        await log_audit_no_commit(db, "parse_job", job.id, "paused")
+
+
 async def _owned(db, ticket):
-    if not await ingestion.enabled(db):
-        return None
+    enabled = await ingestion.enabled(db)
     job = await db.scalar(select(ParseJob).where(
         ParseJob.id == ticket.job_id, ParseJob.generation == ticket.generation,
         ParseJob.candidate_id.is_not(None), ParseJob.state == "leased",
     ).with_for_update())
-    if job and job.lease_until > await db.scalar(select(func.clock_timestamp())):
-        return job
+    if job:
+        context = await history.context(db, job.candidate_id)
+        if not enabled or (context and not await history.runnable(db, context[0])):
+            await pause(db, job)
+        elif job.lease_until > await db.scalar(select(func.clock_timestamp())):
+            return job
     return None
 
 
@@ -213,13 +243,25 @@ async def heartbeat(sessions, ticket):
         return True
 
 
-async def fail(sessions, ticket):
+async def fail(sessions, ticket, *, reason=None):
     async with sessions.begin() as db:
         job = await _owned(db, ticket)
         if not job:
             return False
-        await _record_failure(db, job)
+        if reason:
+            await _failed(db, job, reason)
+        else:
+            await _record_failure(db, job)
         return True
+
+
+async def _failed(db, job, reason):
+    job.state = "failed"
+    job.lease_until = None
+    await db.execute(update(HistoryLine).filter_by(candidate_id=job.candidate_id).values(
+        reason=reason, expires_at=func.clock_timestamp() + timedelta(days=7),
+    ))
+    await log_audit_no_commit(db, "parse_job", job.id, reason)
 
 
 async def _record_failure(db, job):
@@ -229,7 +271,7 @@ async def _record_failure(db, job):
         job.available_at = await db.scalar(select(func.clock_timestamp())) + timedelta(seconds=delay)
         job.state = "queued"
     else:
-        job.state = "failed"
+        await _failed(db, job, "exhausted")
     job.failures += 1
     await log_audit_no_commit(db, "parse_job", job.id, job.state)
 
@@ -237,26 +279,57 @@ async def _record_failure(db, job):
 async def _conflict(db, number):
     if not number:
         return None
-    await ingestion.lock_key(db, number)
     return await db.scalar(
-        select(Invoice.id).where(func.trim(Invoice.invoice_number) == number)
+        select(Invoice.id).where(normalized_number() == number)
         .order_by(Invoice.id).limit(1).with_for_update(read=True, key_share=True)
     )
 
 
-async def _publish(db, job, parsed):
-    candidate = await db.get(IngestionCandidate, job.candidate_id, with_for_update={"key_share": True})
+class ChangedCandidate(Exception):
+    """A previous decision or a changed ledger invalidated this action."""
+
+
+async def publish(db, job, parsed, *, decision=None, target=None):
+    # The job lock fences all writers. Take advisory locks before invoice rows
+    # and update the candidate last (deletion clears its FK in that order).
+    context = await history.context(db, job.candidate_id)
+    candidate = await db.get(IngestionCandidate, job.candidate_id)
     digest = candidate.file_sha256
-    await ingestion.lock_key(db, digest)
-    invoice_id = await ingestion.matching_invoice(db, digest)
+    if not candidate.file_data or sha256(candidate.file_data).hexdigest() != digest:
+        raise ChangedCandidate
     number = digital_number(parsed.fields)
+    await ingestion.lock_key(db, digest)
+    if number:
+        await ingestion.lock_key(db, number)
+    invoice_id = await ingestion.matching_invoice(db, digest)
+    retain = False
+    if decision and (candidate.state != "conflict" or not number or number != candidate.number):
+        raise ChangedCandidate
+    if decision == "recheck" and not invoice_id:
+        candidate.invoice_id = await _conflict(db, number)
+        return
+    if decision in ("merge", "release"):
+        if invoice_id or candidate.invoice_id != target:
+            raise ChangedCandidate
+        if target:
+            invoice_id = await db.scalar(select(Invoice.id).where(
+                Invoice.id == target, normalized_number() == number,
+            ).with_for_update(read=True))
+            if not invoice_id:
+                raise ChangedCandidate
+        elif decision != "release" or await _conflict(db, number):
+            raise ChangedCandidate
+        retain = decision == "merge"
+        if not retain:
+            invoice_id = None
     if invoice_id:
         state = "duplicate"
     else:
-        invoice_id = await _conflict(db, number)
-        if invoice_id or (number and await db.scalar(select(IngestionCandidate.id).filter_by(
+        if not decision:
+            invoice_id = await _conflict(db, number)
+        if not decision and (invoice_id or (number and await db.scalar(select(IngestionCandidate.id).filter_by(
             number=number, state="conflict",
-        ).limit(1))):
+        ).limit(1)))):
             state = "conflict"
         else:
             source = Source(candidate.file_name, candidate.file_type, candidate.file_data, parsed.fields)
@@ -266,18 +339,32 @@ async def _publish(db, job, parsed):
             await invoice_service.store_parsed(db, invoice, parsed)
             invoice_id = invoice.id
             state = "posted"
+            if context:
+                batch, line = context
+                if batch.status == "reimbursed":
+                    invoice.status = InvoiceStatus.REIMBURSED
+                elif batch.status == "review":
+                    invoice.status = InvoiceStatus.REVIEWING
+                line.status = invoice.status.value
+                line.amount = invoice.total_with_tax
+    if context:
+        line = context[1]
+        line.reason = decision
+        line.expires_at = None
+        line.fields = parsed.fields if state == "conflict" else None
     candidate.state = state
     candidate.number = number
     candidate.invoice_id = invoice_id
     if state != "conflict":
-        candidate.file_data = None
+        if not retain:
+            candidate.file_data = None
         await db.execute(update(IngestionItem).where(
             IngestionItem.candidate_id == candidate.id,
         ).values(invoice_id=invoice_id))
     await db.execute(update(IngestionItem).where(
-        IngestionItem.candidate_id == candidate.id, IngestionItem.state == "queued",
+        IngestionItem.candidate_id == candidate.id, IngestionItem.state.in_(("queued", "conflict")),
     ).values(state=state))
-    await log_audit_no_commit(db, "ingestion_candidate", candidate.id, state)
+    await log_audit_no_commit(db, "ingestion_candidate", candidate.id, decision or state)
 
 
 async def finish(sessions, ticket, parsed):
@@ -285,7 +372,11 @@ async def finish(sessions, ticket, parsed):
         job = await _owned(db, ticket)
         if not job:
             return False
-        await _publish(db, job, parsed)
+        context = await history.context(db, job.candidate_id)
+        if context and not history.valid_fields(parsed.fields):
+            await _failed(db, job, "incomplete")
+            return True
+        await publish(db, job, parsed)
         await db.flush()
         # Locks, including a conflicting manual edit, can outlast the lease.
         if job.lease_until <= await db.scalar(select(func.clock_timestamp())):
@@ -308,7 +399,62 @@ async def run_once(sessions):
             if not task.done() and not await heartbeat(sessions, ticket):
                 return False
         return await finish(sessions, ticket, task.result())
+    except RasterDisabled:
+        return await fail(sessions, ticket, reason="ocr_disabled")
     except Exception:
         return await fail(sessions, ticket)
     finally:
-        task.cancel()
+        # Cancelling an asyncio future cannot stop a running executor thread.
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def cleanup(sessions):
+    """Drop only unposted cancelled payloads and expired failures. Keep receipts."""
+    async with sessions.begin() as db:
+        if not await ingestion.enabled(db):
+            return
+        jobs = await db.scalars(
+            select(ParseJob).join(HistoryLine, HistoryLine.candidate_id == ParseJob.candidate_id)
+            .join(IngestionItem, IngestionItem.id == HistoryLine.item_id)
+            .join(HistoryBatch, HistoryBatch.token == IngestionItem.source_id)
+            .where(ParseJob.state != "superseded", IngestionItem.state.in_(("queued", "conflict")),
+                   or_(HistoryBatch.state == "cancelled", HistoryLine.expires_at <= func.clock_timestamp()))
+            .order_by(ParseJob.id).limit(32).with_for_update(skip_locked=True, of=ParseJob)
+        )
+        await ingestion.lock_key(db, "multi-original")
+        for job in jobs:
+            batch, line = await history.context(db, job.candidate_id)
+            line.reason = "cancelled" if batch.state == "cancelled" else "expired"
+            line.fields = line.expires_at = line.consent_until = line.destination = None
+            job.state = "superseded"
+            await db.execute(update(IngestionCandidate).filter_by(id=job.candidate_id).values(
+                file_data=None, number=None, invoice_id=None,
+            ))
+            await log_audit_no_commit(db, "parse_job", job.id, line.reason)
+
+
+async def consume():
+    import logging
+    from app.database import async_session_maker as sessions, engine
+
+    if not get_settings().history_enabled or engine.dialect.name != "postgresql":
+        raise SystemExit("History imports require explicit enablement and PostgreSQL")
+    loop = asyncio.get_running_loop()
+    next_cleanup = 0
+    while True:
+        try:
+            async with sessions() as db:
+                enabled = await ingestion.enabled(db)
+            if enabled:
+                if loop.time() >= next_cleanup:
+                    await cleanup(sessions)
+                    next_cleanup = loop.time() + 60
+                if await ingestion.backfill(sessions) or await run_once(sessions):
+                    continue
+        except Exception:
+            logging.getLogger(__name__).warning("history_worker unavailable")
+        await asyncio.sleep(3)
+
+
+if __name__ == "__main__":
+    asyncio.run(consume())

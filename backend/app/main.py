@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -14,7 +15,7 @@ from app.config import get_settings
 from app.database import async_session_maker, init_db
 from app.models.oidc import OidcLoginAttempt
 from app.models.user import AuthState, User, UserSession
-from app.routers import auth, health, invoices, oidc, reimbursement_sets, settings as settings_router, users
+from app.routers import auth, health, ingestion, invoices, oidc, reimbursement_sets, settings as settings_router, users
 from app.rate_limit import limiter
 
 from app.services.auth_service import auth_enabled, enforce_policy, public_origin, requires
@@ -43,7 +44,7 @@ async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
 @app.exception_handler(RequestValidationError)
 async def validation_handler(request: Request, exc: RequestValidationError):
     path = request.url.path
-    if path.startswith(("/api/auth/", "/api/users", "/api/settings/llm/")):
+    if path.startswith(("/api/ingestion", "/api/auth/", "/api/users", "/api/settings/llm/")):
         # Validation errors can otherwise echo complete credential-bearing input.
         return JSONResponse(status_code=422, content={"detail": "请求字段无效"})
     return await request_validation_exception_handler(request, exc)
@@ -79,6 +80,7 @@ app.add_middleware(AccessMiddleware)
 app.state.oidc_provider = None
 
 # Include routers
+app.include_router(ingestion.router, prefix="/api/ingestion", tags=["History"])
 app.include_router(auth.router, prefix="/api/auth", tags=["Authentication"])
 app.include_router(oidc.router, prefix=oidc.PREFIX, tags=["Authentication"])
 app.include_router(users.router, prefix="/api/users", tags=["Users"])
@@ -92,10 +94,21 @@ app.include_router(
 app.include_router(settings_router.router, prefix="/api/settings", tags=["Settings"])
 
 
+def history_access_filter(record):
+    # Do not forward even malformed paths, query strings or workspace identifiers.
+    if isinstance(record.args, tuple) and len(record.args) == 5:
+        _, method, target, version, status = record.args
+        if isinstance(target, str) and target.startswith("/api/ingestion"):
+            record.args = ("-", method, "/api/ingestion", version, status)
+    return True
+
+
 @app.on_event("startup")
 async def startup():
+    app.state.history_slot = asyncio.Semaphore(1)
     access_log = logging.getLogger("uvicorn.access")
     access_log.addFilter(oidc.callback_log_filter)
+    access_log.addFilter(history_access_filter)
     logging.getLogger("authlib").setLevel(logging.WARNING)
     app.state.oidc_provider = None
     settings = get_settings()

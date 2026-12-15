@@ -14,7 +14,7 @@ from sqlalchemy import select, func, or_, text
 from decimal import Decimal
 
 from app.services import ingestion, worker
-from app.services.auth_service import requires
+from app.services.auth_service import requires, forbidden, session_required
 from app.database import get_db
 from app.models.invoice import Invoice, OcrResult, LlmResult, ParsingDiff, InvoiceStatus
 from app.models.reimbursement_set import ReimbursementSet, ReimbursementSetItem
@@ -244,9 +244,19 @@ def classify_invoice_category(item_name: Optional[str], seller_name: Optional[st
     return "其他"
 
 
+def _hide_history(request: Request, hide_history: bool = False):
+    if hide_history:
+        if not request.state.actor:
+            raise session_required()
+        if request.state.actor.role != "admin":
+            raise forbidden()
+    return hide_history
+
+
 def _apply_invoice_filters(
     query,
     *,
+    hide_history: bool = False,
     q: Optional[str] = None,
     status: Optional[InvoiceStatus] = None,
     status_group: Optional[str] = None,
@@ -255,6 +265,8 @@ def _apply_invoice_filters(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ):
+    if hide_history:
+        query = query.where(Invoice.local_only.is_(False))
     if status:
         query = query.where(Invoice.status == status)
     elif status_group:
@@ -739,6 +751,7 @@ async def clear_demo_invoices(
 async def list_invoices(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
+    hide_history: bool = Depends(_hide_history),
     q: Optional[str] = Query(None, description="关键词模糊搜索（票号/销方/购方/项目名）"),
     status: Optional[InvoiceStatus] = Query(None, description="状态筛选"),
     status_group: Optional[str] = Query(None, description="快捷状态分组: pending/confirmed/reimbursed"),
@@ -758,6 +771,7 @@ async def list_invoices(
 
     query = _apply_invoice_filters(
         _select_invoice_meta(),
+        hide_history=hide_history,
         q=q,
         status=status,
         status_group=status_group,
@@ -783,6 +797,7 @@ async def list_invoices(
     else:
         count_stmt = _apply_invoice_filters(
             select(func.count(Invoice.id)),
+            hide_history=hide_history,
             q=q,
             status=status,
             status_group=status_group,
@@ -824,6 +839,7 @@ async def list_invoices(
 @requires("viewer")
 async def get_statistics(
     invoice_ids: Optional[str] = Query(None, description="发票ID列表，逗号分隔"),
+    hide_history: bool = Depends(_hide_history),
     q: Optional[str] = Query(None, description="关键词模糊搜索"),
     status: Optional[InvoiceStatus] = Query(None, description="状态筛选"),
     status_group: Optional[str] = Query(None, description="快捷状态分组"),
@@ -843,6 +859,7 @@ async def get_statistics(
 
     query = _apply_invoice_filters(
         _select_invoice_meta(),
+        hide_history=hide_history,
         q=q,
         status=status,
         status_group=status_group,
@@ -868,9 +885,8 @@ async def get_statistics(
         ]
 
     # Global lightweight metadata (buyers, owners, global status tab counts)
-    all_meta_rows = (
-        await db.execute(select(Invoice.id, Invoice.status, Invoice.buyer_name, Invoice.owner))
-    ).all()
+    meta = select(Invoice.id, Invoice.status, Invoice.buyer_name, Invoice.owner)
+    all_meta_rows = (await db.execute(_apply_invoice_filters(meta, hide_history=hide_history))).all()
     buyer_freq: Dict[str, int] = {}
     owner_set: set[str] = set()
     g_pending = 0
@@ -896,7 +912,9 @@ async def get_statistics(
     if len(invoices) == len(all_meta_rows):
         global_dup_count = sum(1 for inv in invoices if inv.id in dup_warnings)
     else:
-        global_dup_count = await count_global_duplicate_invoices(db)
+        global_dup_count = await count_global_duplicate_invoices(
+            db, visible_ids={row.id for row in all_meta_rows} if hide_history else None,
+        )
 
     count = len(invoices)
     total_amount = Decimal("0.00")
@@ -1587,6 +1605,7 @@ async def confirm_invoice(
 async def export_invoices_csv(
     request: Request,
     invoice_ids: Optional[str] = Query(None, description="发票ID列表，逗号分隔"),
+    hide_history: bool = Depends(_hide_history),
     q: Optional[str] = Query(None, description="关键词筛选"),
     status: Optional[InvoiceStatus] = Query(None, description="状态筛选"),
     owner: Optional[str] = Query(None, description="归属人筛选"),
@@ -1601,6 +1620,7 @@ async def export_invoices_csv(
 
     query = _apply_invoice_filters(
         _select_invoice_meta(),
+        hide_history=hide_history,
         q=q,
         status=status,
         owner=owner,
@@ -1675,6 +1695,7 @@ async def export_invoices_csv(
 async def export_invoices_excel(
     request: Request,
     invoice_ids: Optional[str] = Query(None, description="发票ID列表，逗号分隔"),
+    hide_history: bool = Depends(_hide_history),
     q: Optional[str] = Query(None, description="关键词筛选"),
     status: Optional[InvoiceStatus] = Query(None, description="状态筛选"),
     owner: Optional[str] = Query(None, description="归属人筛选"),
@@ -1694,6 +1715,7 @@ async def export_invoices_excel(
 
     query = _apply_invoice_filters(
         _select_invoice_meta(),
+        hide_history=hide_history,
         q=q,
         status=status,
         owner=owner,

@@ -3,7 +3,6 @@
 import logging
 import threading
 from io import BytesIO
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -18,24 +17,16 @@ logger = logging.getLogger(__name__)
 _ocr_lock = threading.Lock()
 
 
+class RasterDisabled(RuntimeError):
+    """Background raster inference has not passed the resource gate."""
+
+
 class OCRService:
     """Handles OCR processing for invoice images using PaddleOCR."""
 
     def __init__(self):
         self._ocr = None
         self._init_lock = threading.Lock()
-
-    def _engine(self, offline):
-        # PaddleOCR 2.7 downloads missing weights on first use. Fail closed on
-        # local-only work, including manual retries of imported originals.
-        if offline and self._ocr is None:
-            root = Path.home() / ".paddleocr/whl"
-            models = ("det/ch/ch_PP-OCRv4_det_infer", "rec/ch/ch_PP-OCRv4_rec_infer",
-                      "cls/ch_ppocr_mobile_v2.0_cls_infer")
-            if not all((root / model / file).is_file() for model in models
-                       for file in ("inference.pdmodel", "inference.pdiparams")):
-                raise RuntimeError("Local OCR weights unavailable")
-        return self.ocr
 
     @property
     def ocr(self):
@@ -116,12 +107,14 @@ class OCRService:
         Returns:
             Tuple of (extracted_text, average_confidence, ocr_lines)
         """
+        if offline:
+            raise RasterDisabled("Local OCR weights and memory unverified")
         try:
             image = Image.open(BytesIO(image_data))
             image_array = np.array(image)
 
             # PaddleOCR v2.x uses ocr() method
-            result = self._engine(offline).ocr(image_array, cls=True)
+            result = self.ocr.ocr(image_array, cls=True)
             if result and result[0]:
                 result = result[0]
 
@@ -160,6 +153,9 @@ class OCRService:
             # High confidence for embedded text
             return text_layer, 99.0, []
 
+        if offline:
+            raise RasterDisabled("Local OCR weights and memory unverified")
+
         # Fall back to OCR for scanned PDFs
         logger.info("PDF has no useful text layer, falling back to OCR")
 
@@ -177,7 +173,7 @@ class OCRService:
                 image_array = np.array(image)
 
                 # PaddleOCR v2.x uses ocr() method
-                result = self._engine(offline).ocr(image_array, cls=True)
+                result = self.ocr.ocr(image_array, cls=True)
                 if result and result[0]:
                     result = result[0]
 

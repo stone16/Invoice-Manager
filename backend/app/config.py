@@ -2,7 +2,7 @@ import os
 from functools import lru_cache
 from typing import Any, Optional
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.provider_presets import (
@@ -108,6 +108,14 @@ class Settings(BaseSettings):
     # File upload
     max_file_size: int = 10 * 1024 * 1024  # 10MB
     allowed_extensions: list[str] = ["pdf", "jpg", "jpeg", "png", "ofd", "xml", "zip"]
+
+    # Administrator history imports. The volume probe must point at the DB filesystem.
+    history_enabled: bool = False
+    history_root: str = ""
+    history_db_volume: str = ""
+    history_daily_bytes: int = 256 * 1024 * 1024
+    history_staging_bytes: int = 128 * 1024 * 1024
+    history_destination: str = Field("", pattern=r"^[a-zA-Z0-9_.-]{0,64}$")
 
     # Reimbursement bundle export safety limits
     reimbursement_export_max_items: int = 200

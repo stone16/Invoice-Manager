@@ -117,9 +117,8 @@ async def test_disabled_auth_recovery_and_stale_generation(env):
     await expire(sessions)
     assert not await worker.claim(sessions)
     await enable(sessions)
-    assert not await worker.claim(sessions)
-    async with sessions.begin() as db:
-        await db.execute(update(ParseJob).values(available_at=func.now()))
+    async with sessions() as db:
+        assert await db.scalar(select(ParseJob.failures)) == 0
     second = await worker.claim(sessions)
     assert second.generation > first.generation
     assert not await worker.finish(sessions, first, parsed)
@@ -771,3 +770,33 @@ async def test_multipage_text_needs_no_raster_budget(env):
     assert await worker.run_once(sessions)
     async with sessions() as db:
         assert (await db.scalars(select(Invoice.invoice_number))).all() == [NUMBER]
+
+
+@pytest.mark.parametrize("reject_first", [False, True])
+async def test_archive_replay_uses_committed_result_even_if_remaining_budget_changes(env, reject_first):
+    _, sessions, _ = env
+    await enable(sessions)
+    data = archive([("one.xml", XML), ("two.xml", XML)])
+    first, replay = [], []
+    for reject, result in [(reject_first, first), (not reject_first, replay)]:
+        items = await deliver(sessions, "archive", data, "input.zip", budget=Budget(max_files=1 if reject else 4))
+        result.extend((item.id, item.state) for item in items)
+    assert first == replay
+    async with sessions() as db:
+        assert await db.scalar(select(func.count(IngestionItem.id))) == (1 if reject_first else 2)
+        assert await db.scalar(select(func.count(ParseJob.id))) == (0 if reject_first else 1)
+
+
+async def test_legacy_whitespace_matches_both_manual_warning_and_candidate(env, monkeypatch):
+    client, sessions = await sign_in(env, monkeypatch)
+    upload = "/api/invoices/upload"
+    assert (await client.post(upload, files={"files": ("one.xml", XML)})).is_success
+    assert (await client.patch("/api/invoices/1", json={"invoice_number": "\t" + NUMBER + "\u3000"})).is_success
+    again = await client.post(upload, files={"files": ("two.xml", XML.replace(b"10.00", b"30.00"))})
+    assert again.is_success
+    assert (await client.delete("/api/invoices/2")).is_success
+    await deliver(sessions, "other", XML.replace(b"10.00", b"20.00"))
+    assert await worker.run_once(sessions)
+    async with sessions() as db:
+        state = await db.scalar(select(IngestionCandidate.state))
+    assert (state, bool(again.json()[0]["duplicate_warning"])) == ("conflict", True)

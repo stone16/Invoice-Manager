@@ -1,0 +1,392 @@
+"""Admin history imports through HTTP and a separate durable consumer."""
+import asyncio
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import func, select, update
+
+from app.config import get_settings
+from app.models.ingestion import HistoryLine, IngestionCandidate, ParseJob
+from app.models.invoice import Invoice, InvoiceStatus
+from app.models.user import User
+from app.services import invoice_service, worker
+from test_auth_postgres import cookie, env, seed_session  # noqa: F401
+from test_ingestion_postgres import NUMBER, XML, archive, enable
+
+pytestmark = pytest.mark.asyncio
+ROOT = "/api/ingestion"
+ZIP = archive([("folder/test.xml", XML)])
+
+
+async def admin_session(env, monkeypatch):
+    client, sessions, _ = env
+    await enable(sessions)
+    async with sessions() as db:
+        _, token = await seed_session(db, "first", "admin")
+    client.headers.update(cookie(token))
+    monkeypatch.setattr(get_settings(), "history_enabled", True)
+    monkeypatch.setattr(get_settings(), "history_db_volume", "/")
+    return client, sessions
+
+
+async def preview(client, data=ZIP, status="reimbursed", directory=None):
+    params = {"status": status}
+    if directory:
+        params["directory"] = directory
+    response = await client.post(ROOT, params=params, content=data)
+    assert response.is_success, response.text
+    return response.json()
+
+
+async def confirm(client, plan, data=ZIP):
+    return await client.post(f"{ROOT}/{plan['id']}/confirm", content=data)
+
+
+async def test_private_even_without_login_and_validation_never_echoes(env, monkeypatch):
+    client, _, _ = env
+    assert (await client.get(ROOT)).status_code == 401
+    assert (await client.post(ROOT, content=ZIP)).status_code == 401
+    client, _ = await admin_session(env, monkeypatch)
+    monkeypatch.setattr(get_settings(), "history_enabled", False)
+    assert (await client.get(ROOT)).status_code == 404
+    monkeypatch.setattr(get_settings(), "history_enabled", True)
+    for path in ("?status=PRIVATE", "/1?page=PRIVATE"):
+        response = await client.request("POST" if path.startswith("?") else "GET", ROOT + path)
+        assert response.status_code == 422 and "PRIVATE" not in response.text
+    assert (await client.post(ROOT, headers={"Origin": "https://other.test"})).status_code == 403
+
+
+async def test_confirm_replay_and_receipt_do_not_change_reimbursed_ledger(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    plan = await preview(client)
+    assert plan["count"] == 1
+    async with sessions() as db:
+        assert not await db.scalar(select(ParseJob.id))
+    assert (await confirm(client, plan, ZIP + b"x")).status_code == 409
+    assert all(r.is_success for r in await asyncio.gather(confirm(client, plan), confirm(client, plan)))
+    assert await worker.run_once(sessions)
+    assert not await worker.run_once(sessions)
+    receipt = (await client.get(f"{ROOT}/{plan['id']}")).json()
+    assert receipt["counts"] == {"posted": 1} and receipt["amount"] == "10.00"
+    assert receipt["items"][0]["status"] == "已报销"
+    assert (await client.get("/api/invoices?status_group=confirmed")).json()["total"] == 0
+    assert (await client.post("/api/invoices/1/process")).is_success
+    other = await preview(client, status="confirmed")
+    assert other["duplicates"] == 1 and (await confirm(client, other)).is_success
+    async with sessions() as db:
+        invoice = (await db.scalars(select(Invoice))).one()
+        assert invoice.status == InvoiceStatus.REIMBURSED and invoice.local_only
+        assert "test.xml" not in invoice.file_name
+        await db.delete(invoice)
+        await db.commit()
+    assert (await confirm(client, plan)).is_success
+    assert not await worker.run_once(sessions)
+    receipt = (await client.get(f"{ROOT}/{plan['id']}")).json()
+    assert receipt["amount"] == "10.00" and receipt["items"][0]["invoice_id"] is None
+
+
+async def test_directory_snapshot_denies_links_and_detects_replacement(env, monkeypatch, tmp_path):
+    client, sessions = await admin_session(env, monkeypatch)
+    monkeypatch.setattr(get_settings(), "history_root", str(tmp_path))
+    nested = tmp_path / "first" / "sub"
+    nested.mkdir(parents=True)
+    file = nested / "one.xml"
+    file.write_bytes(XML)
+    (nested / "link.xml").symlink_to(file)
+    (nested / "bad.zip").write_bytes(archive([("one.xml", XML), ("two.xml", b"<")]))
+    directories = (await client.get(ROOT)).json()["directories"]
+    [key] = directories
+    assert directories[key] == "first"
+    plan = await preview(client, b"", directory=key)
+    assert plan["count"] == 3 and plan["rejected"] == 2
+    file.write_bytes(XML.replace(b"10.00", b"20.00"))
+    assert (await confirm(client, plan, b"")).status_code == 409
+    assert not await worker.claim(sessions)
+    plan = await preview(client, b"", directory=key)
+    assert (await confirm(client, plan, b"")).is_success
+    assert await worker.run_once(sessions)
+    assert not await worker.run_once(sessions)
+    receipt = (await client.get(f"{ROOT}/{plan['id']}?download=true")).json()
+    assert receipt["counts"] == {"rejected": 2, "posted": 1}
+    assert receipt["amount"] == "20.00" and str(tmp_path) not in str(receipt)
+
+
+async def test_quota_reserves_once_and_releases_staging_only(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    settings = get_settings()
+    from app.main import app
+    # Simulate two independently admitted scans on separate API instances.
+    monkeypatch.setattr(app.state, "history_slot", asyncio.Semaphore(2))
+    monkeypatch.setattr(settings, "history_staging_bytes", len(XML))
+    data = [ZIP, archive([("two.xml", XML.replace(NUMBER.encode(), b"2" * 20))])]
+    plans = [await preview(client, d) for d in data]
+    results = await asyncio.gather(*(confirm(client, p, d) for p, d in zip(plans, data)))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    blocked = next(i for i, r in enumerate(results) if r.status_code == 409)
+    assert await worker.run_once(sessions)
+    space = (await client.get(ROOT)).json()["capacity"]
+    assert space["daily"] == len(XML) and space["staged"] == 0
+    monkeypatch.setattr(settings, "history_daily_bytes", len(XML))
+    assert (await confirm(client, plans[blocked], data[blocked])).status_code == 409
+    monkeypatch.setattr(settings, "history_daily_bytes", len(XML) * 2)
+    assert (await confirm(client, plans[blocked], data[blocked])).is_success
+    assert await worker.run_once(sessions)
+
+
+async def test_actor_loss_pause_and_cancel_fence_publication_without_spending_retries(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    plan = await preview(client)
+    assert (await confirm(client, plan)).is_success
+    url = f"{ROOT}/{plan['id']}/control?action="
+    parsed = await invoice_service.parse_original(XML, "xml")
+    first = await worker.claim(sessions)
+    async with sessions.begin() as db:
+        await db.execute(update(User).values(role="viewer"))
+    assert not await worker.finish(sessions, first, parsed)
+    assert not await worker.claim(sessions)
+    assert (await client.get(ROOT)).status_code == 403
+    async with sessions.begin() as db:
+        await db.execute(update(User).values(role="admin"))
+    second = await worker.claim(sessions)
+    assert (await client.post(url + "pause")).is_success
+    assert not await worker.finish(sessions, second, parsed)
+    assert not await worker.claim(sessions)
+    assert (await client.post(url + "resume")).is_success
+    third = await worker.claim(sessions)
+    assert (await client.post(url + "cancel")).is_success
+    assert not await worker.finish(sessions, third, parsed)
+    assert not await worker.claim(sessions)
+    await worker.cleanup(sessions)
+    async with sessions() as db:
+        assert not await db.scalar(select(Invoice.id))
+        assert await db.scalar(select(ParseJob.failures)) == 0
+        assert not await db.scalar(select(IngestionCandidate.file_data))
+
+
+@pytest.mark.parametrize("action", ["merge", "release"])
+async def test_same_number_decision_locks_live_target_preserves_business_and_is_idempotent(env, monkeypatch, action):
+    client, sessions = await admin_session(env, monkeypatch)
+    other = XML.replace(b"10.00", b"20.00")
+    data = archive([("first.xml", XML), ("second.xml", other)])
+    plan = await preview(client, data)
+    assert plan["same_number"] == 1 and (await confirm(client, plan, data)).is_success
+    assert await worker.run_once(sessions) and await worker.run_once(sessions)
+    url = f"{ROOT}/{plan['id']}"
+    receipt = (await client.get(url)).json()
+    assert receipt["counts"] == {"posted": 1, "conflict": 1}
+    path = url + "/items/2"
+    assert (await client.get(path)).content == other
+    assert (await client.patch("/api/invoices/1", json={"invoice_number": "3" * 20})).is_success
+    params = {"action": action, "target": 1}
+    assert (await client.post(path, params=params)).status_code == 409
+    assert (await client.patch("/api/invoices/1", json={"invoice_number": NUMBER})).is_success
+    results = await asyncio.gather(*(client.post(path, params=params) for _ in range(2)))
+    assert all(r.is_success for r in results)
+    async with sessions() as db:
+        rows = (await db.scalars(select(Invoice).order_by(Invoice.id))).all()
+        assert len(rows) == (1 if action == "merge" else 2)
+        assert rows[0].file_data == XML and rows[0].total_with_tax == 10
+        assert all(row.status == InvoiceStatus.REIMBURSED for row in rows)
+    receipt = (await client.get(url)).json()
+    assert receipt["amount"] == ("10.00" if action == "merge" else "30.00")
+
+
+async def test_failed_supplement_retry_and_expiry(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    data = archive([("bad.xml", b"<Einvoice/>"), ("other.xml", b"<Einvoice />")])
+    plan = await preview(client, data)
+    assert (await confirm(client, plan, data)).is_success
+    assert await worker.run_once(sessions) and await worker.run_once(sessions)
+    url = f"{ROOT}/{plan['id']}"
+    assert (await client.get(url)).json()["counts"] == {"failed": 2}
+    assert (await client.post(url + "/items/1?action=retry")).is_success
+    assert await worker.run_once(sessions)
+    path = url + "/items/1?action=supplement"
+    fields = dict(invoice_number=NUMBER, issue_date="2026-01-01", total_with_tax="10.00",
+                  buyer_name="Buyer", buyer_tax_id="B", seller_name="Seller", seller_tax_id="S", item_name="Test")
+    response = await client.post(path, json={**fields, "owner": "PRIVATE"})
+    assert response.status_code == 422 and "PRIVATE" not in response.text
+    assert (await client.post(path, json=fields)).is_success
+    assert (await client.post(path, json=fields)).status_code == 409
+    async with sessions.begin() as db:
+        await db.execute(update(HistoryLine).where(HistoryLine.item_id == 2).values(
+            expires_at=func.now() - timedelta(days=1)))
+    assert (await client.post(url + "/items/2?action=retry")).status_code == 409
+    await worker.cleanup(sessions)
+    assert (await client.get(url)).json()["counts"] == {"posted": 1, "expired": 1}
+
+
+async def test_manifest_and_original_limits_and_no_partial_archive(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    assert (await client.post(ROOT, params={"status": "review"}, content=bytes(10 * 1024**2 + 1))).status_code == 413
+    for bad in (archive([("ok.xml", XML), ("../bad.xml", XML)]),
+                archive([("ok.xml", XML), ("invalid.xml", b"<")])):
+        plan = await preview(client, bad)
+        assert plan["rejected"] == 1
+        assert (await confirm(client, plan, bad)).is_success
+    assert not await worker.claim(sessions)
+    async with sessions() as db:
+        assert not await db.scalar(select(IngestionCandidate.id))
+
+
+async def test_volume_unavailable_pauses_before_reservation_and_before_publication(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    plan = await preview(client)
+    monkeypatch.setattr(get_settings(), "history_db_volume", "")
+    assert (await confirm(client, plan)).status_code == 409
+    assert not await worker.claim(sessions)
+    monkeypatch.setattr(get_settings(), "history_db_volume", "/")
+    assert (await confirm(client, plan)).is_success
+    ticket = await worker.claim(sessions)
+    monkeypatch.setattr(get_settings(), "history_db_volume", "")
+    assert not await worker.finish(sessions, ticket, await invoice_service.parse_original(XML, "xml"))
+    assert not await worker.claim(sessions)
+    async with sessions() as db:
+        assert not await db.scalar(select(Invoice.id))
+        assert await db.scalar(select(ParseJob.failures)) == 0
+    monkeypatch.setattr(get_settings(), "history_db_volume", "/")
+    assert await worker.run_once(sessions)
+
+
+async def test_grant_expiry_and_revoke_never_enable_unverified_egress_or_raster(env, monkeypatch):
+    import httpx
+    from app.models.audit_log import AuditLog
+    from test_reimbursement_sets import _make_png
+
+    client, sessions = await admin_session(env, monkeypatch)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    monkeypatch.setattr(settings, "openai_api_key", "test-only")
+    monkeypatch.setattr(settings, "llm_supports_vision", True)
+    calls = []
+    monkeypatch.setattr(httpx.Client, "send", lambda *a, **k: calls.append("network"))
+    monkeypatch.setattr(invoice_service, "_run_llm_vision", lambda *a: calls.append("vision"))
+    data = archive([("one.png", _make_png((1, 2, 3)))])
+    plan = await preview(client, data)
+    assert (await confirm(client, plan, data)).is_success
+    url = ROOT + "/" + plan["id"]
+    action = url + "/items/1?action="
+    assert (await client.post(action + "grant&destination=example")).status_code == 409
+    monkeypatch.setattr(settings, "history_destination", "example")
+    assert (await client.post(action + "grant&destination=example")).is_success
+    assert (await client.get(url)).json()["items"][0]["consent"]
+    async with sessions.begin() as db:
+        await db.execute(update(HistoryLine).values(consent_until=func.now() - timedelta(seconds=1)))
+    assert not (await client.get(url)).json()["items"][0]["consent"]
+    assert (await client.post(action + "grant&destination=example")).is_success
+    assert await worker.run_once(sessions)
+    assert (await client.get(url)).json()["items"][0]["reason"] == "ocr_disabled"
+    assert (await client.post(action + "revoke")).is_success
+    assert not (await client.get(url)).json()["items"][0]["consent"]
+    assert (await client.post(action + "retry")).is_success
+    assert await worker.run_once(sessions)
+    async with sessions() as db:
+        events = (await db.scalars(select(AuditLog.action).where(
+            AuditLog.entity_type == "history_batch", AuditLog.user_id == "1").order_by(AuditLog.id))).all()
+        assert events == ["preview", "confirm", "grant", "grant", "revoke", "retry"]
+    assert not calls
+
+
+async def test_mixed_formats_merge_is_private_and_replaying_attachment_finds_primary(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    ofd = archive([
+        ("OFD.xml", b"<OFD><DocBody><DocRoot>Document.xml</DocRoot></DocBody></OFD>"),
+        ("Document.xml", b"<Document><Attachments>Files.xml</Attachments></Document>"),
+        ("Files.xml", b"<Attachments><FileLoc>data.xml</FileLoc></Attachments>"),
+        ("data.xml", XML),
+    ])
+    data = archive([("first.xml", XML), ("second.ofd", ofd), ("copy.xml", XML)])
+    plan = await preview(client, data)
+    assert plan["duplicates"] == 1 and (await confirm(client, plan, data)).is_success
+    assert await worker.run_once(sessions) and await worker.run_once(sessions)
+    path = f"{ROOT}/{plan['id']}/items/2"
+    assert (await client.post(path + "?action=merge&target=1")).is_success
+    assert (await client.get(path)).content == ofd
+    again = archive([("copy.ofd", ofd)])
+    other = await preview(client, again)
+    assert (await confirm(client, other, again)).is_success
+    receipt = (await client.get(f"{ROOT}/{other['id']}")).json()
+    assert receipt["bytes"] == 0 and receipt["items"][0]["invoice_id"] == 1
+    assert (await client.get("/api/invoices?hide_history=true")).json()["total"] == 0
+    assert (await client.get("/api/invoices/statistics?hide_history=true")).json()["global_counts"]["all"] == 0
+    assert not await worker.claim(sessions)
+    async with sessions() as db:
+        _, token = await seed_session(db, "viewer", "viewer")
+    client.headers.update(cookie(token))
+    assert (await client.get(path)).status_code == 403
+    assert (await client.get("/api/invoices?hide_history=true")).status_code == 403
+    assert (await client.get("/api/invoices/1/file")).content == XML
+
+
+async def test_legacy_set_untouched_and_deleted_target_requires_fresh_decision(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    monkeypatch.setattr("app.database.async_session_maker", sessions)
+    assert (await client.post("/api/invoices/upload", files={"files": ("manual.xml", XML)})).is_success
+    sets = "/api/reimbursement-sets"
+    set_id = (await client.post(sets, json={"name": "Existing"})).json()["id"]
+    assert (await client.post(f"{sets}/{set_id}/items", json={"invoice_ids": [1]})).is_success
+    data = archive([("duplicate.xml", XML), ("new.xml", XML.replace(b"10.00", b"20.00"))])
+    plan = await preview(client, data)
+    assert (await confirm(client, plan, data)).is_success and await worker.run_once(sessions)
+    path = f"{ROOT}/{plan['id']}/items/2"
+    async with sessions() as db:
+        from app.models.reimbursement_set import ReimbursementSetItem
+        assert (await db.scalars(select(Invoice.status))).all() == [InvoiceStatus.CONFIRMED]
+        assert (await db.scalars(select(ReimbursementSetItem.invoice_id))).all() == [1]
+    assert (await client.delete("/api/invoices/1")).is_success
+    assert (await client.post(path + "?action=merge&target=1")).status_code == 409
+    assert (await client.post(path + "?action=release&target=1")).status_code == 409
+    assert (await client.post(path + "?action=recheck")).is_success
+    assert (await client.post(path + "?action=release")).is_success
+    async with sessions() as db:
+        assert (await db.scalars(select(Invoice.status))).all() == [InvoiceStatus.REIMBURSED]
+
+
+async def test_current_digest_wins_over_stale_independent_release(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    monkeypatch.setattr("app.database.async_session_maker", sessions)
+    other = XML.replace(b"10.00", b"20.00")
+    data = archive([("first.xml", XML), ("second.xml", other)])
+    plan = await preview(client, data)
+    assert (await confirm(client, plan, data)).is_success
+    assert await worker.run_once(sessions) and await worker.run_once(sessions)
+    assert (await client.post("/api/invoices/upload", files={"files": ("manual.xml", other)})).is_success
+    path = f"{ROOT}/{plan['id']}/items/2"
+    assert (await client.post(path + "?action=release&target=1")).status_code == 409
+    assert (await client.post(path + "?action=recheck")).is_success
+    async with sessions() as db:
+        assert await db.scalar(select(func.count(Invoice.id))) == 2
+        assert (await db.get(IngestionCandidate, 2)).invoice_id == 2
+
+
+async def test_lost_heartbeat_drains_executor_before_next_claim(env, monkeypatch):
+    import threading
+
+    client, sessions = await admin_session(env, monkeypatch)
+    plan = await preview(client)
+    assert (await confirm(client, plan)).is_success
+    started = threading.Event()
+    release = threading.Event()
+    lost = asyncio.Event()
+
+    def slow(*args):
+        started.set()
+        release.wait(5)
+        return "", 1, {}
+
+    async def lose(*args):
+        lost.set()
+        return False
+
+    monkeypatch.setattr(worker, "LEASE", timedelta(milliseconds=300))
+    monkeypatch.setattr(worker, "heartbeat", lose)
+    monkeypatch.setattr(invoice_service, "_run_ocr", slow)
+    task = asyncio.create_task(worker.run_once(sessions))
+    try:
+        await asyncio.wait_for(lost.wait(), 3)
+        assert started.is_set() and not task.done()
+    finally:
+        release.set()
+    assert not await task
+    async with sessions() as db:
+        assert not await db.scalar(select(Invoice.id))

@@ -7,7 +7,7 @@ from math import ceil
 import pypdfium2 as pdfium
 from PIL import Image
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from starlette.concurrency import iterate_in_threadpool
 
 from app.config import get_settings
@@ -72,8 +72,13 @@ def _check_media(source):
                 pixels = 0
                 for page in pdf:
                     try:
-                        left, bottom, right, top = page.get_mediabox()
-                        pixels += ceil(abs(right - left) * 300 / 72) * ceil(abs(top - bottom) * 300 / 72)
+                        media = page.get_mediabox(fallback_ok=False)
+                        if media and media[2] > media[0] and media[3] > media[1]:
+                            page.set_cropbox(*media)
+                        width, height = page.get_size()
+                        if width <= 0 or height <= 0:
+                            raise InvalidInput("Invalid page size")
+                        pixels += ceil(width * 300 / 72) * ceil(height * 300 / 72)
                     finally:
                         page.close()
             if pixels > MAX_RENDER_PIXELS and not extract_pdf_text_layer(source.data)[1]:
@@ -107,23 +112,31 @@ async def matching_invoice(db, digest):
     )
 
 
-async def _record(db, source_id, key, source):
+def retained():
+    return IngestionCandidate.file_data.is_not(None) & or_(
+        IngestionCandidate.state != "duplicate", IngestionCandidate.invoice_id.is_not(None),
+    )
+
+
+async def record(db, source_id, key, source, delivery_key):
     item = await db.scalar(select(IngestionItem).filter_by(source_id=source_id, item_key=key))
     if item:
         return item
-    item = IngestionItem(source_id=source_id, item_key=key, state="rejected")
+    item = IngestionItem(source_id=source_id, item_key=key, delivery_key=delivery_key, state="rejected")
     if source:
         digest = await lock_original(db, source.data)
         item.invoice_id = await matching_invoice(db, digest)
         if item.invoice_id:
             item.state = "duplicate"
         else:
-            pending_id = await db.scalar(
-                select(IngestionCandidate.id).filter_by(file_sha256=digest)
-                .where(IngestionCandidate.file_data.is_not(None))
-            )
-            if pending_id:
-                item.candidate_id = pending_id
+            pending = (await db.execute(
+                select(IngestionCandidate.id, IngestionCandidate.state, IngestionCandidate.invoice_id)
+                .filter_by(file_sha256=digest).where(retained())
+            )).first()
+            if pending:
+                item.candidate_id = pending.id
+                if pending.state == "duplicate":
+                    item.invoice_id = pending.invoice_id
                 item.state = "duplicate"
             else:
                 candidate = IngestionCandidate(
@@ -152,6 +165,11 @@ async def receive(sessions, source_id, item_key, name, data, *, budget=None):
         ):
             return None
         await lock_key(db, f"item:{source_id}:{key}")
+        previous = (await db.scalars(select(IngestionItem).filter_by(
+            source_id=source_id, delivery_key=key,
+        ).order_by(IngestionItem.id))).all()
+        if previous:
+            return previous
         # Serialize multi-digest writers to avoid opposite lock orders across archives.
         if filename_extension(name) == "zip":
             await lock_key(db, "multi-original")
@@ -164,9 +182,9 @@ async def receive(sessions, source_id, item_key, name, data, *, budget=None):
                     if source.member_path:
                         identity = "\0".join((key, *source.member_path, sha256(source.data).hexdigest()))
                         member_key = sha256(identity.encode()).hexdigest()
-                    items.append(await _record(db, source_id, member_key, source))
+                    items.append(await record(db, source_id, member_key, source, key))
                 if items:
                     return items
         except InvalidInput:
             pass
-        return [await _record(db, source_id, key, None)]
+        return [await record(db, source_id, key, None, key)]
