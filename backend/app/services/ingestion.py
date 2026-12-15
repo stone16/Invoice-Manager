@@ -17,7 +17,7 @@ from app.models.user import AuthState
 from app.services.audit_service import log_audit_no_commit
 from app.services.reimbursement_service import is_postgresql
 from invoice_core.export.pdf import MAX_RENDER_PIXELS
-from invoice_core.parsers.pdf_text import _PDFIUM_LOCK
+from invoice_core.parsers.pdf_text import _PDFIUM_LOCK, extract_pdf_text_layer
 from invoice_core.parsers.structured import Budget, InvalidInput, filename_extension, iter_invoices
 
 
@@ -76,8 +76,8 @@ def _check_media(source):
                         pixels += ceil(abs(right - left) * 300 / 72) * ceil(abs(top - bottom) * 300 / 72)
                     finally:
                         page.close()
-                if pixels > MAX_RENDER_PIXELS:
-                    raise InvalidInput("Render limit exceeded")
+            if pixels > MAX_RENDER_PIXELS and not extract_pdf_text_layer(source.data)[1]:
+                raise InvalidInput("Render limit exceeded")
         elif source.format in {"jpg", "jpeg", "png"}:
             with Image.open(BytesIO(source.data), formats=["JPEG", "PNG"]) as image:
                 if image.width * image.height > MAX_RENDER_PIXELS:

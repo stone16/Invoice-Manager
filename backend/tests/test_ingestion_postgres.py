@@ -719,3 +719,55 @@ async def test_waiting_upload_stays_reserved_while_first_file_runs(env, monkeypa
         assert (await db.get(ParseJob, 1)).state == "superseded"
         assert (await db.get(ParseJob, 2)).state == "done"
         assert (await db.get(Invoice, 2)).status == InvoiceStatus.CONFIRMED
+
+
+async def test_number_edit_does_not_pin_high_row_while_publish_and_delete_need_low_row(env, monkeypatch):
+    client, sessions = await sign_in(env, monkeypatch)
+    files = [("files", ("one.xml", XML)), ("files", ("two.xml", XML.replace(NUMBER.encode(), b"2")))]
+    assert (await client.post("/api/invoices/upload", files=files)).is_success
+    await deliver(sessions, "candidate", XML.replace(b"10.00", b"11.00"))
+    ticket = await worker.claim(sessions)
+    parsed = await invoice_service.parse_original(ticket.data, ticket.file_type)
+    locked, release = asyncio.Event(), asyncio.Event()
+    lock = ingestion.lock_key
+
+    async def pause_publish(db, key):
+        await lock(db, key)
+        if key == NUMBER and not locked.is_set():
+            locked.set()
+            await release.wait()
+
+    monkeypatch.setattr(ingestion, "lock_key", pause_publish)
+    publish = asyncio.create_task(worker.finish(sessions, ticket, parsed))
+    await asyncio.wait_for(locked.wait(), 5)
+    edit = asyncio.create_task(client.patch("/api/invoices/2", json={"invoice_number": NUMBER}))
+    async with sessions() as db:
+        await wait_blocked(db, env[2], "pg_advisory_xact_lock")
+    batch = asyncio.create_task(client.post("/api/invoices/batch-delete", json={"invoice_ids": [1, 2]}))
+    # With row-before-number locking this blocks on invoice 2 and closes a cycle.
+    done, _ = await asyncio.wait([batch], timeout=2)
+    release.set()
+    results = await asyncio.gather(publish, edit, batch, return_exceptions=True)
+    assert done and results[0] is True and results[1].status_code == 404 and results[2].is_success
+    async with sessions() as db:
+        assert (await db.scalars(select(Invoice.invoice_number))).all() == [NUMBER]
+        assert (await db.scalar(select(IngestionItem))).state == "posted"
+
+
+async def test_multipage_text_needs_no_raster_budget(env):
+    import pypdfium2 as pdfium
+
+    _, sessions, _ = env
+    await enable(sessions)
+    for useful in (True, False):
+        source = _make_synthetic_text_pdf(["发票号码：" + NUMBER, "备注：" + "x" * 110] if useful else ["x"])
+        output = BytesIO()
+        with pdfium.PdfDocument(source) as page, pdfium.PdfDocument.new() as doc:
+            for _ in range(6):
+                doc.import_pages(page)
+            doc.save(output)
+        [item] = await deliver(sessions, str(useful), output.getvalue(), "multi.pdf")
+        assert item.state == ("queued" if useful else "rejected")
+    assert await worker.run_once(sessions)
+    async with sessions() as db:
+        assert (await db.scalars(select(Invoice.invoice_number))).all() == [NUMBER]

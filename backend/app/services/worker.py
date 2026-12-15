@@ -115,13 +115,13 @@ async def process_manual(db, job_id, *, max_retries=0, user_id=None):
                 parsed = await invoice_service.parse_original(data, file_type, allow_external_llm=not local_only)
 
             # Retry storage from the parsed result without another provider call.
+            number = digital_number(parsed.fields)
+            if number:
+                await ingestion.lock_key(db, number)
             target = await _manual_target(db, job_id)
             if not target:
                 return None
             invoice, job = target
-            number = digital_number(parsed.fields)
-            if number:
-                await ingestion.lock_key(db, number)
             await invoice_service.store_parsed(db, invoice, parsed)
             await db.flush()
             if job.lease_until <= await db.scalar(select(_clock(db))):
