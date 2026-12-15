@@ -118,11 +118,11 @@ def retained():
     )
 
 
-async def record(db, source_id, key, source, delivery_key):
+async def record(db, source_id, key, source):
     item = await db.scalar(select(IngestionItem).filter_by(source_id=source_id, item_key=key))
     if item:
         return item
-    item = IngestionItem(source_id=source_id, item_key=key, delivery_key=delivery_key, state="rejected")
+    item = IngestionItem(source_id=source_id, item_key=key, state="rejected")
     if source:
         digest = await lock_original(db, source.data)
         item.invoice_id = await matching_invoice(db, digest)
@@ -164,9 +164,11 @@ async def receive(sessions, source_id, item_key, name, data, *, budget=None):
             select(Invoice.id).where(Invoice.file_sha256.is_(None)).limit(1)
         ):
             return None
-        await lock_key(db, f"item:{source_id}:{key}")
+        # Like a history batch, one immutable delivery groups all member receipts.
+        delivery = sha256(f"{source_id}:{key}".encode()).hexdigest()
+        await lock_key(db, f"item:{delivery}")
         previous = (await db.scalars(select(IngestionItem).filter_by(
-            source_id=source_id, delivery_key=key,
+            source_id=delivery,
         ).order_by(IngestionItem.id))).all()
         if previous:
             return previous
@@ -182,9 +184,9 @@ async def receive(sessions, source_id, item_key, name, data, *, budget=None):
                     if source.member_path:
                         identity = "\0".join((key, *source.member_path, sha256(source.data).hexdigest()))
                         member_key = sha256(identity.encode()).hexdigest()
-                    items.append(await record(db, source_id, member_key, source, key))
+                    items.append(await record(db, delivery, member_key, source))
                 if items:
                     return items
         except InvalidInput:
             pass
-        return [await record(db, source_id, key, None, key)]
+        return [await record(db, delivery, key, None)]

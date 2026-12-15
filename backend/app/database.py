@@ -102,8 +102,6 @@ async def init_db(target_engine=None) -> None:
     eng = target_engine or engine
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        if conn.dialect.name == "postgresql":
-            await conn.execute(text("ALTER TABLE ingestion_items ADD COLUMN IF NOT EXISTS delivery_key VARCHAR(64)"))
         await conn.run_sync(_ensure_invoice_columns_sync)
         await conn.run_sync(_ensure_users_oidc_sync)
 

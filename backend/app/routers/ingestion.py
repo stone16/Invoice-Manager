@@ -165,7 +165,7 @@ async def confirm(token: str, request: Request, db=Depends(get_db)):
             key = sha256(f"{index}:{fingerprint}".encode()).hexdigest()
             if source:
                 source.name = f"invoice.{source.format}"
-            item = await ingestion.record(db, token, key, source, fingerprint)
+            item = await ingestion.record(db, token, key, source)
             db.add(HistoryLine(item_id=item.id, name=path,
                                candidate_id=item.candidate_id if item.state == "queued" else None,
                                reason="invalid" if not source else None))

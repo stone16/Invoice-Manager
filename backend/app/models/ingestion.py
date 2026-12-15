@@ -31,7 +31,6 @@ class IngestionItem(Base):
 
     id = Column(Integer, primary_key=True)
     source_id = Column(String(64), nullable=False)
-    delivery_key = Column(String(64))
     item_key = Column(String(64), nullable=False)
     state = Column(String(16), nullable=False)
     candidate_id = Column(ForeignKey("ingestion_candidates.id"), index=True)
