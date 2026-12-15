@@ -200,6 +200,8 @@ async def receipt(token: str, request: Request, page: int = Query(1, ge=1, le=50
             result = line.reason
         elif batch.state == "cancelled" and result in ("queued", "leased", "failed", "conflict"):
             result = "cancelled"
+        elif result == "failed" and line.expires_at and line.expires_at <= now:
+            result = "expired"
         counts[result] += 1
         if result == "posted":
             total += line.amount or 0
@@ -265,7 +267,7 @@ async def original(token: str, item_id: int, request: Request, db=Depends(get_db
 
 class Supplement(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, str_min_length=1, str_max_length=255)
-    invoice_number: str = Field(pattern="^[0-9]{20}$")
+    invoice_number: str = Field(pattern=history.NUMBER_PATTERN)
     issue_date: date
     total_with_tax: Decimal = Field(max_digits=12, decimal_places=2)
     buyer_name: str

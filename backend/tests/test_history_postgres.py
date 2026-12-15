@@ -16,6 +16,8 @@ from test_ingestion_postgres import NUMBER, XML, archive, enable
 pytestmark = pytest.mark.asyncio
 ROOT = "/api/ingestion"
 ZIP = archive([("folder/test.xml", XML)])
+SUPPLEMENT = dict(invoice_number="01234567", issue_date="2026-01-01", total_with_tax="10.00",
+                  buyer_name="Buyer", buyer_tax_id="B", seller_name="Seller", seller_tax_id="S", item_name="Test")
 
 
 async def admin_session(env, monkeypatch):
@@ -83,6 +85,23 @@ async def test_confirm_replay_and_receipt_do_not_change_reimbursed_ledger(env, m
     assert not await worker.run_once(sessions)
     receipt = (await client.get(f"{ROOT}/{plan['id']}")).json()
     assert receipt["amount"] == "10.00" and receipt["items"][0]["invoice_id"] is None
+
+
+async def test_legacy_numbers_are_not_global_keys_and_missing_fields_still_need_review(env, monkeypatch):
+    client, sessions = await admin_session(env, monkeypatch)
+    old = XML.replace(NUMBER.encode(), b"01234567")
+    partial = old.replace(b"<BuyerTaxId>B</BuyerTaxId>", b"")
+    data = archive([("first.xml", old), ("second.xml", partial), ("copy.xml", old)])
+    plan = await preview(client, data, status="confirmed")
+    assert plan["same_number"] == 0 and plan["duplicates"] == 1
+    assert (await confirm(client, plan, data)).is_success
+    assert await worker.run_once(sessions) and await worker.run_once(sessions)
+    assert not await worker.run_once(sessions)
+    receipt = (await client.get(f"{ROOT}/{plan['id']}")).json()
+    assert receipt["counts"] == {"posted": 2, "duplicate": 1} and receipt["amount"] == "20.00"
+    assert [line["status"] for line in receipt["items"]] == ["已确认", "待审核", None]
+    async with sessions() as db:
+        assert (await db.scalars(select(Invoice.invoice_number))).all() == ["01234567"] * 2
 
 
 async def test_hidden_and_metadata_entries_are_excluded_before_budget_and_fingerprinting(env, monkeypatch, tmp_path):
@@ -227,15 +246,15 @@ async def test_failed_supplement_retry_and_expiry(env, monkeypatch):
     assert (await client.post(url + "/items/1?action=retry")).is_success
     assert await worker.run_once(sessions)
     path = url + "/items/1?action=supplement"
-    fields = dict(invoice_number=NUMBER, issue_date="2026-01-01", total_with_tax="10.00",
-                  buyer_name="Buyer", buyer_tax_id="B", seller_name="Seller", seller_tax_id="S", item_name="Test")
-    response = await client.post(path, json={**fields, "owner": "PRIVATE"})
+    assert (await client.post(path, json={**SUPPLEMENT, "invoice_number": "1234567"})).status_code == 422
+    response = await client.post(path, json={**SUPPLEMENT, "owner": "PRIVATE"})
     assert response.status_code == 422 and "PRIVATE" not in response.text
-    assert (await client.post(path, json=fields)).is_success
-    assert (await client.post(path, json=fields)).status_code == 409
+    assert (await client.post(path, json=SUPPLEMENT)).is_success
+    assert (await client.post(path, json=SUPPLEMENT)).status_code == 409
     async with sessions.begin() as db:
         await db.execute(update(HistoryLine).where(HistoryLine.item_id == 2).values(
             expires_at=func.now() - timedelta(days=1)))
+    assert (await client.get(url)).json()["counts"] == {"posted": 1, "expired": 1}
     assert (await client.post(url + "/items/2?action=retry")).status_code == 409
     await worker.cleanup(sessions)
     assert (await client.get(url)).json()["counts"] == {"posted": 1, "expired": 1}

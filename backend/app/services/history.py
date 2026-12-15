@@ -1,6 +1,7 @@
 """Bounded snapshots of one upload or one server-listed directory."""
 
 import os
+import re
 import shutil
 import stat
 from contextlib import contextmanager
@@ -15,7 +16,10 @@ from app.config import get_settings
 from app.models.ingestion import HistoryBatch, HistoryLine, IngestionCandidate, IngestionItem
 from app.models.user import User
 from app.services import ingestion
-from invoice_core.parsers.structured import Budget, InvalidInput, MAX_FILE_BYTES, digital_number, filename_extension
+from invoice_core.parsers.structured import Budget, InvalidInput, MAX_FILE_BYTES, filename_extension
+
+
+NUMBER_PATTERN = r"^[0-9]{8,20}$"
 
 
 @contextmanager
@@ -141,7 +145,9 @@ def valid_fields(fields):
         if date.fromisoformat(fields["issue_date"]).isoformat() != fields["issue_date"]:
             return False
         amount = Decimal(fields["total_with_tax"])
-        return (digital_number(fields) is not None and amount.is_finite() and abs(amount) < 10**10
+        number = str(fields["invoice_number"]).strip()
+        return (re.fullmatch(NUMBER_PATTERN, number) is not None
+                and amount.is_finite() and abs(amount) < 10**10
                 and amount.as_tuple().exponent >= -2)
     except (KeyError, TypeError, ValueError, InvalidOperation):
         return False

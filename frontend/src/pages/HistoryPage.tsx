@@ -7,9 +7,9 @@ const root = '/ingestion';
 const modes: Record<string, string> = { reimbursed: '历史已报销', confirmed: '待报销', review: '待校对' };
 const labels: Record<string, string> = {
   queued: '等待解析', leased: '解析中', posted: '已入账', duplicate: '重复', rejected: '已拒绝',
-  conflict: '同号待裁决', merge: '已归并', expired: '已清理', failed: '待补录', cancelled: '已取消',
+  conflict: '同号待裁决', merge: '已归并', expired: '已过期，请重新导入', failed: '未入账，待补录', cancelled: '已取消',
   preview: '待确认', paused: '已暂停', running: '已确认导入', volume: '磁盘余量不足或未知',
-  daily: '达到当日额度', staging: '暂存已满', ocr_disabled: '需人工录入', incomplete: '关键信息缺失',
+  daily: '达到当日额度', staging: '暂存已满', ocr_disabled: '栅格 OCR 未启用', incomplete: '票号、日期或合计缺失或无效',
   exhausted: '自动重试耗尽', invalid: '格式无效或超限',
 };
 type Batch = { id: string; number: number; status: string; state: string; directory: string | null; created: string };
@@ -25,7 +25,7 @@ type Index = {
   capacity: { daily: number; daily_limit: number; staged: number; staging_limit: number; free: number | null };
 };
 const fields = {
-  invoice_number: '发票号码（20 位）', issue_date: '开票日期（YYYY-MM-DD）', total_with_tax: '价税合计',
+  invoice_number: '发票号码（8–20 位数字）', issue_date: '开票日期（YYYY-MM-DD）', total_with_tax: '价税合计',
   buyer_name: '购买方', buyer_tax_id: '购买方税号', seller_name: '销售方', seller_tax_id: '销售方税号', item_name: '项目名称',
 };
 const size = (bytes: number) => (bytes / 1048576).toFixed(2) + ' MiB';
@@ -203,7 +203,7 @@ export default function HistoryPage() {
     <Modal title="按原件补录" open={!!supplement} onCancel={() => setSupplement(undefined)} footer={null} destroyOnClose>
       <Form layout="vertical" onFinish={values => act('/items/' + supplement?.id, 'supplement', null, values)}>
         {Object.entries(fields).map(([name, label]) => <Form.Item key={name} name={name} label={label} rules={[{ required: true }]}>
-          <Input maxLength={255} />
+          <Input maxLength={name === 'invoice_number' ? 20 : 255} />
         </Form.Item>)}
         <Button type="primary" htmlType="submit" loading={busy}>核对并提交</Button>
       </Form>
