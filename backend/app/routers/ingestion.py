@@ -241,6 +241,9 @@ async def receipt(token: str, request: Request, page: int = Query(1, ge=1, le=50
 @router.post("/{token}/control")
 @requires("admin")
 async def control(token: str, action: Literal["pause", "resume", "cancel"], request: Request, db=Depends(get_db)):
+    # Lock the batch before sweeping leases. A concurrent claim takes a key-share
+    # lock while admitting its ticket, so it must observe the paused state.
+    batch = await get_batch(db, token, lock=True)
     if action != "resume":
         leased = await db.scalars(
             select(ParseJob).join(HistoryLine, HistoryLine.candidate_id == ParseJob.candidate_id)
@@ -249,7 +252,6 @@ async def control(token: str, action: Literal["pause", "resume", "cancel"], requ
             .order_by(ParseJob.id).with_for_update(of=ParseJob))
         for job in leased:
             await worker.pause(db, job)
-    batch = await get_batch(db, token, lock=True)
     if batch.state == "cancelled" or (action != "cancel" and batch.state not in ("running", "paused")):
         raise HTTPException(409, "当前批次无法执行此操作")
     batch.state = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[action]

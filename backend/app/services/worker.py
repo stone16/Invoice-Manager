@@ -412,10 +412,10 @@ async def run_once(sessions):
         return await fail(sessions, ticket)
     finally:
         # Cancelling an asyncio future cannot stop a running executor thread.
-        if not task.done():
-            task.cancel()
-        else:
-            await asyncio.gather(task, return_exceptions=True)
+        task.cancel()
+        # Drain the executor before the consumer claims another job. Cancellation
+        # only releases the asyncio task; the OCR thread may still be reading data.
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def cleanup(sessions):

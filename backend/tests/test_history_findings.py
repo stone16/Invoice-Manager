@@ -26,7 +26,7 @@ def test_history_names_reject_surrogates_at_each_boundary():
 
 
 @pytest.mark.asyncio
-async def test_lease_loss_returns_without_waiting_for_parse(monkeypatch):
+async def test_lease_loss_drains_parse_before_return(monkeypatch):
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -37,6 +37,9 @@ async def test_lease_loss_returns_without_waiting_for_parse(monkeypatch):
     monkeypatch.setattr(worker, "claim", lambda sessions: asyncio.sleep(0, result=worker.Claim(1, 1, b"data", "xml")))
     monkeypatch.setattr(worker, "heartbeat", lambda sessions, ticket: asyncio.sleep(0, result=False))
     monkeypatch.setattr(invoice_service, "parse_original", parse)
-    result = await asyncio.wait_for(worker.run_once(None), 1)
-    assert result is False and started.is_set()
+    task = asyncio.create_task(worker.run_once(None))
+    await asyncio.wait_for(started.wait(), 1)
+    await asyncio.sleep(0)
+    assert not task.done()
     release.set()
+    assert await asyncio.wait_for(task, 1) is False
