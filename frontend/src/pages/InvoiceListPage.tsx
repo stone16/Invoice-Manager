@@ -106,6 +106,7 @@ export default function InvoiceListPage() {
   const [searchValue, setSearchValue] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [hideHistory, setHideHistory] = useState(false);
+  const effectiveHideHistory = hideHistory && user?.role === 'admin';
   const [ownerFilter, setOwnerFilter] = useState('');
   const [multiEntityMode, setMultiEntityMode] = useState(false);
   const [highlightCategory, setHighlightCategory] = useState<string | null>(null);
@@ -151,7 +152,7 @@ export default function InvoiceListPage() {
       hide_history?: boolean;
       owner?: string;
     } = {};
-    if (hideHistory) params.hide_history = true;
+    if (effectiveHideHistory) params.hide_history = true;
     if (debouncedQuery) params.q = debouncedQuery;
     if (ownerFilter) params.owner = ownerFilter;
     if (activeTab === 'duplicate') {
@@ -160,7 +161,7 @@ export default function InvoiceListPage() {
       params.status_group = activeTab;
     }
     return params;
-  }, [debouncedQuery, ownerFilter, activeTab, hideHistory]);
+  }, [debouncedQuery, ownerFilter, activeTab, effectiveHideHistory]);
 
   const fetchWorkbench = useCallback(async () => {
     const reqSeq = ++requestSeqRef.current;
@@ -303,7 +304,7 @@ export default function InvoiceListPage() {
     }
     if (debouncedQuery) params.append('q', debouncedQuery);
     if (ownerFilter) params.append('owner', ownerFilter);
-    if (hideHistory) params.append('hide_history', 'true');
+    if (effectiveHideHistory) params.append('hide_history', 'true');
     const qs = params.toString();
     window.open(`/api/invoices/export/${format}${qs ? `?${qs}` : ''}`, '_blank');
   };

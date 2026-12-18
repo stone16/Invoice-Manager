@@ -1,5 +1,6 @@
 """Administrative history imports. No source path or archive name enters the shared ledger."""
 
+import asyncio
 from collections import Counter
 from datetime import date
 from decimal import Decimal
@@ -76,12 +77,22 @@ async def index(request: Request, page: int = Query(1, ge=1, le=1000000), db=Dep
     return result
 
 
+BODY_READ_TIMEOUT = 30
+
+
 async def bounded_body(request, limit):
     data = bytearray()
-    async for chunk in request.stream():
-        if len(data) + len(chunk) > limit:
-            raise HTTPException(413, "请求超限，ZIP 请拆包或使用已解包目录")
-        data.extend(chunk)
+    async def consume():
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > limit:
+                raise HTTPException(413, "请求超限，ZIP 请拆包或使用已解包目录")
+            data.extend(chunk)
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(task, BODY_READ_TIMEOUT)
+    except asyncio.TimeoutError:
+        task.cancel()
+        raise HTTPException(408, "请求体读取超时，请重试") from None
     return bytes(data)
 
 
@@ -306,8 +317,11 @@ async def resolve(token: str, item_id: int, request: Request,
     if not job:
         raise HTTPException(404, "未找到可操作的任务")
     batch, line = await history.context(db, job.candidate_id)
+    if not await history.runnable(db, batch):
+        raise HTTPException(409, "任务已暂停或过期")
+    expires_at = line.expires_at
     now = await db.scalar(select(func.clock_timestamp()))
-    if not await history.runnable(db, batch) or (line.expires_at and now >= line.expires_at):
+    if expires_at and now >= expires_at:
         raise HTTPException(409, "任务已暂停或过期")
     if action == "retry":
         if line.reason == "ocr_disabled":
@@ -330,6 +344,9 @@ async def resolve(token: str, item_id: int, request: Request,
             await worker.publish(db, job, parsed, decision=None if action == "supplement" else action, target=target)
         except worker.ChangedCandidate:
             raise HTTPException(409, "同号票据或原件已变更，请重新核对") from None
+        if expires_at and (await db.scalar(select(func.clock_timestamp()))) >= expires_at:
+            await db.rollback()
+            raise HTTPException(409, "任务已暂停或过期")
         job.state = "done"
     await audit(db, request, batch, action, item_id)
     return {"result": action}

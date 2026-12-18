@@ -222,6 +222,7 @@ async def pause(db, job):
     if job.state == "leased":
         job.state = "queued"
         job.lease_until = None
+        job.generation += 1
         await log_audit_no_commit(db, "parse_job", job.id, "paused")
 
 
@@ -411,7 +412,10 @@ async def run_once(sessions):
         return await fail(sessions, ticket)
     finally:
         # Cancelling an asyncio future cannot stop a running executor thread.
-        await asyncio.gather(task, return_exceptions=True)
+        if not task.done():
+            task.cancel()
+        else:
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def cleanup(sessions):

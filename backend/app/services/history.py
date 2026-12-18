@@ -22,6 +22,10 @@ from invoice_core.parsers.structured import Budget, InvalidInput, MAX_FILE_BYTES
 NUMBER_PATTERN = r"^[0-9]{8,20}$"
 
 
+def _safe_name(name):
+    return not any(0xD800 <= ord(char) <= 0xDFFF for char in name)
+
+
 @contextmanager
 def _directory(name, parent=None):
     fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
@@ -58,6 +62,8 @@ def directories():
 def _choices(root, fd):
     result = {}
     for name in _names(fd):
+        if not _safe_name(name):
+            raise InvalidInput("Invalid filename")
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
             key = sha256(repr((root, name, info.st_dev, info.st_ino)).encode()).hexdigest()
@@ -87,7 +93,7 @@ def snapshot(directory, upload):
             lines.append((name, None))
         for source in members:
             path = "/".join((name, *source.member_path))
-            if len(path) > 1024:
+            if len(path) > 1024 or not _safe_name(path):
                 raise InvalidInput("Member path limit")
             lines.append((path, source))
 
@@ -101,7 +107,8 @@ def snapshot(directory, upload):
         for name in _names(fd):
             visited += 1
             path = prefix + name
-            if visited > 500 or len(path) > 1024 or any(ord(c) < 32 for c in name):
+            if (visited > 500 or len(path) > 1024 or any(ord(c) < 32 for c in name)
+                    or not _safe_name(name)):
                 raise InvalidInput("Directory limit")
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):

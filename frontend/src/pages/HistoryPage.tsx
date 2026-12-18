@@ -101,7 +101,7 @@ export default function HistoryPage() {
   const cap = index?.capacity;
   const ready = receipt?.state === 'running' && receipt.admin_active;
   const allowConfirm = receipt && ['preview', 'daily', 'volume', 'staging'].includes(receipt.state);
-  if (error) return <Alert message={error} type="warning" showIcon />;
+  if (error) return <Alert message={error} type="warning" showIcon action={<Button onClick={() => refresh(n => n + 1)}>重试</Button>} />;
   return <Space direction="vertical" size="large" style={{ width: '100%' }}>
     <Typography.Title level={2} style={{ margin: 0 }}>历史导入</Typography.Title>
     <Card title="预检原件" extra={<Tag>仅本地解析 · 外发关闭</Tag>}>
@@ -183,7 +183,7 @@ export default function HistoryPage() {
                     {row.stored && <a href={'/api' + url + path}>下载原件</a>}
                     {ready && row.result === 'failed' && row.stored && <>
                       {row.reason !== 'ocr_disabled' && <Button disabled={busy} onClick={() => act(path, 'retry')}>重试</Button>}
-                      <Button onClick={() => setSupplement(row)}>补录</Button>
+                      <Button disabled={busy} onClick={() => setSupplement(row)}>补录</Button>
                     </>}
                     {ready && row.result === 'conflict' && <>
                       <Button disabled={busy} onClick={() => act(path, 'recheck')}>重新查号</Button>
@@ -200,7 +200,7 @@ export default function HistoryPage() {
         </>}
       </Space>
     </Card>
-    <Modal title="按原件补录" open={!!supplement} onCancel={() => setSupplement(undefined)} footer={null} destroyOnClose>
+    <Modal title="按原件补录" open={!!supplement} onCancel={() => { if (!busy) setSupplement(undefined); }} footer={null} destroyOnClose>
       <Form layout="vertical" onFinish={values => act('/items/' + supplement?.id, 'supplement', null, values)}>
         {Object.entries(fields).map(([name, label]) => <Form.Item key={name} name={name} label={label} rules={[{ required: true }]}>
           <Input maxLength={name === 'invoice_number' ? 20 : 255} />
