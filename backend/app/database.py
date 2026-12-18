@@ -35,6 +35,11 @@ def _ensure_invoice_columns_sync(sync_conn) -> None:
     """Idempotently add backward-compatible columns and indexes to existing invoices tables."""
     dialect = getattr(getattr(sync_conn, "dialect", None), "name", "")
     if dialect == "postgresql":
+        if get_settings().history_enabled:
+            from app.models.invoice import NUMBER_PADDING
+            sync_conn.execute(text(
+                f"CREATE INDEX IF NOT EXISTS ix_invoices_number_trim ON invoices (trim(invoice_number, '{NUMBER_PADDING}'), id)"
+            ))
         for col_name, pg_type, _sqlite_type in _INVOICE_MIGRATION_COLUMNS:
             sync_conn.execute(
                 text(f"ALTER TABLE invoices ADD COLUMN IF NOT EXISTS {col_name} {pg_type}")

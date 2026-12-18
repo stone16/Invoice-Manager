@@ -7,7 +7,7 @@ from math import ceil
 import pypdfium2 as pdfium
 from PIL import Image
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from starlette.concurrency import iterate_in_threadpool
 
 from app.config import get_settings
@@ -17,7 +17,7 @@ from app.models.user import AuthState
 from app.services.audit_service import log_audit_no_commit
 from app.services.reimbursement_service import is_postgresql
 from invoice_core.export.pdf import MAX_RENDER_PIXELS
-from invoice_core.parsers.pdf_text import _PDFIUM_LOCK
+from invoice_core.parsers.pdf_text import _PDFIUM_LOCK, extract_pdf_text_layer
 from invoice_core.parsers.structured import Budget, InvalidInput, filename_extension, iter_invoices
 
 
@@ -72,12 +72,17 @@ def _check_media(source):
                 pixels = 0
                 for page in pdf:
                     try:
-                        left, bottom, right, top = page.get_mediabox()
-                        pixels += ceil(abs(right - left) * 300 / 72) * ceil(abs(top - bottom) * 300 / 72)
+                        media = page.get_mediabox(fallback_ok=False)
+                        if media and media[2] > media[0] and media[3] > media[1]:
+                            page.set_cropbox(*media)
+                        width, height = page.get_size()
+                        if width <= 0 or height <= 0:
+                            raise InvalidInput("Invalid page size")
+                        pixels += ceil(width * 300 / 72) * ceil(height * 300 / 72)
                     finally:
                         page.close()
-                if pixels > MAX_RENDER_PIXELS:
-                    raise InvalidInput("Render limit exceeded")
+            if pixels > MAX_RENDER_PIXELS and not extract_pdf_text_layer(source.data)[1]:
+                raise InvalidInput("Render limit exceeded")
         elif source.format in {"jpg", "jpeg", "png"}:
             with Image.open(BytesIO(source.data), formats=["JPEG", "PNG"]) as image:
                 if image.width * image.height > MAX_RENDER_PIXELS:
@@ -107,7 +112,13 @@ async def matching_invoice(db, digest):
     )
 
 
-async def _record(db, source_id, key, source):
+def retained():
+    return IngestionCandidate.file_data.is_not(None) & or_(
+        IngestionCandidate.state != "duplicate", IngestionCandidate.invoice_id.is_not(None),
+    )
+
+
+async def record(db, source_id, key, source):
     item = await db.scalar(select(IngestionItem).filter_by(source_id=source_id, item_key=key))
     if item:
         return item
@@ -118,12 +129,14 @@ async def _record(db, source_id, key, source):
         if item.invoice_id:
             item.state = "duplicate"
         else:
-            pending_id = await db.scalar(
-                select(IngestionCandidate.id).filter_by(file_sha256=digest)
-                .where(IngestionCandidate.file_data.is_not(None))
-            )
-            if pending_id:
-                item.candidate_id = pending_id
+            pending = (await db.execute(
+                select(IngestionCandidate.id, IngestionCandidate.state, IngestionCandidate.invoice_id)
+                .filter_by(file_sha256=digest).where(retained())
+            )).first()
+            if pending:
+                item.candidate_id = pending.id
+                if pending.state == "duplicate":
+                    item.invoice_id = pending.invoice_id
                 item.state = "duplicate"
             else:
                 candidate = IngestionCandidate(
@@ -151,7 +164,14 @@ async def receive(sessions, source_id, item_key, name, data, *, budget=None):
             select(Invoice.id).where(Invoice.file_sha256.is_(None)).limit(1)
         ):
             return None
-        await lock_key(db, f"item:{source_id}:{key}")
+        # Like a history batch, one immutable delivery groups all member receipts.
+        delivery = sha256(f"{source_id}:{key}".encode()).hexdigest()
+        await lock_key(db, f"item:{delivery}")
+        previous = (await db.scalars(select(IngestionItem).filter_by(
+            source_id=delivery,
+        ).order_by(IngestionItem.id))).all()
+        if previous:
+            return previous
         # Serialize multi-digest writers to avoid opposite lock orders across archives.
         if filename_extension(name) == "zip":
             await lock_key(db, "multi-original")
@@ -164,9 +184,9 @@ async def receive(sessions, source_id, item_key, name, data, *, budget=None):
                     if source.member_path:
                         identity = "\0".join((key, *source.member_path, sha256(source.data).hexdigest()))
                         member_key = sha256(identity.encode()).hexdigest()
-                    items.append(await _record(db, source_id, member_key, source))
+                    items.append(await record(db, delivery, member_key, source))
                 if items:
                     return items
         except InvalidInput:
             pass
-        return [await _record(db, source_id, key, None)]
+        return [await record(db, delivery, key, None)]

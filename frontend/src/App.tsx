@@ -1,6 +1,7 @@
 import { Alert, Button, Spin } from "antd";
 import AccountMenu from "./components/AccountMenu";
 import LoginPage from "./pages/LoginPage";
+import HistoryPage from "./pages/HistoryPage";
 import UsersPage from "./pages/UsersPage";
 import { AuthContext, useAuth } from "./services/auth";
 import { getAuthState } from "./services/api";
@@ -109,6 +110,7 @@ function AppContent({ refreshAuth }: { refreshAuth: () => void }) {
         <Route path="/" element={<InvoiceListPage />} />
         <Route path="/upload" element={canWrite ? <UploadPage /> : <Navigate to="/" replace />} />
         <Route path="/reimbursement-sets" element={<ReimbursementSetsPage />} />
+        <Route path="/history" element={user?.role === "admin" ? <HistoryPage /> : <Navigate to="/" replace />} />
         <Route path="/users" element={user?.role === "admin"
           ? <UsersPage localAdmin={user.username !== null} onChanged={refreshAuth} /> : <Navigate to="/" replace />} />
         <Route path="/invoices/:id" element={<InvoiceDetailRoute />} />

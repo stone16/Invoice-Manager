@@ -1,7 +1,7 @@
 """Restricted originals, durable delivery receipts and fenced parse work."""
 
 from sqlalchemy import (
-    CheckConstraint, Column, DateTime, ForeignKey, Integer, LargeBinary, String,
+    CheckConstraint, Column, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, JSON,
     UniqueConstraint, func,
 )
 
@@ -54,3 +54,32 @@ class ParseJob(Base):
     failures = Column(Integer, nullable=False, default=0)
     available_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     lease_until = Column(DateTime(timezone=True))
+
+
+class HistoryBatch(Base):
+    __tablename__ = "history_batches"
+
+    id = Column(Integer, primary_key=True)
+    token = Column(String(32), nullable=False, unique=True)
+    actor_id = Column(Integer, nullable=False)
+    directory = Column(String(64))
+    fingerprint = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False)
+    state = Column(String(20), nullable=False, default="preview")
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    confirmed_at = Column(DateTime(timezone=True), index=True)
+    reserved_bytes = Column(Integer, nullable=False, default=0)
+
+
+class HistoryLine(Base):
+    __tablename__ = "history_lines"
+
+    item_id = Column(ForeignKey("ingestion_items.id"), primary_key=True)
+    # Only the receipt that created the candidate controls its job.
+    candidate_id = Column(ForeignKey("ingestion_candidates.id"), unique=True)
+    name = Column(String(1024), nullable=False)
+    reason = Column(String(32))
+    amount = Column(Numeric(12, 2))
+    status = Column(String(16))
+    fields = Column(JSON)
+    expires_at = Column(DateTime(timezone=True), index=True)

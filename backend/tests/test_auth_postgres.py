@@ -189,6 +189,10 @@ READ = {
     "/api/reimbursement-sets/{set_id}/export/zip", "/api/settings/llm/status", "/api/settings/models",
 }
 ADMIN = {
+    ("GET", "/api/ingestion"), ("POST", "/api/ingestion"),
+    ("GET", "/api/ingestion/{token}"), ("POST", "/api/ingestion/{token}/confirm"),
+    ("POST", "/api/ingestion/{token}/control"),
+    ("GET", "/api/ingestion/{token}/items/{item_id}"), ("POST", "/api/ingestion/{token}/items/{item_id}"),
     ("POST", "/api/invoices/demo-seed"), ("DELETE", "/api/invoices/demo-seed"),
     ("POST", "/api/settings/llm/configure"), ("POST", "/api/settings/llm/disable"),
     ("POST", "/api/settings/llm/test"), ("POST", "/api/settings/llm/test-config"),
@@ -216,6 +220,7 @@ SELF = {("POST", "/api/auth/logout"), ("POST", "/api/auth/password")}
 
 async def test_route_inventory_and_authorization_matrix(env, monkeypatch):
     client, sessions, _ = env
+    monkeypatch.setattr(get_settings(), "history_enabled", True)
     routes = {
         (method, route.path): route for route in app.routes if isinstance(route, APIRoute)
         and route.path.startswith("/api/") for method in route.methods
@@ -260,6 +265,8 @@ async def test_route_inventory_and_authorization_matrix(env, monkeypatch):
                 expected = 418
             actual = await client.request(
                 method, re.sub(r"\{\w+\}", "1", path), headers=cookie(token),
+                params={"status": "review", "action": "pause" if path.endswith("control") else "retry"}
+                if path.startswith("/api/ingestion") else None,
                 json={"username": "missing", "password": PASSWORD} if path.endswith("/login") else None,
             )
             assert actual.status_code == expected, (key, role, actual.text)
