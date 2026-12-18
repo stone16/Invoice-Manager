@@ -57,7 +57,11 @@ async def test_lease_loss_drains_parse_before_return(monkeypatch):
     try:
         await asyncio.wait_for(started.wait(), 1)
         await asyncio.wait_for(lost.wait(), 1)
-        assert not task.done()
+        # Let run_once execute its lease-loss branch. The old implementation
+        # cancelled the parser and returned while its executor thread was live.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), 0.05)
+        assert not task.done() and not finished.is_set()
     finally:
         release.set()
     assert await asyncio.wait_for(task, 2) is False

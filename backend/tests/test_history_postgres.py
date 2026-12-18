@@ -513,7 +513,10 @@ async def test_lost_heartbeat_drains_executor_before_next_claim(env, monkeypatch
     task = asyncio.create_task(worker.run_once(sessions))
     try:
         await asyncio.wait_for(lost.wait(), 3)
-        assert started.is_set() and not task.done()
+        assert started.is_set()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), 0.1)
+        assert not task.done() and not finished.is_set()
     finally:
         release.set()
     assert not await asyncio.wait_for(task, 3)
