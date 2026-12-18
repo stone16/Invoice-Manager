@@ -1,4 +1,5 @@
 import asyncio
+import os
 import threading
 from datetime import timedelta
 
@@ -9,6 +10,7 @@ from fastapi import HTTPException
 
 from app.routers.ingestion import bounded_body
 from app.services import history, invoice_service, worker
+from invoice_core.parsers.structured import InvalidInput
 
 
 @pytest.mark.asyncio
@@ -27,6 +29,22 @@ async def test_stalled_body_read_is_bounded_without_leaking_slot(monkeypatch):
 def test_history_names_reject_surrogates_at_each_boundary():
     assert history._safe_name("invoice.xml")
     assert not history._safe_name("invoice\udcff.xml")
+
+
+def test_history_snapshot_rejects_surrogates_before_directory_or_line_state(monkeypatch, tmp_path):
+    root = str(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / os.fsdecode(b"bad\xff.xml")).write_bytes(b"data")
+    fd = os.open(root, os.O_DIRECTORY)
+    try:
+        choices = history._choices(root, fd)
+    finally:
+        os.close(fd)
+    token, = choices
+    monkeypatch.setattr(history.get_settings(), "history_root", root)
+    with pytest.raises(InvalidInput):
+        history.snapshot(token, b"")
 
 
 @pytest.mark.asyncio
