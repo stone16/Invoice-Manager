@@ -404,6 +404,13 @@ async def run_once(sessions):
         while not task.done():
             await asyncio.wait([task], timeout=LEASE.total_seconds() / 3)
             if not task.done() and not await heartbeat(sessions, ticket):
+                # The lease is gone, so never publish this result. Wait for the
+                # parser (including any executor thread) to drain before the
+                # consumer cleans up or claims another job.
+                try:
+                    await task
+                except Exception:
+                    pass
                 return False
         return await finish(sessions, ticket, task.result())
     except RasterDisabled:
@@ -411,10 +418,8 @@ async def run_once(sessions):
     except Exception:
         return await fail(sessions, ticket)
     finally:
-        # Cancelling an asyncio future cannot stop a running executor thread.
-        task.cancel()
-        # Drain the executor before the consumer claims another job. Cancellation
-        # only releases the asyncio task; the OCR thread may still be reading data.
+        if not task.done():
+            task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
 

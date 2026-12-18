@@ -482,6 +482,7 @@ export default function InvoiceListPage() {
     activeTab === 'all' &&
     !debouncedQuery &&
     !ownerFilter &&
+    !effectiveHideHistory &&
     (gCounts.all ?? 0) === 0;
 
   return (
