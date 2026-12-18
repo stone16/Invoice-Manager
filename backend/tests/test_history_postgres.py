@@ -494,11 +494,13 @@ async def test_lost_heartbeat_drains_executor_before_next_claim(env, monkeypatch
     assert (await confirm(client, plan)).is_success
     started = threading.Event()
     release = threading.Event()
+    finished = threading.Event()
     lost = asyncio.Event()
 
     def slow(*args):
         started.set()
         release.wait(5)
+        finished.set()
         return "", 1, {}
 
     async def lose(*args):
@@ -514,6 +516,7 @@ async def test_lost_heartbeat_drains_executor_before_next_claim(env, monkeypatch
         assert started.is_set() and not task.done()
     finally:
         release.set()
-    assert not await task
+    assert not await asyncio.wait_for(task, 3)
+    assert finished.is_set()
     async with sessions() as db:
         assert not await db.scalar(select(Invoice.id))

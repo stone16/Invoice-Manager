@@ -1,7 +1,10 @@
 import asyncio
+import threading
 from datetime import timedelta
 
 import pytest
+pytest.importorskip("fastapi")
+pytest.importorskip("sqlalchemy")
 from fastapi import HTTPException
 
 from app.routers.ingestion import bounded_body
@@ -30,15 +33,17 @@ def test_history_names_reject_surrogates_at_each_boundary():
 async def test_lease_loss_drains_parse_before_return(monkeypatch):
     started = asyncio.Event()
     lost = asyncio.Event()
-    release = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def blocking_parse():
+        release.wait(2)
+        finished.set()
 
     async def parse(*args, **kwargs):
         started.set()
-        while not release.is_set():
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                continue
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, blocking_parse)
 
     async def lose(*args):
         lost.set()
@@ -49,8 +54,11 @@ async def test_lease_loss_drains_parse_before_return(monkeypatch):
     monkeypatch.setattr(worker, "heartbeat", lose)
     monkeypatch.setattr(invoice_service, "parse_original", parse)
     task = asyncio.create_task(worker.run_once(None))
-    await asyncio.wait_for(started.wait(), 1)
-    await asyncio.wait_for(lost.wait(), 1)
-    assert not task.done()
-    release.set()
-    assert await asyncio.wait_for(task, 1) is False
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(lost.wait(), 1)
+        assert not task.done()
+    finally:
+        release.set()
+    assert await asyncio.wait_for(task, 2) is False
+    assert finished.is_set()
