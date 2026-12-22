@@ -1,7 +1,9 @@
 """Dual-source (OCR vs LLM) field comparison and reconciliation."""
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
+
+from invoice_core.llm_json import normalize_field_value
 
 # Fields to compare between OCR and LLM
 COMPARABLE_FIELDS = [
@@ -53,16 +55,10 @@ def values_are_equal(field_name: str, value1: Optional[str], value2: Optional[st
 
     # For numeric fields, compare as numbers
     if field_name in NUMERIC_FIELDS:
-        try:
-            # Remove any currency symbols and whitespace
-            clean1 = value1.replace('¥', '').replace('￥', '').replace(',', '').strip()
-            clean2 = value2.replace('¥', '').replace('￥', '').replace(',', '').strip()
-            num1 = Decimal(clean1)
-            num2 = Decimal(clean2)
-            return num1 == num2
-        except (InvalidOperation, ValueError):
-            # Fall back to string comparison if not valid numbers
-            pass
+        clean1 = normalize_field_value(field_name, value1)
+        clean2 = normalize_field_value(field_name, value2)
+        if clean1 and clean2:
+            return Decimal(clean1) == Decimal(clean2)
 
     # Default to string comparison
     return value1 == value2
@@ -117,10 +113,17 @@ def compare_and_resolve(
             source = 'ocr'
             needs_review = False
 
+        # Red invoices require verification even when both sources agree.
+        if field_name in NUMERIC_FIELDS and final_value:
+            amount = normalize_field_value(field_name, final_value)
+            if amount and Decimal(amount) < 0:
+                final_value = amount
+                needs_review = True
+
         final_fields[field_name] = final_value
 
         # Record diff if there's a discrepancy or both have values
-        if has_llm and (ocr_value or llm_value):
+        if needs_review or (has_llm and (ocr_value or llm_value)):
             diffs.append({
                 'field_name': field_name,
                 'ocr_value': ocr_value,

@@ -26,8 +26,11 @@ def normalize_field_value(field_name: str, value: Any) -> Optional[str]:
 
     if field_name in ['total_with_tax', 'amount', 'tax_amount']:
         cleaned = re.sub(r'[¥￥$€,，\s]', '', cleaned)
-        match = re.search(r'(\d+(?:\.\d{1,2})?)', cleaned)
-        return match.group(1) if match else None
+        cleaned = cleaned.translate(str.maketrans("－−（）", "--()")).removesuffix("元")
+        if cleaned.startswith("(") and cleaned.endswith(")"):
+            cleaned = "-" + cleaned[1:-1]
+        match = re.fullmatch(r'[+-]?\d+(?:\.\d{1,2})?', cleaned)
+        return cleaned.lstrip("+") if match else None
 
     if field_name == 'issue_date':
         match = re.search(r'(\d{4})[年/-](\d{1,2})[月/-](\d{1,2})', cleaned)
