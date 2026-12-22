@@ -43,18 +43,18 @@ INVOICE_JSON_SCHEMA = {
         },
         "total_with_tax": {
             "type": ["string", "null"],
-            "pattern": "^\\d+(\\.\\d{1,2})?$",
-            "description": "价税合计金额，纯数字不含货币符号"
+            "pattern": "^-?\\d+(\\.\\d{1,2})?$",
+            "description": "价税合计金额，保留负号，不含货币符号"
         },
         "amount": {
             "type": ["string", "null"],
-            "pattern": "^\\d+(\\.\\d{1,2})?$",
-            "description": "金额（不含税），纯数字"
+            "pattern": "^-?\\d+(\\.\\d{1,2})?$",
+            "description": "金额（不含税），保留负号"
         },
         "tax_amount": {
             "type": ["string", "null"],
-            "pattern": "^\\d+(\\.\\d{1,2})?$",
-            "description": "税额，纯数字（免税发票返回\"0\"）"
+            "pattern": "^-?\\d+(\\.\\d{1,2})?$",
+            "description": "税额，保留负号（免税发票返回\"0\"）"
         },
         "tax_rate": {
             "type": ["string", "null"],
@@ -95,7 +95,7 @@ INVOICE_VISION_PROMPT = f"""请分析这张中国发票图片，提取发票信�
 字段类型规则：
 - 所有字段值必须是 string 或 null（数值也用字符串表示）
 - 日期格式必须是 YYYY-MM-DD
-- 金额字段仅包含数字和小数点
+- 金额字段用十进制字符串表示，红字发票的负金额必须保留前导负号
 - 税率字段格式如 \"6%\"、\"13%\" 或 \"免税\"
 - 不能返回空字符串，用 null 表示缺失
 
@@ -119,14 +119,14 @@ INVOICE_VISION_PROMPT = f"""请分析这张中国发票图片，提取发票信�
 4. buyer_name/seller_name: 查找"名称"标签后的公司全称
 5. buyer_tax_id/seller_tax_id: 查找"纳税人识别号"后的15-20位编码
 6. item_name: 查找商品行中的项目名称（可能有*分类*前缀）
-7. total_with_tax: 查找"价税合计"或"小写"金额，只返回数字
+7. total_with_tax: 查找"价税合计"或"小写"金额，保留原始正负号
 8. amount: 查找"金额"或"合计"行的不含税金额
 9. tax_amount: 查找"税额"，免税发票返回"0"
 10. tax_rate: 查找"税率"列的值，如"6%"、"免税"
 
 ## 数据清洗规则
 
-- 金额字段去除¥、￥、$、逗号，只保留数字和小数点
+- 金额字段去除¥、￥、$、逗号，保留负号和小数点。括号负数如（106.00）转换为 "-106.00"
 - 日期统一转换为YYYY-MM-DD
 - 无法识别的字段返回null，不要猜测
 
