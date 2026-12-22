@@ -14,7 +14,8 @@ from sqlalchemy import select, func, or_, text
 from decimal import Decimal
 
 from app.services import ingestion, worker
-from app.services.auth_service import requires
+from app.services.ocr_service import RasterDisabled
+from app.services.auth_service import requires, forbidden, session_required
 from app.database import get_db
 from app.models.invoice import Invoice, OcrResult, LlmResult, ParsingDiff, InvoiceStatus
 from app.models.reimbursement_set import ReimbursementSet, ReimbursementSetItem
@@ -190,6 +191,8 @@ async def process_invoice_background(job_ids: list[int], max_retries: int = 3, *
             try:
                 async with async_session_maker() as db:
                     await worker.process_manual(db, job_id, max_retries=max_retries, user_id=user_id)
+            except RasterDisabled:
+                continue
             except Exception:
                 # Even if final failure recording is unavailable, dispatch the rest.
                 logger.error("Unable to finish manual parse job %s", job_id)
@@ -244,9 +247,19 @@ def classify_invoice_category(item_name: Optional[str], seller_name: Optional[st
     return "其他"
 
 
+def _hide_history(request: Request, hide_history: bool = False):
+    if hide_history:
+        if not request.state.actor:
+            raise session_required()
+        if request.state.actor.role != "admin":
+            raise forbidden()
+    return hide_history
+
+
 def _apply_invoice_filters(
     query,
     *,
+    hide_history: bool = False,
     q: Optional[str] = None,
     status: Optional[InvoiceStatus] = None,
     status_group: Optional[str] = None,
@@ -255,6 +268,8 @@ def _apply_invoice_filters(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ):
+    if hide_history:
+        query = query.where(Invoice.local_only.is_(False))
     if status:
         query = query.where(Invoice.status == status)
     elif status_group:
@@ -739,6 +754,7 @@ async def clear_demo_invoices(
 async def list_invoices(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
+    hide_history: bool = Depends(_hide_history),
     q: Optional[str] = Query(None, description="关键词模糊搜索（票号/销方/购方/项目名）"),
     status: Optional[InvoiceStatus] = Query(None, description="状态筛选"),
     status_group: Optional[str] = Query(None, description="快捷状态分组: pending/confirmed/reimbursed"),
@@ -758,6 +774,7 @@ async def list_invoices(
 
     query = _apply_invoice_filters(
         _select_invoice_meta(),
+        hide_history=hide_history,
         q=q,
         status=status,
         status_group=status_group,
@@ -783,6 +800,7 @@ async def list_invoices(
     else:
         count_stmt = _apply_invoice_filters(
             select(func.count(Invoice.id)),
+            hide_history=hide_history,
             q=q,
             status=status,
             status_group=status_group,
@@ -824,6 +842,7 @@ async def list_invoices(
 @requires("viewer")
 async def get_statistics(
     invoice_ids: Optional[str] = Query(None, description="发票ID列表，逗号分隔"),
+    hide_history: bool = Depends(_hide_history),
     q: Optional[str] = Query(None, description="关键词模糊搜索"),
     status: Optional[InvoiceStatus] = Query(None, description="状态筛选"),
     status_group: Optional[str] = Query(None, description="快捷状态分组"),
@@ -843,6 +862,7 @@ async def get_statistics(
 
     query = _apply_invoice_filters(
         _select_invoice_meta(),
+        hide_history=hide_history,
         q=q,
         status=status,
         status_group=status_group,
@@ -868,9 +888,8 @@ async def get_statistics(
         ]
 
     # Global lightweight metadata (buyers, owners, global status tab counts)
-    all_meta_rows = (
-        await db.execute(select(Invoice.id, Invoice.status, Invoice.buyer_name, Invoice.owner))
-    ).all()
+    meta = select(Invoice.id, Invoice.status, Invoice.buyer_name, Invoice.owner)
+    all_meta_rows = (await db.execute(_apply_invoice_filters(meta, hide_history=hide_history))).all()
     buyer_freq: Dict[str, int] = {}
     owner_set: set[str] = set()
     g_pending = 0
@@ -896,7 +915,9 @@ async def get_statistics(
     if len(invoices) == len(all_meta_rows):
         global_dup_count = sum(1 for inv in invoices if inv.id in dup_warnings)
     else:
-        global_dup_count = await count_global_duplicate_invoices(db)
+        global_dup_count = await count_global_duplicate_invoices(
+            db, visible_ids={row.id for row in all_meta_rows} if hide_history else None,
+        )
 
     count = len(invoices)
     total_amount = Decimal("0.00")
@@ -1100,6 +1121,9 @@ async def _do_update_invoice(
     request: Request,
     db: AsyncSession,
 ) -> InvoiceResponse:
+    update_dict = update_data.model_dump(exclude_unset=True)
+    if number := digital_number(update_dict):
+        await ingestion.lock_key(db, number)
     query = _select_invoice_meta().where(Invoice.id == invoice_id).with_for_update(key_share=True)
     result = await db.execute(query)
     invoice = result.scalar_one_or_none()
@@ -1107,17 +1131,12 @@ async def _do_update_invoice(
     if not invoice:
         raise HTTPException(status_code=404, detail="发票不存在")
 
-    # Capture old values for audit
-    update_dict = update_data.model_dump(exclude_unset=True)
     # Owner presets are independent of the fields replaced by parsing.
     if update_dict.keys() - {"owner"}:
         if "status" in update_dict:
             invoice.revision += 1
         else:
             await worker.mark_fields_edited(db, invoice)
-    number = digital_number(update_dict)
-    if number:
-        await ingestion.lock_key(db, number)
     old_values = {key: getattr(invoice, key) for key in update_dict.keys()}
     for key, value in old_values.items():
         if hasattr(value, 'value'):
@@ -1337,7 +1356,10 @@ async def process_invoice(
         raise HTTPException(status_code=409, detail="发票正在解析，请稍后重试")
     job_id = await worker.reserve_manual(db, invoice)
     await db.commit()
-    success = await worker.process_manual(db, job_id, user_id=get_client_info(request)["user_id"])
+    try:
+        success = await worker.process_manual(db, job_id, user_id=get_client_info(request)["user_id"])
+    except RasterDisabled:
+        raise HTTPException(409, "栅格 OCR 未启用，请人工核对票据") from None
 
     if success is None:
         raise HTTPException(status_code=409, detail="发票已变更或解析已过期，请刷新后重试")
@@ -1394,10 +1416,6 @@ async def resolve_diff(
     from datetime import datetime
     from decimal import Decimal as Dec
 
-    invoice = await db.scalar(_select_invoice_meta().where(Invoice.id == invoice_id).with_for_update(key_share=True))
-    if not invoice:
-        raise HTTPException(status_code=404, detail="发票不存在")
-
     # Get the diff
     diff_query = select(ParsingDiff).where(
         ParsingDiff.id == diff_id,
@@ -1409,14 +1427,6 @@ async def resolve_diff(
     if not diff:
         raise HTTPException(status_code=404, detail="差异记录不存在")
 
-    # Capture old value for audit
-    old_diff_value = {
-        "field_name": diff.field_name,
-        "final_value": diff.final_value,
-        "source": diff.source,
-        "resolved": diff.resolved,
-    }
-
     # Determine the final value
     if resolve_request.source == 'ocr':
         final_value = diff.ocr_value
@@ -1427,6 +1437,25 @@ async def resolve_diff(
     else:
         raise HTTPException(status_code=400, detail="无效的来源类型")
 
+    if diff.field_name == "invoice_number" and (number := digital_number({"invoice_number": final_value})):
+        await ingestion.lock_key(db, number)
+    invoice = await db.scalar(_select_invoice_meta().where(Invoice.id == invoice_id).with_for_update(key_share=True))
+    if not invoice:
+        raise HTTPException(status_code=404, detail="发票不存在")
+
+    # Parsing may have replaced the diff while we waited for the number.
+    diff = await db.scalar(diff_query.execution_options(populate_existing=True))
+    if not diff:
+        raise HTTPException(status_code=409, detail="差异已变更，请刷新")
+
+    # Capture old value for audit
+    old_diff_value = {
+        "field_name": diff.field_name,
+        "final_value": diff.final_value,
+        "source": diff.source,
+        "resolved": diff.resolved,
+    }
+
     # Update the diff
     diff.final_value = final_value
     diff.source = resolve_request.source
@@ -1435,8 +1464,6 @@ async def resolve_diff(
     # Update the invoice field based on field_name
     await worker.mark_fields_edited(db, invoice)
     field_name = diff.field_name
-    if field_name == "invoice_number" and (number := digital_number({"invoice_number": final_value})):
-        await ingestion.lock_key(db, number)
     if final_value is not None:
         if field_name == 'issue_date':
             try:
@@ -1584,6 +1611,7 @@ async def confirm_invoice(
 async def export_invoices_csv(
     request: Request,
     invoice_ids: Optional[str] = Query(None, description="发票ID列表，逗号分隔"),
+    hide_history: bool = Depends(_hide_history),
     q: Optional[str] = Query(None, description="关键词筛选"),
     status: Optional[InvoiceStatus] = Query(None, description="状态筛选"),
     owner: Optional[str] = Query(None, description="归属人筛选"),
@@ -1598,6 +1626,7 @@ async def export_invoices_csv(
 
     query = _apply_invoice_filters(
         _select_invoice_meta(),
+        hide_history=hide_history,
         q=q,
         status=status,
         owner=owner,
@@ -1672,6 +1701,7 @@ async def export_invoices_csv(
 async def export_invoices_excel(
     request: Request,
     invoice_ids: Optional[str] = Query(None, description="发票ID列表，逗号分隔"),
+    hide_history: bool = Depends(_hide_history),
     q: Optional[str] = Query(None, description="关键词筛选"),
     status: Optional[InvoiceStatus] = Query(None, description="状态筛选"),
     owner: Optional[str] = Query(None, description="归属人筛选"),
@@ -1691,6 +1721,7 @@ async def export_invoices_excel(
 
     query = _apply_invoice_filters(
         _select_invoice_meta(),
+        hide_history=hide_history,
         q=q,
         status=status,
         owner=owner,

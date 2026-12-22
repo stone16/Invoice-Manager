@@ -27,9 +27,10 @@ settings = get_settings()
 # Separate thread pools for OCR and LLM to maximize throughput
 # OCR is CPU-bound (image processing), LLM is I/O-bound (API calls)
 # Using separate pools prevents one from blocking the other
-_ocr_executor = ThreadPoolExecutor(max_workers=settings.ocr_max_workers)
+_ocr_workers = 1 if settings.history_enabled else settings.ocr_max_workers
+_ocr_executor = ThreadPoolExecutor(max_workers=_ocr_workers)
 _llm_executor = ThreadPoolExecutor(max_workers=settings.llm_max_workers)
-logger.info(f"Initialized thread pools: OCR={settings.ocr_max_workers}, LLM={settings.llm_max_workers}")
+logger.info(f"Initialized thread pools: OCR={_ocr_workers}, LLM={settings.llm_max_workers}")
 
 
 def _reset_extracted_fields(invoice: Invoice) -> None:

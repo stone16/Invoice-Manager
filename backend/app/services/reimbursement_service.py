@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from app.config import Settings
-from app.models.invoice import Invoice, InvoiceStatus, OcrResult
+from app.models.invoice import normalized_number, Invoice, InvoiceStatus, OcrResult
 from app.models.reimbursement_set import ReimbursementSet, ReimbursementSetItem
 from invoice_core.checks import run_checks
 from invoice_core.export.excel import build_reimbursement_excel
@@ -140,7 +140,7 @@ async def detect_upload_duplicate_warning(
         existing_num_row = (
             await db.execute(
                 select(Invoice.id, Invoice.file_name)
-                .where(func.trim(Invoice.invoice_number) == candidate_number)
+                .where(normalized_number() == candidate_number)
                 .order_by(Invoice.id.asc())
                 .limit(1)
             )
@@ -218,8 +218,8 @@ async def compute_duplicate_warnings_for_invoices(
     if numbers:
         rows = (
             await db.execute(
-                select(Invoice.id, func.trim(Invoice.invoice_number).label("trimmed_num"), Invoice.file_name)
-                .where(func.trim(Invoice.invoice_number).in_(numbers))
+                select(Invoice.id, normalized_number().label("trimmed_num"), Invoice.file_name)
+                .where(normalized_number().in_(numbers))
                 .order_by(Invoice.id.asc())
             )
         ).all()
@@ -353,7 +353,7 @@ async def compute_duplicate_warnings_for_invoices(
     return warnings
 
 
-async def count_global_duplicate_invoices(db: AsyncSession) -> int:
+async def count_global_duplicate_invoices(db: AsyncSession, *, visible_ids=None) -> int:
     """Count all invoices in the DB that are duplicates by 20-digit number or SHA-256 without loading blobs."""
     dup_ids: set[int] = set()
 
@@ -431,7 +431,7 @@ async def count_global_duplicate_invoices(db: AsyncSession) -> int:
                 if len(ids) > 1:
                     dup_ids.update(ids)
 
-    return len(dup_ids)
+    return len(dup_ids if visible_ids is None else dup_ids & visible_ids)
 
 
 async def begin_repeatable_read(db: AsyncSession) -> None:

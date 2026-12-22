@@ -38,7 +38,9 @@ export default function AccountMenu() {
   return (
     <>
       <Dropdown trigger={['click']} menu={{ items: [
-        ...(user.role === 'admin' ? [{ key: 'users', label: <Link to="/users">用户管理</Link> }] : []),
+        ...(user.role === 'admin' ? [
+          { key: 'history', label: <Link to="/history">历史导入</Link> },
+          { key: 'users', label: <Link to="/users">用户管理</Link> }] : []),
         ...(user.username !== null ? [{ key: 'password', label: '修改密码', onClick: () => setOpen(true) }] : []),
         { key: 'logout', label: '登出', onClick: () => void signOut() },
       ] }}>

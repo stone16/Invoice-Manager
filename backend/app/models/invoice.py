@@ -3,7 +3,7 @@ from decimal import Decimal
 from enum import Enum
 from sqlalchemy import (
     Boolean, Column, Integer, String, DateTime, Date, Numeric,
-    Text, LargeBinary, ForeignKey, Enum as SQLEnum, JSON, false
+    Text, LargeBinary, ForeignKey, Enum as SQLEnum, JSON, false, literal, func
 )
 from sqlalchemy.orm import relationship
 
@@ -74,6 +74,17 @@ class Invoice(Base):
     ocr_result = relationship("OcrResult", back_populates="invoice", uselist=False, cascade="all, delete-orphan")
     llm_result = relationship("LlmResult", back_populates="invoice", uselist=False, cascade="all, delete-orphan")
     parsing_diffs = relationship("ParsingDiff", back_populates="invoice", cascade="all, delete-orphan")
+
+
+# Python str.strip() whitespace, including legacy spreadsheet padding.
+NUMBER_PADDING = " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680" + "".join(
+    chr(c) for c in range(0x2000, 0x200b)
+) + "\u2028\u2029\u202f\u205f\u3000"
+
+
+def normalized_number():
+    # Keep the constant visible to PostgreSQL's expression index in prepared queries.
+    return func.trim(Invoice.invoice_number, literal(NUMBER_PADDING, literal_execute=True))
 
 
 class OcrResult(Base):

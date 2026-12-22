@@ -89,6 +89,7 @@ export const uploadInvoices = async (files: File[]): Promise<UploadResponse[]> =
 
 // List invoices
 export interface ListParams {
+  hide_history?: boolean;
   page?: number;
   page_size?: number;
   q?: string;
@@ -221,6 +222,7 @@ export const getFilteredStatistics = async (
   if (params.invoice_ids && params.invoice_ids.length > 0) {
     query.invoice_ids = params.invoice_ids.join(',');
   }
+  if (params.hide_history) query.hide_history = true;
   if (params.q) query.q = params.q;
   if (params.status) query.status = params.status;
   if (params.status_group) query.status_group = params.status_group;
