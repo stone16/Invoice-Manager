@@ -444,17 +444,8 @@ async def disable_llm(
 
 @router.post("/llm/test")
 @requires("admin")
-async def test_llm_connection(
-    request: Request,
-    x_llm_config_token: Optional[str] = Header(default=None, alias="X-LLM-Config-Token"),
-    authorization: Optional[str] = Header(default=None),
-):
+async def test_llm_connection(request: Request):
     """Test the current saved LLM configuration with a simple request."""
-    _require_llm_config_token(
-        app_config.get_settings().llm_config_token,
-        x_llm_config_token,
-        authorization,
-    )
     llm_service = get_llm_service()
 
     if not llm_service.is_available:

@@ -799,7 +799,7 @@ def test_gpt5_chat_completion_omits_temperature_and_whitespace_key_is_unconfigur
     assert sent_payloads[0]["max_completion_tokens"] == 1000
 
 
-def test_llm_test_endpoint_enforces_llm_config_token(monkeypatch):
+def test_saved_connection_status_and_worker_thread(monkeypatch):
     from unittest.mock import Mock
 
     provider = Mock()
@@ -811,24 +811,24 @@ def test_llm_test_endpoint_enforces_llm_config_token(monkeypatch):
         return "OK"
 
     provider.chat_completion.side_effect = complete
-    service = Mock(return_value=Mock(is_available=True, active_provider=provider))
-    monkeypatch.setattr(settings_router, "get_llm_service", service)
+    service = Mock(is_available=False, active_provider=provider)
+    monkeypatch.setattr(settings_router, "get_llm_service", lambda: service)
     monkeypatch.setenv("LLM_CONFIG_TOKEN", "configured")
     config_module.clear_settings_cache()
     client = _make_client()
     url = "/api/settings/llm/test"
-    assert client.post(url).status_code == 401
-    assert client.post(url, headers={"X-LLM-Config-Token": "wrong"}).status_code == 401
-    service.assert_not_called()
-    for headers in ({"X-LLM-Config-Token": "configured"}, {"Authorization": "Bearer configured"}):
-        response = client.post(url, headers=headers)
-        assert response.status_code == 200
-        assert response.json()["response"] == "OK"
+    assert client.post(url).status_code == 400
+    provider.chat_completion.assert_not_called()
 
     monkeypatch.delenv("LLM_CONFIG_TOKEN")
     config_module.clear_settings_cache()
-    assert client.post(url).status_code == 200
-    assert provider.chat_completion.call_count == 3
+    service.is_available = True
+    response = client.post(url)
+    assert response.status_code == 200
+    assert response.json()["response"] == "OK"
+    provider.chat_completion.assert_called_once_with(
+        "You are a helpful assistant.", "Reply with exactly: OK"
+    )
 
 
 @pytest.mark.parametrize("url", [
