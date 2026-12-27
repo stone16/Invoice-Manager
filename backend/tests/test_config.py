@@ -338,7 +338,7 @@ def test_health_returns_503_when_db_unavailable():
 
     class FailingSession:
         async def execute(self, _stmt):
-            raise RuntimeError("connection refused")
+            raise RuntimeError("postgresql://secret_user@internal-db:5432/invoice_db connection refused")
 
     class HealthySession:
         async def execute(self, _stmt):
@@ -356,6 +356,9 @@ def test_health_returns_503_when_db_unavailable():
     assert resp_fail.status_code == 503
     body_fail = resp_fail.json()
     assert body_fail["status"] == "unhealthy"
+    assert body_fail["database"] == "unhealthy: database unavailable"
+    assert "secret_user" not in resp_fail.text
+    assert "internal-db" not in resp_fail.text
     assert body_fail["database"].startswith("unhealthy:")
     assert body_fail["service"] == "发票管理系统"
 
