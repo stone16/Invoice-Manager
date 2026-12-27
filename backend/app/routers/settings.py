@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -434,8 +435,17 @@ async def disable_llm(
 
 @router.post("/llm/test")
 @requires("admin")
-async def test_llm_connection(request: Request):
+async def test_llm_connection(
+    request: Request,
+    x_llm_config_token: Optional[str] = Header(default=None, alias="X-LLM-Config-Token"),
+    authorization: Optional[str] = Header(default=None),
+):
     """Test the current saved LLM configuration with a simple request."""
+    _require_llm_config_token(
+        app_config.get_settings().llm_config_token,
+        x_llm_config_token,
+        authorization,
+    )
     llm_service = get_llm_service()
 
     if not llm_service.is_available:
@@ -447,7 +457,8 @@ async def test_llm_connection(request: Request):
             raise HTTPException(status_code=500, detail="无法获取LLM提供商实例")
 
         await _audit_llm_action(request, "test", {"provider": provider.get_provider_name()})
-        response = provider.chat_completion(
+        response = await asyncio.to_thread(
+            provider.chat_completion,
             "You are a helpful assistant.",
             "Reply with exactly: OK",
         )

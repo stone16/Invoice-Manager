@@ -797,3 +797,35 @@ def test_gpt5_chat_completion_omits_temperature_and_whitespace_key_is_unconfigur
     assert len(sent_payloads) == 1
     assert "temperature" not in sent_payloads[0]
     assert sent_payloads[0]["max_completion_tokens"] == 1000
+
+
+def test_llm_test_endpoint_enforces_llm_config_token(monkeypatch):
+    from unittest.mock import Mock
+
+    provider = Mock()
+    provider.get_provider_name.return_value = "openai"
+
+    def complete(system, user):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return "OK"
+
+    provider.chat_completion.side_effect = complete
+    service = Mock(return_value=Mock(is_available=True, active_provider=provider))
+    monkeypatch.setattr(settings_router, "get_llm_service", service)
+    monkeypatch.setenv("LLM_CONFIG_TOKEN", "configured")
+    config_module.clear_settings_cache()
+    client = _make_client()
+    url = "/api/settings/llm/test"
+    assert client.post(url).status_code == 401
+    assert client.post(url, headers={"X-LLM-Config-Token": "wrong"}).status_code == 401
+    service.assert_not_called()
+    for headers in ({"X-LLM-Config-Token": "configured"}, {"Authorization": "Bearer configured"}):
+        response = client.post(url, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["response"] == "OK"
+
+    monkeypatch.delenv("LLM_CONFIG_TOKEN")
+    config_module.clear_settings_cache()
+    assert client.post(url).status_code == 200
+    assert provider.chat_completion.call_count == 3
