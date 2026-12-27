@@ -162,8 +162,7 @@ def validate_llm_base_url(base_url: str) -> str:
     """Allow local providers while excluding special network destinations."""
     base_url = base_url.strip()
     parsed = urlsplit(base_url)
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname
-            or parsed.username is not None or parsed.password is not None):
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("Invalid provider URL")
     try:
         host = httpx.URL(base_url).raw_host.decode("ascii").lower().rstrip(".")

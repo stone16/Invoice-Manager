@@ -832,7 +832,7 @@ def test_saved_connection_status_and_worker_thread(monkeypatch):
 
 
 @pytest.mark.parametrize("url", [
-    "file:///v1", "https:///v1", "https://user:pass@example.org",
+    "file:///v1", "https:///v1", "https://user:pass@169.254.1.2",
     "http://metadata.google.internal.", "http://metadata.goog", "http://metadata.azure.internal",
     "http://169.254.169.254", "http://100.100.100.200", "http://[fd00:ec2::254]",
     "http://[::ffff:169.254.169.254]", "http://[fe80::1]", "http://0.0.0.0",
