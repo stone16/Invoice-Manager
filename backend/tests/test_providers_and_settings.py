@@ -829,3 +829,66 @@ def test_llm_test_endpoint_enforces_llm_config_token(monkeypatch):
     config_module.clear_settings_cache()
     assert client.post(url).status_code == 200
     assert provider.chat_completion.call_count == 3
+
+
+@pytest.mark.parametrize("url", [
+    "file:///v1", "https:///v1", "https://user:pass@example.org",
+    "http://metadata.google.internal.", "http://metadata.goog", "http://metadata.azure.internal",
+    "http://169.254.169.254", "http://100.100.100.200", "http://[fd00:ec2::254]",
+    "http://[::ffff:169.254.169.254]", "http://[fe80::1]", "http://0.0.0.0",
+    "http://[ff02::1]", "https://mixed.example/v1",
+])
+def test_provider_address_policy(url, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    env_file = tmp_path / ".env"
+    monkeypatch.setenv("INVOICE_ENV_FILE", str(env_file))
+    addresses = [(2, 1, 6, "", (ip, 0)) for ip in ("10.1.2.3", "169.254.1.2")]
+    monkeypatch.setattr("socket.getaddrinfo", lambda *a, **kw: addresses if a[0] == "mixed.example" else [])
+    post = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    client = _make_client()
+    payload = {"provider": "openai_compatible", "api_key": "test", "model": "m", "base_url": url}
+    for action in ("test-config", "configure"):
+        response = client.post(f"/api/settings/llm/{action}", json=payload)
+        assert response.status_code == 400
+        assert response.json()["detail"] == "API 地址无效或不允许访问该目标地址"
+    post.assert_not_called()
+    assert not env_file.exists()
+
+
+@pytest.mark.parametrize("host", [
+    "localhost", "127.0.0.1", "[::1]", "host.docker.internal", "10.1.2.3",
+    "172.16.1.1", "192.168.1.1", "api.example.org",
+])
+def test_supported_provider_addresses(host, monkeypatch):
+    import socket
+
+    def offline(*args, **kwargs):
+        raise socket.gaierror()
+
+    monkeypatch.setattr(socket, "getaddrinfo", offline)
+    url = f"https://{host}/v1" if host == "api.example.org" else f"http://{host}:8080/v1"
+
+    async def post(self, target, **kwargs):
+        assert not self.follow_redirects
+        assert target == url + "/chat/completions"
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]},
+                              request=httpx.Request("POST", target))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    payload = {"provider": "openai_compatible", "api_key": "test", "model": "m", "base_url": url}
+    response = _make_client().post("/api/settings/llm/test-config", json=payload)
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+
+
+@pytest.mark.parametrize("provider_id", ["openai", "anthropic"])
+def test_saved_provider_address_policy(provider_id, monkeypatch):
+    provider = settings_router.PROVIDERS[provider_id]()
+    monkeypatch.setattr(provider, "_credentials", lambda: ("test", "m", "http://169.254.1.2"))
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: pytest.fail("unexpected request"))
+    with pytest.raises(ValueError):
+        provider.chat_completion("system", "user")
+    with pytest.raises(ValueError):
+        provider.vision_completion("system", "user", b"image")
