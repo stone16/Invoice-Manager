@@ -9,11 +9,14 @@ Anthropic Claude uses native REST over ``httpx`` directly with zero extra SDK de
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import logging
+import socket
 import threading
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -149,6 +152,45 @@ def resolve_supports_vision(
     return False
 
 
+_METADATA_HOSTS = {
+    "metadata.google.internal", "metadata.goog", "metadata.azure.internal",
+    "169.254.169.254", "100.100.100.200", "fd00:ec2::254",
+}
+
+
+def validate_llm_base_url(base_url: str) -> str:
+    """Allow local providers while excluding special network destinations."""
+    base_url = base_url.strip()
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Invalid provider URL")
+    try:
+        host = httpx.URL(base_url).raw_host.decode("ascii").lower().rstrip(".")
+    except httpx.InvalidURL as exc:
+        raise ValueError("Invalid provider URL") from exc
+    if not host or host in _METADATA_HOSTS:
+        raise ValueError("Unsupported provider host")
+
+    def check_address(ip):
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if (ip.is_link_local or ip.is_unspecified or ip.is_multicast
+                or str(ip).split("%", 1)[0] in _METADATA_HOSTS):
+            raise ValueError("Unsupported provider address")
+
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            records = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            return base_url
+        for record in records:
+            check_address(ipaddress.ip_address(record[4][0]))
+    else:
+        check_address(literal)
+    return base_url
+
+
 def build_anthropic_messages_url(base_url: str) -> str:
     """Normalize an Anthropic base URL into the ``/v1/messages`` endpoint."""
     cleaned = (base_url or "https://api.anthropic.com/v1").strip().rstrip("/")
@@ -240,7 +282,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         api_key, model, base_url = self._credentials()
         if not api_key:
             raise ValueError(f"Provider '{self.provider_id}' is missing api_key")
-        url = build_chat_completions_url(base_url)
+        url = build_chat_completions_url(validate_llm_base_url(base_url))
         payload = {
             "model": model,
             "messages": [
@@ -250,7 +292,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             **_get_temperature_param(model, 0.1),
             **_get_max_tokens_param(model, 1000),
         }
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             response = client.post(url, json=payload, headers=self._headers(api_key))
         response.raise_for_status()
         return extract_chat_completion_text(response.json())
@@ -265,7 +307,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         api_key, model, base_url = self._credentials()
         if not api_key:
             raise ValueError(f"Provider '{self.provider_id}' is missing api_key")
-        url = build_chat_completions_url(base_url)
+        url = build_chat_completions_url(validate_llm_base_url(base_url))
         payload = build_vision_payload(
             image_bytes=image_data,
             model=model,
@@ -275,7 +317,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             temperature=0.1,
             max_tokens=1500,
         )
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             response = client.post(url, json=payload, headers=self._headers(api_key))
         response.raise_for_status()
         return extract_chat_completion_text(response.json())
@@ -314,14 +356,14 @@ class AnthropicProvider(BaseLLMProvider):
         api_key, model, base_url = self._credentials()
         if not api_key:
             raise ValueError("Provider 'anthropic' is missing api_key")
-        url = build_anthropic_messages_url(base_url)
+        url = build_anthropic_messages_url(validate_llm_base_url(base_url))
         payload = {
             "model": model,
             "max_tokens": 1000,
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
         }
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             response = client.post(url, json=payload, headers=self._headers(api_key))
         response.raise_for_status()
         return extract_anthropic_text(response.json())
@@ -336,7 +378,7 @@ class AnthropicProvider(BaseLLMProvider):
         api_key, model, base_url = self._credentials()
         if not api_key:
             raise ValueError("Provider 'anthropic' is missing api_key")
-        url = build_anthropic_messages_url(base_url)
+        url = build_anthropic_messages_url(validate_llm_base_url(base_url))
         base64_image = base64.b64encode(image_data).decode("ascii")
         payload = {
             "model": model,
@@ -359,7 +401,7 @@ class AnthropicProvider(BaseLLMProvider):
                 }
             ],
         }
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             response = client.post(url, json=payload, headers=self._headers(api_key))
         response.raise_for_status()
         return extract_anthropic_text(response.json())

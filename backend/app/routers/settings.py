@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -28,6 +29,7 @@ from app.services.llm_service import (
     extract_anthropic_text,
     get_llm_service,
     reset_llm_service,
+    validate_llm_base_url,
 )
 from app.services.model_registry import (
     get_all_models_with_fallback_async,
@@ -144,6 +146,13 @@ def _validate_no_newlines(*values: Optional[str]) -> None:
     for value in values:
         if value is not None and ("\r" in value or "\n" in value):
             raise HTTPException(status_code=400, detail="配置项不能包含换行符")
+
+
+async def _validated_base_url(base_url: str) -> str:
+    try:
+        return await asyncio.to_thread(validate_llm_base_url, base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="API 地址无效或不允许访问该目标地址") from exc
 
 
 def _normalize_base_url(url: Optional[str]) -> str:
@@ -351,6 +360,7 @@ async def configure_llm(
     if provider == "openai_compatible" and not effective_base_url:
         raise HTTPException(status_code=400, detail="自定义服务必须填写 API 地址 (Base URL)")
 
+    effective_base_url = await _validated_base_url(effective_base_url)
     api_key = _resolve_api_key_for_request(provider, request.api_key, effective_base_url)
 
     model = (request.model or "").strip() or preset.default_model
@@ -447,7 +457,8 @@ async def test_llm_connection(request: Request):
             raise HTTPException(status_code=500, detail="无法获取LLM提供商实例")
 
         await _audit_llm_action(request, "test", {"provider": provider.get_provider_name()})
-        response = provider.chat_completion(
+        response = await asyncio.to_thread(
+            provider.chat_completion,
             "You are a helpful assistant.",
             "Reply with exactly: OK",
         )
@@ -549,7 +560,7 @@ async def _test_openai_compatible_async(
         **_get_max_tokens_param(model, 16),
     }
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
         response = await client.post(url, json=payload, headers=headers)
         response.raise_for_status()
         data = response.json()
@@ -575,7 +586,7 @@ async def _test_anthropic_async(
         "system": "You are a helpful assistant.",
         "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
     }
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
         response = await client.post(url, json=payload, headers=headers)
         response.raise_for_status()
         data = response.json()
@@ -614,6 +625,7 @@ async def test_llm_config(
     if provider == "openai_compatible" and not base_url:
         raise HTTPException(status_code=400, detail="自定义服务必须填写 API 地址 (Base URL)")
 
+    base_url = await _validated_base_url(base_url)
     api_key = _resolve_api_key_for_request(provider, request.api_key, base_url)
 
     if not model:

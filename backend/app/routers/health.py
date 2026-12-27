@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -6,6 +8,7 @@ from sqlalchemy import text
 from app.services.auth_service import requires
 from app.database import get_db
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -20,11 +23,12 @@ async def health_check(db: AsyncSession = Depends(get_db)):
             "service": "发票管理系统",
         }
     except Exception as e:
+        logger.warning("Database health check failed: %s", e)
         return JSONResponse(
             status_code=503,
             content={
                 "status": "unhealthy",
-                "database": f"unhealthy: {str(e)}",
+                "database": "unhealthy: database unavailable",
                 "service": "发票管理系统",
             },
         )
